@@ -1,0 +1,165 @@
+#include "src/core/topology.h"
+#include <cstdio>
+#include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#include <unistd.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1UL << 9)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
+#endif
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+namespace moksha {
+
+namespace {
+
+#if defined(__x86_64__) || defined(_M_X64)
+void x86_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) noexcept {
+#if defined(_MSC_VER)
+    int tmp[4];
+    __cpuidex(tmp, static_cast<int>(leaf), static_cast<int>(subleaf));
+    for (int i = 0; i < 4; ++i) regs[i] = static_cast<uint32_t>(tmp[i]);
+#else
+    __cpuid_count(leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+#endif
+}
+
+uint64_t x86_xgetbv(uint32_t xcr) noexcept {
+#if defined(_MSC_VER)
+    return _xgetbv(xcr);
+#else
+    uint32_t eax = 0, edx = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(xcr));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+#endif
+}
+#endif
+
+CpuFeatures probe_once() noexcept {
+    CpuFeatures f{};
+    for (int i = 0; i < 128; ++i) f.compute_cpu_ids[i] = i;
+
+#if defined(__x86_64__) || defined(_M_X64)
+    std::snprintf(f.arch_name, sizeof(f.arch_name), "x86_64");
+    uint32_t r[4] = {0, 0, 0, 0};
+    x86_cpuid(0, 0, r);
+    const uint32_t max_leaf = r[0];
+
+    if (max_leaf >= 1) {
+        x86_cpuid(1, 0, r);
+        const bool osxsave = (r[2] & (1u << 27)) != 0;
+        const bool avx     = (r[2] & (1u << 28)) != 0;
+        const bool ymm_ok  = osxsave && avx && ((x86_xgetbv(0) & 0x6ULL) == 0x6ULL);
+        if (ymm_ok) {
+            f.has_fma3 = (r[2] & (1u << 12)) != 0;
+            f.has_f16c = (r[2] & (1u << 29)) != 0;
+            if (max_leaf >= 7) {
+                x86_cpuid(7, 0, r);
+                f.has_avx2 = (r[1] & (1u << 5)) != 0;
+                f.has_bmi2 = (r[1] & (1u << 8)) != 0;
+                const uint32_t max_sub7 = r[0];
+                if (max_sub7 >= 1) {
+                    x86_cpuid(7, 1, r);
+                    // VEX-encoded 256-bit AVX-VNNI on Intel 135H / 235U (strictly NO AVX-512!)
+                    f.has_avx_vnni = f.has_avx2 && ((r[0] & (1u << 4)) != 0);
+                }
+            }
+        }
+    }
+
+    x86_cpuid(0x80000000u, 0, r);
+    if (r[0] >= 0x80000004u) {
+        uint32_t brand_words[12];
+        x86_cpuid(0x80000002u, 0, &brand_words[0]);
+        x86_cpuid(0x80000003u, 0, &brand_words[4]);
+        x86_cpuid(0x80000004u, 0, &brand_words[8]);
+        std::memcpy(f.brand, brand_words, 48);
+        f.brand[48] = '\0';
+    } else {
+        std::snprintf(f.brand, sizeof(f.brand), "x86_64 Processor");
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    std::snprintf(f.arch_name, sizeof(f.arch_name), "arm64");
+    std::snprintf(f.brand, sizeof(f.brand), "ARM64 Processor");
+    f.has_neon = true;
+#if defined(__linux__) || defined(__ANDROID__)
+    const unsigned long hwcap  = getauxval(AT_HWCAP);
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    f.has_arm_dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
+    f.has_arm_fp16    = (hwcap & HWCAP_FPHP) != 0;
+    f.has_arm_i8mm    = (hwcap2 & HWCAP2_I8MM) != 0;
+#endif
+#else
+    std::snprintf(f.arch_name, sizeof(f.arch_name), "generic");
+    std::snprintf(f.brand, sizeof(f.brand), "Portable CPU");
+#endif
+
+#if defined(__linux__) || defined(__ANDROID__)
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    f.logical_cpus = (nprocs > 0) ? static_cast<uint32_t>(nprocs) : 1u;
+
+    // Deduplicate SMT siblings so strictly 1 compute worker binds per physical core
+    bool sibling_seen[256] = {};
+    uint32_t phys_count = 0;
+    for (uint32_t cpu = 0; cpu < f.logical_cpus && cpu < 128; ++cpu) {
+        char path[128];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cpu);
+        FILE* fp = std::fopen(path, "r");
+        if (fp) {
+            unsigned first_sib = cpu;
+            if (std::fscanf(fp, "%u", &first_sib) == 1 && first_sib < 256) {
+                std::fclose(fp);
+                if (sibling_seen[first_sib]) continue;
+                sibling_seen[first_sib] = true;
+                f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(cpu);
+                continue;
+            }
+            std::fclose(fp);
+        }
+        f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(cpu);
+    }
+    f.physical_compute_cores = (phys_count > 0) ? phys_count : 1u;
+#elif defined(_WIN32)
+    SYSTEM_INFO sysinfo{};
+    GetSystemInfo(&sysinfo);
+    f.logical_cpus           = sysinfo.dwNumberOfProcessors ? sysinfo.dwNumberOfProcessors : 1u;
+    f.physical_compute_cores = f.logical_cpus;
+#else
+    f.logical_cpus           = 1u;
+    f.physical_compute_cores = 1u;
+#endif
+
+    f.io_efficiency_cores = (f.physical_compute_cores > 4) ? 2u : 1u;
+    return f;
+}
+
+} // namespace
+
+const CpuFeatures& detect_cpu_features() noexcept {
+    static const CpuFeatures kFeatures = probe_once();
+    return kFeatures;
+}
+
+} // namespace moksha
