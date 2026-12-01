@@ -313,7 +313,8 @@ void DrafterCapture::writer_loop() noexcept {
 #if !defined(_WIN32)
         int kfd = ::open(dek_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (kfd >= 0) {
-            (void)::write(kfd, dek, sizeof(dek));
+            const ssize_t kw = ::write(kfd, dek, sizeof(dek));
+            (void)kw;
             ::close(kfd);
         }
         int sfd = ::open(shard_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);

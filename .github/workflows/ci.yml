@@ -49,7 +49,7 @@ jobs:
       - name: Execute CTest Gate Matrix & Verify Zero EVEX Drift
         run: |
           ctest --test-dir build-cmake --output-on-failure
-          ZMM_CNT=$(objdump -d build-cmake/libmoksha.a build-cmake/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd' || true)
+          ZMM_CNT=$(objdump -d build-cmake/libmoksha_lib.a build-cmake/bin/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd' || true)
           test "${ZMM_CNT}" -eq 0
 
   linux-arm64-neon-i8mm:
@@ -66,7 +66,7 @@ jobs:
       - name: Run Native ARM64 Gate 0..Gate D & Synthetic Roofline Bench
         run: |
           ctest --test-dir build-arm64 --output-on-failure
-          ./build-arm64/moksha-bench --synthetic --pp 16 --tg 16
+          ./build-arm64/bin/moksha-bench --synthetic --pp 16 --tg 16
 
   windows-x64-msvc:
     name: Windows x64 (MSVC C++20 + Overlapped IOCP + WaitOnAddress)
@@ -98,4 +98,4 @@ jobs:
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build-android -j$(nproc)
-          file build-android/moksha | grep -E "ARM aarch64"
+          file build-android/bin/moksha | grep -E "ARM aarch64"
