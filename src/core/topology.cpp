@@ -144,8 +144,32 @@ CpuFeatures probe_once() noexcept {
 #elif defined(_WIN32)
     SYSTEM_INFO sysinfo{};
     GetSystemInfo(&sysinfo);
-    f.logical_cpus           = sysinfo.dwNumberOfProcessors ? sysinfo.dwNumberOfProcessors : 1u;
-    f.physical_compute_cores = f.logical_cpus;
+    f.logical_cpus = sysinfo.dwNumberOfProcessors ? sysinfo.dwNumberOfProcessors : 1u;
+
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    uint32_t phys_count = 0;
+    if (len > 0 && len <= 65536) {
+        alignas(8) uint8_t buf[65536];
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) {
+            uint8_t* ptr = buf;
+            while (ptr < buf + len && phys_count < 128) {
+                auto* cur = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(ptr);
+                if (cur->Relationship == RelationProcessorCore && cur->Processor.GroupCount > 0) {
+                    KAFFINITY mask = cur->Processor.GroupMask[0].Mask;
+                    for (uint32_t bit = 0; bit < 64; ++bit) {
+                        if ((mask >> bit) & 1ULL) {
+                            f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(bit);
+                            break; // Pick 1st hardware thread per physical core (skip SMT sibling!)
+                        }
+                    }
+                }
+                ptr += cur->Size;
+            }
+        }
+    }
+    f.physical_compute_cores = (phys_count > 0) ? phys_count : f.logical_cpus;
 #else
     f.logical_cpus           = 1u;
     f.physical_compute_cores = 1u;

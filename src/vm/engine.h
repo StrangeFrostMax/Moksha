@@ -58,13 +58,26 @@ private:
     void parallel_gemv(const TensorBinding& w, const float* x_f32, const block_q8_K* x_q8k,
                        const block_q8_0* x_q80, float* y_out, uint64_t exact_zero_mask = 0) noexcept;
 
-    void execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const LayerBindings& lb,
-                           const float* x_norm, float h_mid_l2, float* ffn_out) noexcept;
+    void execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
+                                 const float* h_in, float* proj_out) noexcept;
+
+    void execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_prefill,
+                           const LayerBindings& lb, const float* x_norm,
+                           float h_mid_l2, float* ffn_out) noexcept;
+
+    void execute_shared_expert(uint32_t layer, uint32_t seq_pos, bool is_prefill,
+                               const LayerBindings& lb, const float* x_norm,
+                               float h_mid_l2, float* accum_h) noexcept;
 
     void issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state, bool freeze_l) noexcept;
 
     void forward_single_token_internal(int32_t token, uint32_t seq_pos,
                                        bool policy_votes, float* out_logits) noexcept;
+
+    // Batched Layer-Major forward pass for (K+1)-token speculative verification:
+    // amortizes MoE expert disk loads to <= 1 read per expert across all B verify tokens!
+    void forward_verify_batch_internal(const int32_t* tokens, uint32_t B,
+                                       uint32_t base_pos) noexcept;
 
     void     record_token_history(int32_t tok) noexcept;
     void     record_route_trace(const SelectedExpert* sel, uint32_t k) noexcept;
@@ -99,6 +112,10 @@ private:
     float*            q_buf_        = nullptr;
     float*            k_buf_        = nullptr;
     float*            v_buf_        = nullptr;
+    float*            z_gate_buf_   = nullptr;
+    float*            mla_latent_   = nullptr;
+    float*            mla_kv_up_    = nullptr;
+    float*            gdn_conv_buf_ = nullptr;
     float*            attn_out_     = nullptr;
     float*            proj_out_     = nullptr;
     float*            ffn_gate_     = nullptr;
@@ -113,9 +130,12 @@ private:
     bool              rng_seeded_   = false;
 
     static constexpr uint32_t kPrefillChunk = 16;
+    static constexpr uint32_t kMaxSpecBatch = 9; // Up to K=8 draft + 1 input token
     float*            pf_h_         = nullptr;
     float*            pf_ffn_in_    = nullptr;
     float*            pf_ffn_out_   = nullptr;
+    float*            spec_h_norm_  = nullptr; // [kMaxSpecBatch * d_model]
+    float*            spec_logits_  = nullptr; // [kMaxSpecBatch * n_vocab]
     SelectedExpert*   pf_routes_    = nullptr;
 
     int32_t*          tok_hist_     = nullptr;

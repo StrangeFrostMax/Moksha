@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "src/pal/pal.h"
 #include "src/core/types.h"
+#include <cstring>
 
 namespace moksha::pal {
 
@@ -18,9 +19,9 @@ void vm_free(void* ptr, size_t /*size_bytes*/) {
 
 size_t vm_discard(void* ptr, size_t size_bytes) {
     if (!ptr || size_bytes < kSectorSize) return 0;
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t addr  = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t start = align_up_u64(addr, kSectorSize);
-    const uintptr_t end = addr + size_bytes;
+    const uintptr_t end   = addr + size_bytes;
     if (end <= start + kSectorSize) return 0;
     const size_t len = ((end - start) / kSectorSize) * kSectorSize;
     if (VirtualAlloc(reinterpret_cast<void*>(start), len, MEM_RESET, PAGE_READWRITE) != nullptr) {
@@ -41,6 +42,8 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
     if (!path || !out_fh) return false;
     *out_fh = FileHandle{-1, -1, nullptr, 0, false};
 
+    // Open primary handle with FILE_FLAG_OVERLAPPED is avoided so sync pread works cleanly;
+    // open a dedicated overlapped handle in os_direct_fd for true async IOCP!
     HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
@@ -62,13 +65,13 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
         }
     }
 
-    if (try_direct_io) {
-        HANDLE hDir = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-        if (hDir != INVALID_HANDLE_VALUE) {
-            out_fh->os_direct_fd     = reinterpret_cast<intptr_t>(hDir);
-            out_fh->direct_io_active = true;
-        }
+    const DWORD async_flags = try_direct_io ? (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
+                                            : FILE_FLAG_OVERLAPPED;
+    HANDLE hAsync = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                async_flags, nullptr);
+    if (hAsync != INVALID_HANDLE_VALUE) {
+        out_fh->os_direct_fd     = reinterpret_cast<intptr_t>(hAsync);
+        out_fh->direct_io_active = try_direct_io;
     }
     return true;
 }
@@ -87,20 +90,22 @@ void file_close(FileHandle* fh) {
         CloseHandle(reinterpret_cast<HANDLE>(fh->os_fd));
         fh->os_fd = -1;
     }
+    fh->file_size        = 0;
+    fh->direct_io_active = false;
 }
 
 bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offset, bool /*use_direct*/) {
     if (!fh || fh->os_fd == -1 || !dst) return false;
-    HANDLE h = reinterpret_cast<HANDLE>(fh->os_fd);
+    HANDLE h     = reinterpret_cast<HANDLE>(fh->os_fd);
     uint8_t* out = static_cast<uint8_t*>(dst);
-    size_t rem = len;
+    size_t rem   = len;
     uint64_t off = offset;
     while (rem > 0) {
         OVERLAPPED ov{};
         ov.Offset     = static_cast<DWORD>(off & 0xFFFFFFFFULL);
         ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-        DWORD chunk = (rem > 0x40000000ULL) ? 0x40000000U : static_cast<DWORD>(rem);
-        DWORD got   = 0;
+        DWORD chunk   = (rem > 0x40000000ULL) ? 0x40000000U : static_cast<DWORD>(rem);
+        DWORD got     = 0;
         if (!ReadFile(h, out, chunk, &got, &ov)) {
             if (GetLastError() == ERROR_HANDLE_EOF) {
                 std::memset(out, 0, rem);
@@ -119,16 +124,24 @@ bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offse
     return true;
 }
 
+// ============================================================================
+// Genuine Asynchronous Win32 Overlapped IOCP Queue (Zero Caller-Thread Stalls)
+// ============================================================================
 struct AsyncIoQueue {
-    const FileHandle* fh = nullptr;
-    HANDLE            iocp = nullptr;
-    uint32_t          in_flight = 0;
-    struct Slot {
+    static constexpr uint32_t kMaxSlots = 256;
+    struct OpSlot {
         OVERLAPPED ov;
-        uint64_t   tag;
+        uint64_t   user_tag;
+        bool       active;
     };
-    Slot              slots[128]{};
-    uint32_t          cursor = 0;
+
+    const FileHandle* fh        = nullptr;
+    HANDLE            iocp      = nullptr;
+    uint32_t          in_flight = 0;
+    OpSlot            slots[kMaxSlots]{};
+    uint64_t          sync_done[kMaxSlots]{};
+    uint32_t          sync_head = 0;
+    uint32_t          sync_cnt  = 0;
 };
 
 AsyncIoQueue* io_queue_create(const FileHandle* fh, uint32_t /*queue_depth*/, uint32_t /*worker_threads*/) {
@@ -136,7 +149,7 @@ AsyncIoQueue* io_queue_create(const FileHandle* fh, uint32_t /*queue_depth*/, ui
     auto* q = static_cast<AsyncIoQueue*>(vm_alloc(sizeof(AsyncIoQueue)));
     if (!q) return nullptr;
     q->fh = fh;
-    if (fh->direct_io_active) {
+    if (fh->os_direct_fd != -1) {
         q->iocp = CreateIoCompletionPort(reinterpret_cast<HANDLE>(fh->os_direct_fd), nullptr, 0, 0);
     }
     return q;
@@ -153,29 +166,88 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
     if (!q || !reqs) return false;
     for (uint32_t i = 0; i < n_reqs; ++i) {
         const IoReadReq& r = reqs[i];
+        const bool aligned_ok =
+            !q->fh->direct_io_active ||
+            (((reinterpret_cast<uintptr_t>(r.dst) & (kSectorSize - 1)) == 0) &&
+             ((r.offset & (kSectorSize - 1)) == 0) &&
+             ((r.len & (kSectorSize - 1)) == 0) &&
+             (r.offset + r.len <= q->fh->file_size));
+
+        int slot_idx = -1;
+        if (q->iocp && aligned_ok && r.len <= 0x7FFFFFFFU) {
+            for (uint32_t s = 0; s < AsyncIoQueue::kMaxSlots; ++s) {
+                if (!q->slots[s].active) {
+                    slot_idx = static_cast<int>(s);
+                    break;
+                }
+            }
+        }
+
+        if (slot_idx >= 0) {
+            AsyncIoQueue::OpSlot& sl = q->slots[slot_idx];
+            std::memset(&sl.ov, 0, sizeof(OVERLAPPED));
+            sl.ov.Offset     = static_cast<DWORD>(r.offset & 0xFFFFFFFFULL);
+            sl.ov.OffsetHigh = static_cast<DWORD>(r.offset >> 32);
+            sl.user_tag      = r.user_tag;
+            sl.active        = true;
+
+            DWORD got = 0;
+            BOOL ok   = ReadFile(reinterpret_cast<HANDLE>(q->fh->os_direct_fd),
+                                 r.dst, static_cast<DWORD>(r.len), &got, &sl.ov);
+            if (ok || GetLastError() == ERROR_IO_PENDING) {
+                q->in_flight++;
+                continue;
+            }
+            sl.active = false;
+        }
+
+        // Unaligned tail or exhausted IOCP slots -> buffered fallback read
         (void)file_pread_sync(q->fh, r.dst, r.len, r.offset, false);
-        q->slots[q->cursor & 127].tag = r.user_tag;
-        q->cursor++;
+        const uint32_t tail = (q->sync_head + q->sync_cnt) % AsyncIoQueue::kMaxSlots;
+        q->sync_done[tail]  = r.user_tag;
+        q->sync_cnt++;
         q->in_flight++;
     }
     return true;
 }
 
-uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t /*min_complete*/, uint64_t* out_tags, uint32_t max_tags) {
-    if (!q || q->in_flight == 0) return 0;
-    uint32_t n = 0;
-    while (q->in_flight > 0 && n < max_tags) {
-        const uint32_t idx = (q->cursor - q->in_flight) & 127;
-        if (out_tags) out_tags[n] = q->slots[idx].tag;
+uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tags, uint32_t max_tags) {
+    if (!q || q->in_flight == 0 || max_tags == 0) return 0;
+    if (min_complete > q->in_flight) min_complete = q->in_flight;
+
+    uint32_t reaped = 0;
+    while (q->sync_cnt > 0 && reaped < max_tags) {
+        if (out_tags) out_tags[reaped] = q->sync_done[q->sync_head];
+        q->sync_head = (q->sync_head + 1) % AsyncIoQueue::kMaxSlots;
+        q->sync_cnt--;
         q->in_flight--;
-        n++;
+        reaped++;
     }
-    return n;
+
+    while (q->iocp && q->in_flight > 0 && reaped < max_tags) {
+        const DWORD timeout_ms = (reaped < min_complete) ? INFINITE : 0;
+        DWORD bytes      = 0;
+        ULONG_PTR key    = 0;
+        LPOVERLAPPED pov = nullptr;
+        BOOL ok = GetQueuedCompletionStatus(q->iocp, &bytes, &key, &pov, timeout_ms);
+        if (!pov) {
+            if (!ok && GetLastError() == WAIT_TIMEOUT) break;
+            break;
+        }
+        auto* sl = reinterpret_cast<AsyncIoQueue::OpSlot*>(pov);
+        if (out_tags) out_tags[reaped] = sl->user_tag;
+        sl->active = false;
+        q->in_flight--;
+        reaped++;
+    }
+    return reaped;
 }
 
 void io_queue_WaitAll(AsyncIoQueue* q) {
     uint64_t tags[32];
-    while (q && q->in_flight > 0) io_queue_reap(q, 1, tags, 32);
+    while (q && q->in_flight > 0) {
+        (void)io_queue_reap(q, 1, tags, 32);
+    }
 }
 
 bool io_queue_uses_kernel_ring(const AsyncIoQueue* q) {

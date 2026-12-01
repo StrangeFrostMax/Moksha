@@ -26,6 +26,8 @@ void print_usage(const char* prog) {
         "  --seed <uint64>       Deterministic SplitMix64 RNG seed\n"
         "  --drafter-log <dir>   Enable Discard-Driven Drafter Refresh v3.1 capture\n"
         "  --no-log              Privacy override: never capture drafter segments\n"
+        "  --sidecar <file.bp>   Stream coalesced/bitplane experts from .moksha.bp sidecar\n"
+        "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
         "  --telemetry <file>    Write self-describing JSONL telemetry\n",
         MOKSHA_VERSION_MAJOR, MOKSHA_VERSION_MINOR, MOKSHA_VERSION_PATCH, prog);
 }

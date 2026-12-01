@@ -6,106 +6,398 @@ namespace moksha {
 
 namespace {
 
-bool get_arch_u32(const GgufReader& g, const char* arch, const char* suffix, uint32_t* out) noexcept {
-    char key[128];
-    std::snprintf(key, sizeof(key), "%s.%s", arch, suffix);
-    return g.get_u32(key, out);
+bool str_eq(const char* a, const char* b) noexcept {
+    return std::strcmp(a, b) == 0;
 }
 
-bool get_arch_f32(const GgufReader& g, const char* arch, const char* suffix, float* out) noexcept {
-    char key[128];
-    std::snprintf(key, sizeof(key), "%s.%s", arch, suffix);
-    return g.get_f32(key, out);
+bool str_starts(const char* s, const char* prefix) noexcept {
+    return std::strncmp(s, prefix, std::strlen(prefix)) == 0;
 }
 
-bool get_arch_bool(const GgufReader& g, const char* arch, const char* suffix, bool* out) noexcept {
-    char key[128];
-    std::snprintf(key, sizeof(key), "%s.%s", arch, suffix);
-    return g.get_bool(key, out);
+bool str_contains(const char* s, const char* needle) noexcept {
+    return std::strstr(s, needle) != nullptr;
+}
+
+void make_key(char* dst, size_t cap, const char* arch, const char* suffix) noexcept {
+    std::snprintf(dst, cap, "%s.%s", arch, suffix);
+}
+
+uint32_t get_u32_or(const GgufReader& gguf, const char* key, uint32_t def_val) noexcept {
+    uint32_t v = 0;
+    return gguf.get_u32(key, &v) ? v : def_val;
+}
+
+float get_f32_or(const GgufReader& gguf, const char* key, float def_val) noexcept {
+    float v = 0.0f;
+    return gguf.get_f32(key, &v) ? v : def_val;
+}
+
+bool get_bool_or(const GgufReader& gguf, const char* key, bool def_val) noexcept {
+    bool v = false;
+    return gguf.get_bool(key, &v) ? v : def_val;
+}
+
+bool layer_tensor_exists(const GgufReader& gguf, uint32_t l, const char* suffix) noexcept {
+    char name[96];
+    std::snprintf(name, sizeof(name), "blk.%u.%s", l, suffix);
+    return gguf.find_tensor(name) != nullptr;
 }
 
 } // namespace
 
 bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept {
     if (!out_hp) return false;
-    std::memset(out_hp, 0, sizeof(ModelHParams));
+    *out_hp = ModelHParams{};
 
     GgufStrView arch_sv{};
-    if (!gguf.get_str("general.architecture", &arch_sv) || arch_sv.len == 0 || arch_sv.len >= 31) {
+    if (!gguf.get_str("general.architecture", &arch_sv) || !arch_sv.ptr ||
+        arch_sv.len == 0 || arch_sv.len >= sizeof(out_hp->arch) - 1) {
         return false;
     }
     std::memcpy(out_hp->arch, arch_sv.ptr, static_cast<size_t>(arch_sv.len));
     out_hp->arch[arch_sv.len] = '\0';
-    const char* a = out_hp->arch;
+    const char* arch = out_hp->arch;
 
-    if (!get_arch_u32(gguf, a, "block_count", &out_hp->n_layers) ||
-        !get_arch_u32(gguf, a, "embedding_length", &out_hp->d_model) ||
-        !get_arch_u32(gguf, a, "attention.head_count", &out_hp->n_heads)) {
+    char model_name[96] = {0};
+    GgufStrView name_sv{};
+    if (gguf.get_str("general.name", &name_sv) && name_sv.ptr && name_sv.len > 0) {
+        const size_t n = (name_sv.len < 95) ? static_cast<size_t>(name_sv.len) : 95;
+        std::memcpy(model_name, name_sv.ptr, n);
+        model_name[n] = '\0';
+    }
+
+    // ------------------------------------------------------------------------
+    // Architecture Family Classification
+    // ------------------------------------------------------------------------
+    if (str_eq(arch, "qwen3_8_flash") || str_eq(arch, "qwen38flash") || str_eq(arch, "qwen3_8") ||
+        (str_starts(arch, "qwen3") && (str_contains(model_name, "3.8") || str_contains(model_name, "Flash")))) {
+        out_hp->family           = ArchFamily::QWEN3_8_FLASH;
+        out_hp->rope_neox        = true;
+        out_hp->has_qk_norm      = true;
+        out_hp->gdn_layer_stride = 4; // 3 Gated DeltaNet layers : 1 Full Attention layer
+        out_hp->rope_freq_base   = 1000000.0f;
+    } else if (str_eq(arch, "qwen3next") || str_eq(arch, "qwen3_5_moe") || str_eq(arch, "qwen35moe") ||
+               str_eq(arch, "qwen3_5")) {
+        out_hp->family           = ArchFamily::QWEN3_NEXT;
+        out_hp->rope_neox        = true;
+        out_hp->has_qk_norm      = true;
+        out_hp->gdn_layer_stride = 4;
+        out_hp->rope_freq_base   = 1000000.0f;
+    } else if (str_eq(arch, "qwen3moe") || str_eq(arch, "qwen3")) {
+        out_hp->family         = ArchFamily::QWEN3_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->has_qk_norm    = true;
+        out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "qwen2moe") || str_eq(arch, "qwen2")) {
+        out_hp->family         = ArchFamily::QWEN2_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "deepseek_v4") || str_eq(arch, "deepseek_v4_1") || str_eq(arch, "deepseek4") ||
+               (str_starts(arch, "deepseek") && (str_contains(model_name, "V4") || str_contains(model_name, "v4")))) {
+        out_hp->family      = ArchFamily::DEEPSEEK_V4;
+        out_hp->router_func = RouterFunc::SIGMOID;
+    } else if (str_starts(arch, "deepseek2") || str_starts(arch, "deepseek3") || str_eq(arch, "deepseek")) {
+        out_hp->family = ArchFamily::DEEPSEEK_V2_3;
+        if (str_starts(arch, "deepseek3")) out_hp->router_func = RouterFunc::SIGMOID;
+    } else if (str_eq(arch, "flint") || str_eq(arch, "flint_moe") || str_starts(arch, "flint")) {
+        out_hp->family      = ArchFamily::FLINT_MOE;
+        out_hp->rope_neox   = true;
+        out_hp->has_qk_norm = true;
+    } else if (str_eq(arch, "llama4")) {
+        out_hp->family         = ArchFamily::LLAMA4_MOE;
+        out_hp->router_func    = RouterFunc::SIGMOID;
+        out_hp->no_rope_stride = 4; // iRoPE: every 4th layer is global NoPE
+        out_hp->swa_window     = 8192;
+    } else if (str_eq(arch, "kimi_k2") || str_starts(arch, "kimi")) {
+        out_hp->family      = ArchFamily::KIMI_K2;
+        out_hp->router_func = RouterFunc::SIGMOID;
+    } else if (str_eq(arch, "glm4_moe") || str_eq(arch, "glm5_moe") || str_starts(arch, "glm4moe") ||
+               str_starts(arch, "glm5")) {
+        out_hp->family      = ArchFamily::GLM_MOE;
+        out_hp->router_func = RouterFunc::SIGMOID;
+        out_hp->has_qk_norm = true;
+    } else if (str_starts(arch, "minimax")) {
+        out_hp->family           = ArchFamily::MINIMAX_MOE;
+        out_hp->rope_neox        = true;
+        out_hp->gdn_layer_stride = 8; // MiniMax-M1/M2: 7 linear GDN : 1 Full Attention
+    } else if (str_eq(arch, "gpt-oss") || str_eq(arch, "gpt_oss")) {
+        out_hp->family       = ArchFamily::GPT_OSS;
+        out_hp->act_kind     = ActKind::SWIGLU_OAI;
+        out_hp->swiglu_limit = 7.0f;
+        out_hp->rope_neox    = true;
+    } else if (str_starts(arch, "nemotron")) {
+        out_hp->family   = ArchFamily::NEMOTRON_H;
+        out_hp->act_kind = ActKind::RELU2;
+    } else if (str_starts(arch, "gemma")) {
+        out_hp->family    = ArchFamily::GEMMA3_4;
+        out_hp->act_kind  = ActKind::GELU;
+        out_hp->rope_neox = true;
+    } else if (str_eq(arch, "step3_5_flash") || str_starts(arch, "step3") ||
+               str_eq(arch, "dots1") || str_starts(arch, "hunyuan") ||
+               str_starts(arch, "ernie4_5") || str_starts(arch, "granitemoe") ||
+               str_starts(arch, "mimo") || str_starts(arch, "olmoe") || str_starts(arch, "arctic")) {
+        out_hp->family    = ArchFamily::INTELLIGENT_MOE;
+        out_hp->rope_neox = true;
+        if (str_eq(arch, "dots1")) out_hp->router_func = RouterFunc::SIGMOID;
+    } else if (str_eq(arch, "llama") || str_eq(arch, "mistral")) {
+        out_hp->family = ArchFamily::LLAMA_DENSE;
+    } else {
+        out_hp->family = ArchFamily::MIXTRAL;
+    }
+
+    char key[128];
+    make_key(key, sizeof(key), arch, "embedding_length");
+    if (!gguf.get_u32(key, &out_hp->d_model) || out_hp->d_model == 0) return false;
+
+    make_key(key, sizeof(key), arch, "block_count");
+    if (!gguf.get_u32(key, &out_hp->n_layers) || out_hp->n_layers == 0 ||
+        out_hp->n_layers > ModelHParams::kMaxLayers) {
         return false;
     }
 
-    if (!get_arch_u32(gguf, a, "attention.head_count_kv", &out_hp->n_kv_heads)) {
+    make_key(key, sizeof(key), arch, "attention.head_count");
+    if (!gguf.get_u32(key, &out_hp->n_heads) || out_hp->n_heads == 0) return false;
+
+    make_key(key, sizeof(key), arch, "attention.head_count_kv");
+    out_hp->n_kv_heads = get_u32_or(gguf, key, out_hp->n_heads);
+    if (out_hp->n_kv_heads == 0 || (out_hp->n_heads % out_hp->n_kv_heads) != 0) {
         out_hp->n_kv_heads = out_hp->n_heads;
     }
-    if (!get_arch_u32(gguf, a, "attention.key_length", &out_hp->head_dim)) {
-        out_hp->head_dim = out_hp->d_model / out_hp->n_heads;
+
+    make_key(key, sizeof(key), arch, "attention.key_length");
+    out_hp->head_dim = get_u32_or(gguf, key, out_hp->d_model / out_hp->n_heads);
+    if (out_hp->head_dim == 0 || out_hp->head_dim > 1024) return false;
+
+    make_key(key, sizeof(key), arch, "attention.value_length");
+    out_hp->v_head_dim = get_u32_or(gguf, key, out_hp->head_dim);
+    if (out_hp->v_head_dim == 0 || out_hp->v_head_dim > 1024) out_hp->v_head_dim = out_hp->head_dim;
+
+    // Multi-Head Latent Attention (MLA: DeepSeek V2/V3/V4/V4.1 & Kimi-K2)
+    make_key(key, sizeof(key), arch, "attention.q_lora_rank");
+    out_hp->q_lora_rank = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "attention.kv_lora_rank");
+    out_hp->kv_lora_rank = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "attention.qk_nope_head_dim");
+    out_hp->qk_nope_head_dim = get_u32_or(gguf, key, 0);
+    if (out_hp->qk_nope_head_dim == 0) {
+        make_key(key, sizeof(key), arch, "attention.key_length_mla");
+        out_hp->qk_nope_head_dim = get_u32_or(gguf, key, 0);
     }
 
-    (void)get_arch_u32(gguf, a, "feed_forward_length", &out_hp->n_ff);
-    (void)get_arch_u32(gguf, a, "expert_feed_forward_length", &out_hp->n_ff_exp);
-    (void)get_arch_u32(gguf, a, "expert_count", &out_hp->n_experts);
-    (void)get_arch_u32(gguf, a, "expert_used_count", &out_hp->n_experts_used);
-    (void)get_arch_u32(gguf, a, "expert_shared_count", &out_hp->n_shared_experts);
-    (void)get_arch_u32(gguf, a, "leading_dense_block_count", &out_hp->n_dense_lead_layers);
-    (void)get_arch_u32(gguf, a, "attention.sliding_window", &out_hp->swa_window);
-    (void)get_arch_u32(gguf, a, "ssm.gdn_layer_stride", &out_hp->gdn_layer_stride);
-
-    if (out_hp->is_moe() && out_hp->n_ff_exp == 0) {
-        out_hp->n_ff_exp = out_hp->n_ff;
+    make_key(key, sizeof(key), arch, "attention.qk_rope_head_dim");
+    out_hp->qk_rope_head_dim = get_u32_or(gguf, key, 0);
+    if (out_hp->qk_rope_head_dim == 0) {
+        make_key(key, sizeof(key), arch, "attention.rope_dimension_count");
+        out_hp->qk_rope_head_dim = get_u32_or(gguf, key, 0);
     }
 
-    out_hp->rms_eps = 1e-5f;
-    (void)get_arch_f32(gguf, a, "attention.layer_norm_rms_epsilon", &out_hp->rms_eps);
-    out_hp->rope_freq_base = 10000.0f;
-    (void)get_arch_f32(gguf, a, "rope.freq_base", &out_hp->rope_freq_base);
-    out_hp->router_weight_scale = 1.0f;
-    (void)get_arch_f32(gguf, a, "expert_weights_scale", &out_hp->router_weight_scale);
-
-    out_hp->router_norm_topk = true;
-    (void)get_arch_bool(gguf, a, "expert_weights_norm", &out_hp->router_norm_topk);
-
-    // Architecture-specific defaults
-    const bool is_qwen     = (std::strncmp(a, "qwen", 4) == 0);
-    const bool is_deepseek = (std::strncmp(a, "deepseek", 8) == 0);
-    const bool is_nemotron = (std::strncmp(a, "nemotron", 8) == 0);
-    const bool is_gemma    = (std::strncmp(a, "gemma", 5) == 0);
-
-    out_hp->rope_neox = is_qwen || is_nemotron;
-    (void)get_arch_bool(gguf, a, "rope.neox_style", &out_hp->rope_neox);
-
-    out_hp->act_kind = is_nemotron ? ActKind::RELU2 : (is_gemma ? ActKind::GELU : ActKind::SWIGLU);
-    uint32_t act_override = 0;
-    if (get_arch_u32(gguf, a, "ffn.activation", &act_override) && act_override <= 2) {
-        out_hp->act_kind = static_cast<ActKind>(act_override);
+    if (out_hp->kv_lora_rank > 0 || layer_tensor_exists(gguf, 0, "attn_kv_a_mqa.weight")) {
+        out_hp->use_mla = true;
+        if (out_hp->qk_rope_head_dim == 0) {
+            make_key(key, sizeof(key), arch, "rope.dimension_count");
+            out_hp->qk_rope_head_dim = get_u32_or(gguf, key, 64);
+        }
+        if (out_hp->qk_nope_head_dim == 0) {
+            out_hp->qk_nope_head_dim = (out_hp->head_dim > out_hp->qk_rope_head_dim)
+                                           ? (out_hp->head_dim - out_hp->qk_rope_head_dim)
+                                           : 128;
+        }
+        out_hp->head_dim = out_hp->qk_nope_head_dim + out_hp->qk_rope_head_dim;
+        if (out_hp->v_head_dim == 0) out_hp->v_head_dim = out_hp->qk_nope_head_dim;
+        out_hp->rope_dim = out_hp->qk_rope_head_dim;
     }
 
-    out_hp->router_func = is_deepseek ? RouterFunc::SIGMOID : RouterFunc::SOFTMAX;
-    uint32_t gfunc = 0;
-    if (get_arch_u32(gguf, a, "expert_gating_func", &gfunc)) {
-        out_hp->router_func = (gfunc == 2) ? RouterFunc::SIGMOID : RouterFunc::SOFTMAX;
+    make_key(key, sizeof(key), arch, "rope.dimension_count");
+    out_hp->rope_dim = get_u32_or(gguf, key, out_hp->rope_dim ? out_hp->rope_dim : out_hp->head_dim);
+    if (out_hp->rope_dim == 0 || out_hp->rope_dim > out_hp->head_dim) {
+        out_hp->rope_dim = out_hp->head_dim;
     }
 
-    // Determine n_vocab from token_embd.weight or tokenizer.ggml.tokens
-    const GgufTensorInfo* embd = gguf.find_tensor("token_embd.weight");
-    if (!embd) return false;
-    out_hp->n_vocab = static_cast<uint32_t>(embd->ne[1]);
-    (void)get_arch_u32(gguf, a, "vocab_size", &out_hp->n_vocab);
+    make_key(key, sizeof(key), arch, "context_length");
+    out_hp->n_ctx_train = get_u32_or(gguf, key, 4096);
+
+    make_key(key, sizeof(key), arch, "feed_forward_length");
+    out_hp->n_ff = get_u32_or(gguf, key, out_hp->d_model * 4);
+
+    // Gated DeltaNet parameters
+    make_key(key, sizeof(key), arch, "ssm.conv_kernel");
+    out_hp->gdn_conv_kernel = get_u32_or(gguf, key, 4);
+    if (out_hp->gdn_conv_kernel < 2 || out_hp->gdn_conv_kernel > 8) out_hp->gdn_conv_kernel = 4;
+
+    make_key(key, sizeof(key), arch, "full_attention_interval");
+    out_hp->gdn_layer_stride = get_u32_or(gguf, key, out_hp->gdn_layer_stride);
+    out_hp->gdn_layer_stride = get_u32_or(gguf, "moksha.gdn_layer_stride", out_hp->gdn_layer_stride);
+
+    // MoE parameters
+    make_key(key, sizeof(key), arch, "expert_count");
+    out_hp->n_experts = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "expert_used_count");
+    out_hp->n_experts_used = get_u32_or(gguf, key, out_hp->n_experts > 1 ? 2u : 0u);
+
+    make_key(key, sizeof(key), arch, "expert_shared_count");
+    out_hp->n_shared_experts = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "leading_dense_block_count");
+    out_hp->n_dense_lead_layers = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "expert_feed_forward_length");
+    out_hp->n_ff_exp = get_u32_or(gguf, key, out_hp->n_ff);
+
+    make_key(key, sizeof(key), arch, "expert_shared_feed_forward_length");
+    uint32_t shared_ff = 0;
+    if (gguf.get_u32(key, &shared_ff) && shared_ff > 0 && out_hp->n_shared_experts > 0) {
+        out_hp->n_ff = shared_ff;
+    }
+
+    make_key(key, sizeof(key), arch, "expert_gating_func");
+    uint32_t gating_id = 99;
+    if (gguf.get_u32(key, &gating_id)) {
+        if (gating_id == 2) out_hp->router_func = RouterFunc::SIGMOID;
+        else if (gating_id == 1) out_hp->router_func = RouterFunc::SOFTMAX;
+    }
+
+    make_key(key, sizeof(key), arch, "expert_weights_scale");
+    out_hp->router_weight_scale = get_f32_or(gguf, key, out_hp->router_weight_scale);
+
+    make_key(key, sizeof(key), arch, "expert_weights_norm");
+    out_hp->router_norm_topk = get_bool_or(gguf, key, out_hp->router_norm_topk);
+
+    make_key(key, sizeof(key), arch, "n_group");
+    out_hp->n_expert_groups = get_u32_or(gguf, key, 1);
+    make_key(key, sizeof(key), arch, "expert_group_count");
+    out_hp->n_expert_groups = get_u32_or(gguf, key, out_hp->n_expert_groups);
+    if (out_hp->n_expert_groups == 0) out_hp->n_expert_groups = 1;
+
+    make_key(key, sizeof(key), arch, "topk_group");
+    out_hp->topk_group = get_u32_or(gguf, key, out_hp->n_expert_groups);
+    make_key(key, sizeof(key), arch, "expert_group_used_count");
+    out_hp->topk_group = get_u32_or(gguf, key, out_hp->topk_group);
+    if (out_hp->topk_group == 0 || out_hp->topk_group > out_hp->n_expert_groups) {
+        out_hp->topk_group = out_hp->n_expert_groups;
+    }
+
+    // FLINT MoE & adaptive variable-K parameters
+    make_key(key, sizeof(key), arch, "expert_null_count");
+    out_hp->n_null_experts = get_u32_or(gguf, key, 0);
+    out_hp->n_null_experts = get_u32_or(gguf, "moksha.null_expert_count", out_hp->n_null_experts);
+
+    make_key(key, sizeof(key), arch, "expert_prob_threshold");
+    out_hp->router_prob_threshold = get_f32_or(gguf, key, 0.0f);
+    out_hp->router_prob_threshold = get_f32_or(gguf, "moksha.router_prob_threshold", out_hp->router_prob_threshold);
+
+    make_key(key, sizeof(key), arch, "expert_top_p");
+    out_hp->router_top_p = get_f32_or(gguf, key, 1.0f);
+    out_hp->router_top_p = get_f32_or(gguf, "moksha.router_top_p", out_hp->router_top_p);
+
+    // Activation override (moksha.activation string OR <arch>.ffn_activation enum)
+    GgufStrView act_sv{};
+    if (gguf.get_str("moksha.activation", &act_sv) && act_sv.ptr) {
+        if (act_sv.len == 5 && std::memcmp(act_sv.ptr, "relu2", 5) == 0) {
+            out_hp->act_kind = ActKind::RELU2;
+        } else if (act_sv.len == 4 && std::memcmp(act_sv.ptr, "gelu", 4) == 0) {
+            out_hp->act_kind = ActKind::GELU;
+        }
+    }
+    make_key(key, sizeof(key), arch, "ffn_activation");
+    uint32_t act_id = 99;
+    if (gguf.get_u32(key, &act_id)) {
+        if (act_id == 1) out_hp->act_kind = ActKind::RELU2;
+        else if (act_id == 2) out_hp->act_kind = ActKind::GELU;
+        else if (act_id == 3) out_hp->act_kind = ActKind::SWIGLU_OAI;
+    }
+
+    // Norms, RoPE, SWA, iRoPE
+    make_key(key, sizeof(key), arch, "attention.layer_norm_rms_epsilon");
+    out_hp->rms_eps = get_f32_or(gguf, key, 1e-5f);
+
+    make_key(key, sizeof(key), arch, "rope.freq_base");
+    out_hp->rope_freq_base = get_f32_or(gguf, key, out_hp->rope_freq_base);
+
+    make_key(key, sizeof(key), arch, "attention.sliding_window");
+    out_hp->swa_window = get_u32_or(gguf, key, out_hp->swa_window);
+
+    make_key(key, sizeof(key), arch, "no_rope_interval");
+    out_hp->no_rope_stride = get_u32_or(gguf, key, out_hp->no_rope_stride);
+    make_key(key, sizeof(key), arch, "no_rope_layer_step");
+    out_hp->no_rope_stride = get_u32_or(gguf, key, out_hp->no_rope_stride);
+
+    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+        if (layer_tensor_exists(gguf, l, "attn_q_norm.weight")) {
+            out_hp->has_qk_norm = true;
+            break;
+        }
+    }
+    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+        if (layer_tensor_exists(gguf, l, "ffn_gate_inp_shexp.weight")) {
+            out_hp->shared_expert_gated = true;
+            break;
+        }
+    }
+
+    // Vocab size
+    make_key(key, sizeof(key), arch, "vocab_size");
+    out_hp->n_vocab = get_u32_or(gguf, key, 0);
+    if (out_hp->n_vocab == 0) {
+        if (const GgufKvEntry* tk = gguf.find_kv("tokenizer.ggml.tokens")) {
+            if (tk->type == GgufValType::ARRAY) {
+                out_hp->n_vocab = static_cast<uint32_t>(tk->arr_count);
+            }
+        }
+    }
+    if (out_hp->n_vocab == 0) {
+        if (const auto* tok_embd = gguf.find_tensor("token_embd.weight")) {
+            out_hp->n_vocab = static_cast<uint32_t>(tok_embd->ne[1]);
+        }
+    }
+    if (out_hp->n_vocab == 0) return false;
 
     out_hp->tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
-    out_hp->has_mtp_head        = (gguf.find_tensor("mtp.proj.weight") != nullptr);
+    out_hp->has_mtp_head        = (gguf.find_tensor("mtp.proj.weight") != nullptr ||
+                                   gguf.find_tensor("mtp_proj.weight") != nullptr ||
+                                   gguf.find_tensor("mtp.0.eh_proj.weight") != nullptr);
 
-    return (out_hp->n_vocab > 0 && out_hp->d_model > 0 && out_hp->n_heads > 0 &&
-            out_hp->n_kv_heads > 0 && (out_hp->n_heads % out_hp->n_kv_heads == 0));
+    // Build exact per-layer schedule (GDN, MLA, iRoPE, SWA, Leading Dense + MoE)
+    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+        LayerSpec& ls     = out_hp->layers[l];
+        ls.attn_kind      = out_hp->use_mla ? LayerAttnKind::MLA_ATTENTION : LayerAttnKind::FULL_ATTENTION;
+        ls.sliding_window = 0;
+        ls.use_rope       = true;
+        ls.is_moe         = out_hp->is_moe() && (l >= out_hp->n_dense_lead_layers);
+
+        if (ls.is_moe && !layer_tensor_exists(gguf, l, "ffn_gate_inp.weight")) {
+            ls.is_moe = false;
+        }
+
+        // Llama-4 iRoPE: every Nth layer skips RoPE (NoPE global attention)
+        if (out_hp->no_rope_stride > 0) {
+            if (((l + 1) % out_hp->no_rope_stride) == 0) {
+                ls.use_rope       = false;
+                ls.sliding_window = 0;
+            } else if (out_hp->swa_window > 0) {
+                ls.attn_kind      = LayerAttnKind::SLIDING_WINDOW;
+                ls.sliding_window = out_hp->swa_window;
+            }
+        }
+
+        const bool has_gdn_tensors =
+            layer_tensor_exists(gguf, l, "ssm_conv1d.weight") ||
+            layer_tensor_exists(gguf, l, "ssm_alpha.weight") ||
+            layer_tensor_exists(gguf, l, "ssm_in.weight");
+
+        if (has_gdn_tensors || (!out_hp->use_mla && out_hp->gdn_layer_stride > 1 &&
+                                (((l + 1) % out_hp->gdn_layer_stride) != 0))) {
+            ls.attn_kind = LayerAttnKind::GATED_DELTANET;
+            ls.use_rope  = false;
+        } else if (out_hp->swa_window > 0 && out_hp->no_rope_stride == 0 && !out_hp->use_mla) {
+            ls.attn_kind      = LayerAttnKind::SLIDING_WINDOW;
+            ls.sliding_window = out_hp->swa_window;
+        }
+    }
+
+    return true;
 }
 
 } // namespace moksha

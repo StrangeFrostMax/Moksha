@@ -461,12 +461,14 @@ void scalar_rmsnorm(float* MOKSHA_RESTRICT dst, const float* MOKSHA_RESTRICT x,
 }
 
 void scalar_rope_inplace(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint32_t head_dim,
-                         uint32_t pos, float freq_base, bool neox_style) noexcept {
-    const uint32_t half = head_dim / 2;
+                         uint32_t rope_dim, uint32_t pos, float freq_base, bool neox_style) noexcept {
+    const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
+    if (rdim == 0) return;
+    const uint32_t half = rdim / 2;
     for (uint32_t h = 0; h < n_heads; ++h) {
         float* v = qk + static_cast<size_t>(h) * head_dim;
         for (uint32_t i = 0; i < half; ++i) {
-            const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+            const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
             const float angle = static_cast<float>(pos) * freq;
             const float c     = std::cos(angle);
             const float s     = std::sin(angle);
@@ -504,11 +506,48 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
         }
         return;
     }
+    if (kind == ActKind::SWIGLU_OAI) {
+        for (size_t i = 0; i < n; ++i) {
+            const float g = (gate[i] > 7.0f) ? 7.0f : gate[i];
+            const float u = (up[i] > 7.0f) ? 7.0f : ((up[i] < -7.0f) ? -7.0f : up[i]);
+            const float silu = g / (1.0f + std::exp(-1.702f * g));
+            out[i] = silu * (u + 1.0f);
+        }
+        return;
+    }
     // Default: SwiGLU = SiLU(gate) * up
     for (size_t i = 0; i < n; ++i) {
         const float g = gate[i];
         const float silu = g / (1.0f + std::exp(-g));
         out[i] = silu * up[i];
+    }
+}
+
+void scalar_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
+                          GgmlType up_t, const void* w_up,
+                          const float* x_f32, const block_q8_K* x_q8k, const block_q8_0* x_q80,
+                          ActKind act, float* hidden_out, size_t ffn_dim, size_t n_embd,
+                          uint64_t x_zero_mask, bool is_cold_stream) noexcept {
+    const size_t gate_rb = w_gate ? ggml_row_bytes(gate_t, n_embd) : 0;
+    const size_t up_rb   = ggml_row_bytes(up_t, n_embd);
+    const auto* g_ptr    = static_cast<const uint8_t*>(w_gate);
+    const auto* u_ptr    = static_cast<const uint8_t*>(w_up);
+
+    constexpr size_t kTile = 16;
+    alignas(64) float g_tile[kTile];
+    alignas(64) float u_tile[kTile];
+
+    for (size_t r = 0; r < ffn_dim; r += kTile) {
+        const size_t chunk = (r + kTile <= ffn_dim) ? kTile : (ffn_dim - r);
+        kt.gemv_rows(up_t, u_ptr + r * up_rb, x_f32, x_q8k, x_q80,
+                     u_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
+        if (g_ptr && act != ActKind::RELU2) {
+            kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
+                         g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
+            kt.act_fused(act, g_tile, u_tile, hidden_out + r, chunk);
+        } else {
+            kt.act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk);
+        }
     }
 }
 
@@ -523,7 +562,8 @@ const KernelTable& get_scalar_kernels() noexcept {
         &scalar_dequant_row,
         &scalar_rmsnorm,
         &scalar_rope_inplace,
-        &scalar_act_fused
+        &scalar_act_fused,
+        &scalar_fused_gate_up
     };
     return kScalar;
 }

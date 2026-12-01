@@ -6,77 +6,78 @@ namespace {
 
 constexpr uint32_t kRowTile = 64;
 
-struct FlatGateUpCtx {
+struct DecodeFusedUpCtx {
     const ModelHParams* hp;
     const KernelTable*  kernels;
     const ExpertPtrs*   ptrs;
-    const float*        x_norm;
+    const float*        x_f32;
     const block_q8_K*   x_q8k;
     const block_q8_0*   x_q80;
     uint64_t            x_zero_mask;
+    float*              exp_mid;
     uint32_t            tiles_per_exp;
-    float*              gate_buf;
-    float*              up_buf;
-    float*              mid_buf;
 };
 
-void flat_gate_up_worker(uint32_t tile_idx, uint32_t /*thread_idx*/, void* raw) noexcept {
-    auto* c = static_cast<FlatGateUpCtx*>(raw);
-    const uint32_t r_idx   = tile_idx / c->tiles_per_exp;
-    const uint32_t sub_t   = tile_idx % c->tiles_per_exp;
-    const size_t   row0    = static_cast<size_t>(sub_t) * kRowTile;
-    const size_t   n_ff    = c->hp->n_ff_exp;
-    const size_t   d_model = c->hp->d_model;
-    const size_t   nrows   = (row0 + kRowTile <= n_ff) ? kRowTile : (n_ff - row0);
+void decode_fused_up_task(uint32_t flat_tile, uint32_t /*tid*/, void* raw) noexcept {
+    auto* c = static_cast<DecodeFusedUpCtx*>(raw);
+    const uint32_t k_idx = flat_tile / c->tiles_per_exp;
+    const uint32_t r0    = (flat_tile % c->tiles_per_exp) * kRowTile;
+    const uint32_t n_ff  = c->hp->n_ff_exp;
+    if (r0 >= n_ff) return;
+    const uint32_t nr = (r0 + kRowTile <= n_ff) ? kRowTile : (n_ff - r0);
 
-    const ExpertPtrs& ep = c->ptrs[r_idx];
-    float* g_out = c->gate_buf + static_cast<size_t>(r_idx) * n_ff + row0;
-    float* u_out = c->up_buf   + static_cast<size_t>(r_idx) * n_ff + row0;
-    float* m_out = c->mid_buf  + static_cast<size_t>(r_idx) * n_ff + row0;
+    const ExpertPtrs& ep = c->ptrs[k_idx];
+    const uint32_t d_mod = c->hp->d_model;
+    float* mid_dst       = c->exp_mid + (static_cast<size_t>(k_idx) * n_ff + r0);
 
+    const size_t up_rb   = ggml_row_bytes(ep.up_type, d_mod);
+    const void*  up_sub  = static_cast<const uint8_t*>(ep.up) + static_cast<size_t>(r0) * up_rb;
+    const void*  gate_sub = nullptr;
     if (ep.gate) {
-        const auto* gw = static_cast<const uint8_t*>(ep.gate) + row0 * ggml_row_bytes(ep.gate_type, d_model);
-        c->kernels->gemv_rows(ep.gate_type, gw, c->x_norm, c->x_q8k, c->x_q80,
-                              g_out, nrows, d_model, c->x_zero_mask, ep.is_cold_transient);
+        const size_t gate_rb = ggml_row_bytes(ep.gate_type, d_mod);
+        gate_sub = static_cast<const uint8_t*>(ep.gate) + static_cast<size_t>(r0) * gate_rb;
     }
-    const auto* uw = static_cast<const uint8_t*>(ep.up) + row0 * ggml_row_bytes(ep.up_type, d_model);
-    c->kernels->gemv_rows(ep.up_type, uw, c->x_norm, c->x_q8k, c->x_q80,
-                          u_out, nrows, d_model, c->x_zero_mask, ep.is_cold_transient);
 
-    // Fused in-cache activation (SwiGLU / ReLU2 / GELU) right while g_out & u_out sit in L1D!
-    c->kernels->act_fused(c->hp->act_kind, g_out, u_out, m_out, nrows);
+    // L1D-resident 16-row micro-tile fusion: Gate + Up + Activation directly into exp_mid!
+    // Zero intermediate DRAM writes to exp_gate / exp_up!
+    c->kernels->fused_gate_up(*c->kernels, ep.gate_type, gate_sub, ep.up_type, up_sub,
+                              c->x_f32, c->x_q8k, c->x_q80, c->hp->act_kind,
+                              mid_dst, nr, d_mod, c->x_zero_mask, ep.is_cold_transient);
 }
 
-struct FlatDownCtx {
+struct DecodeDownCtx {
     const ModelHParams* hp;
     const KernelTable*  kernels;
     const ExpertPtrs*   ptrs;
-    const float*        mid_buf;
-    const block_q8_K*   mid_q8k;
-    const block_q8_0*   mid_q80;
+    const float*        exp_mid;
+    const block_q8_K*   exp_mid_q8k;
+    const block_q8_0*   exp_mid_q80;
     const uint64_t*     mid_zero_masks;
+    float*              exp_down;
     uint32_t            tiles_per_exp;
-    float*              down_buf;
+    uint32_t            q8k_stride;
+    uint32_t            q80_stride;
 };
 
-void flat_down_worker(uint32_t tile_idx, uint32_t /*thread_idx*/, void* raw) noexcept {
-    auto* c = static_cast<FlatDownCtx*>(raw);
-    const uint32_t r_idx   = tile_idx / c->tiles_per_exp;
-    const uint32_t sub_t   = tile_idx % c->tiles_per_exp;
-    const size_t   row0    = static_cast<size_t>(sub_t) * kRowTile;
-    const size_t   n_ff    = c->hp->n_ff_exp;
-    const size_t   d_model = c->hp->d_model;
-    const size_t   nrows   = (row0 + kRowTile <= d_model) ? kRowTile : (d_model - row0);
+void decode_down_task(uint32_t flat_tile, uint32_t /*tid*/, void* raw) noexcept {
+    auto* c = static_cast<DecodeDownCtx*>(raw);
+    const uint32_t k_idx = flat_tile / c->tiles_per_exp;
+    const uint32_t r0    = (flat_tile % c->tiles_per_exp) * kRowTile;
+    const uint32_t d_mod = c->hp->d_model;
+    if (r0 >= d_mod) return;
+    const uint32_t nr = (r0 + kRowTile <= d_mod) ? kRowTile : (d_mod - r0);
 
-    const ExpertPtrs& ep  = c->ptrs[r_idx];
-    const auto*       dw  = static_cast<const uint8_t*>(ep.down) + row0 * ggml_row_bytes(ep.down_type, n_ff);
-    const float*      mf  = c->mid_buf + static_cast<size_t>(r_idx) * n_ff;
-    const block_q8_K* mqk = (n_ff % 256 == 0) ? (c->mid_q8k + static_cast<size_t>(r_idx) * (n_ff / 256)) : nullptr;
-    const block_q8_0* mq0 = (n_ff % 32 == 0)  ? (c->mid_q80 + static_cast<size_t>(r_idx) * (n_ff / 32))  : nullptr;
-    float*            out = c->down_buf + static_cast<size_t>(r_idx) * d_model + row0;
+    const ExpertPtrs& ep = c->ptrs[k_idx];
+    const uint32_t n_ff  = c->hp->n_ff_exp;
+    const size_t down_rb = ggml_row_bytes(ep.down_type, n_ff);
+    const void* down_sub = static_cast<const uint8_t*>(ep.down) + static_cast<size_t>(r0) * down_rb;
 
-    c->kernels->gemv_rows(ep.down_type, dw, mf, mqk, mq0, out, nrows, n_ff,
-                          c->mid_zero_masks[r_idx], ep.is_cold_transient);
+    c->kernels->gemv_rows(ep.down_type, down_sub,
+                          c->exp_mid + static_cast<size_t>(k_idx) * n_ff,
+                          c->exp_mid_q8k + static_cast<size_t>(k_idx) * c->q8k_stride,
+                          c->exp_mid_q80 + static_cast<size_t>(k_idx) * c->q80_stride,
+                          c->exp_down + static_cast<size_t>(k_idx) * d_mod + r0,
+                          nr, n_ff, c->mid_zero_masks[k_idx], ep.is_cold_transient);
 }
 
 } // namespace
@@ -87,72 +88,66 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
                               const float* x_norm, MoeWorkspace& ws, float* y_accum,
                               uint64_t* io_hits, uint64_t* io_misses,
                               uint64_t* io_cold_bytes, double* io_stall_ms) noexcept {
-    const uint32_t top_k   = hp.n_experts_used;
-    const size_t   d_model = hp.d_model;
-    const size_t   n_ff    = hp.n_ff_exp;
+    const uint32_t max_k = hp.n_experts_used;
+    const uint32_t d_mod = hp.d_model;
+    const uint32_t n_ff  = hp.n_ff_exp;
 
-    uint32_t exp_ids[LogicalCache::kMaxTopK];
+    uint32_t eids[LogicalCache::kMaxTopK];
+    float    ewts[LogicalCache::kMaxTopK];
+    uint32_t active_k = 0;
+    for (uint32_t k = 0; k < max_k; ++k) {
+        if (selected_sorted[k].expert_id < hp.n_experts && selected_sorted[k].weight != 0.0f) {
+            eids[active_k] = selected_sorted[k].expert_id;
+            ewts[active_k] = selected_sorted[k].weight;
+            active_k++;
+        }
+    }
+    if (active_k == 0) return; // All null experts (FLINT zero-compute token!)
+
+    uint64_t x_zero_mask = 0;
+    if (d_mod % QK_K == 0) kernels.quantize_q8_K(x_norm, ws.x_q8k, d_mod, &x_zero_mask, nullptr);
+    if (d_mod % QK8_0 == 0) kernels.quantize_q8_0(x_norm, ws.x_q80, d_mod, nullptr);
+
     ExpertPtrs ptrs[LogicalCache::kMaxTopK];
-    for (uint32_t k = 0; k < top_k; ++k) {
-        exp_ids[k] = selected_sorted[k].expert_id;
-    }
-
-    // 1. Quantize x_norm ONCE per layer before dispatching across all selected experts
-    uint64_t x_zmask = 0;
-    if (d_model % 256 == 0) {
-        kernels.quantize_q8_K(x_norm, ws.x_q8k, d_model, &x_zmask, nullptr);
-    }
-    if (d_model % 32 == 0) {
-        uint64_t z0 = 0;
-        kernels.quantize_q8_0(x_norm, ws.x_q80, d_model, &z0);
-        if (d_model % 256 != 0) x_zmask = z0;
-    }
-
-    // 2. Acquire all selected experts from Dual-Regime PhysicalStore P
-    pstore.acquire_layer_experts(layer, exp_ids, top_k, true, ptrs,
+    pstore.acquire_layer_experts(layer, eids, active_k, /*policy_votes=*/true, ptrs,
                                  io_hits, io_misses, io_cold_bytes, io_stall_ms);
 
-    // 3. Flat (expert, 64-row_tile) Gate + Up + SwiGLU/ReLU2 SIMD dispatch
-    const uint32_t gu_tiles_per_exp = static_cast<uint32_t>((n_ff + kRowTile - 1) / kRowTile);
-    FlatGateUpCtx gu_ctx{
-        &hp, &kernels, ptrs, x_norm, ws.x_q8k, ws.x_q80, x_zmask,
-        gu_tiles_per_exp, ws.exp_gate, ws.exp_up, ws.exp_mid
-    };
-    pool.parallel_for_tiles(top_k * gu_tiles_per_exp, &flat_gate_up_worker, &gu_ctx);
+    // 1. Flat 2D parallel dispatch across (active_k * up_tiles) with L1D Gate+Up+Act fusion!
+    const uint32_t up_tiles = (n_ff + kRowTile - 1) / kRowTile;
+    DecodeFusedUpCtx up_ctx{&hp, &kernels, ptrs, x_norm, ws.x_q8k, ws.x_q80,
+                            x_zero_mask, ws.exp_mid, up_tiles};
+    pool.parallel_for_tiles(active_k * up_tiles, decode_fused_up_task, &up_ctx);
 
-    // 4. Quantize each expert's intermediate activation mid -> Q8 (+ Track A exact_zero_mask!)
+    // 2. Quantize intermediate activations + extract Track-A exact_zero_mask per expert
+    const uint32_t q8k_stride = (n_ff + QK_K - 1) / QK_K;
+    const uint32_t q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
     uint64_t mid_zmasks[LogicalCache::kMaxTopK] = {};
-    for (uint32_t r = 0; r < top_k; ++r) {
-        const float* mf = ws.exp_mid + static_cast<size_t>(r) * n_ff;
-        if (n_ff % 256 == 0) {
-            kernels.quantize_q8_K(mf, ws.exp_mid_q8k + static_cast<size_t>(r) * (n_ff / 256),
-                                  n_ff, &mid_zmasks[r], nullptr);
+    for (uint32_t k = 0; k < active_k; ++k) {
+        const float* mid_k = ws.exp_mid + static_cast<size_t>(k) * n_ff;
+        if (n_ff % QK_K == 0) {
+            kernels.quantize_q8_K(mid_k, ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride,
+                                  n_ff, &mid_zmasks[k], nullptr);
         }
-        if (n_ff % 32 == 0) {
-            uint64_t z0 = 0;
-            kernels.quantize_q8_0(mf, ws.exp_mid_q80 + static_cast<size_t>(r) * (n_ff / 32),
-                                  n_ff, &z0);
-            if (n_ff % 256 != 0) mid_zmasks[r] = z0;
+        if (n_ff % QK8_0 == 0) {
+            kernels.quantize_q8_0(mid_k, ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride,
+                                  n_ff, (n_ff % QK_K != 0) ? &mid_zmasks[k] : nullptr);
         }
     }
 
-    // 5. Flat (expert, 64-row_tile) Down projection SIMD dispatch
-    const uint32_t dn_tiles_per_exp = static_cast<uint32_t>((d_model + kRowTile - 1) / kRowTile);
-    FlatDownCtx dn_ctx{
-        &hp, &kernels, ptrs, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
-        mid_zmasks, dn_tiles_per_exp, ws.exp_down
-    };
-    pool.parallel_for_tiles(top_k * dn_tiles_per_exp, &flat_down_worker, &dn_ctx);
+    // 3. Flat 2D parallel dispatch across (active_k * down_tiles)
+    const uint32_t down_tiles = (d_mod + kRowTile - 1) / kRowTile;
+    DecodeDownCtx down_ctx{&hp, &kernels, ptrs, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
+                           mid_zmasks, ws.exp_down, down_tiles, q8k_stride, q80_stride};
+    pool.parallel_for_tiles(active_k * down_tiles, decode_down_task, &down_ctx);
 
-    pstore.release_layer_leases(layer, exp_ids, top_k);
+    pstore.release_layer_leases(layer, eids, active_k);
 
-    // 6. INV-7 Canonical Deterministic Reduction: selected_sorted is strictly ordered
-    //    ascending by expert_id, so floating-point addition order is 100% invariant!
-    for (uint32_t r = 0; r < top_k; ++r) {
-        const float w   = selected_sorted[r].weight;
-        const float* dy = ws.exp_down + static_cast<size_t>(r) * d_model;
-        for (size_t i = 0; i < d_model; ++i) {
-            y_accum[i] += w * dy[i];
+    // 4. Canonical ascending expert_id FP32 reduction (INV-7 -> 0-byte diff in Gate B!)
+    for (uint32_t k = 0; k < active_k; ++k) {
+        const float w      = ewts[k];
+        const float* d_out = ws.exp_down + static_cast<size_t>(k) * d_mod;
+        for (uint32_t j = 0; j < d_mod; ++j) {
+            y_accum[j] += w * d_out[j];
         }
     }
 }
@@ -161,94 +156,83 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                      const ModelHParams& hp, const KernelTable& kernels,
                                      ThreadPool& pool, PhysicalStore& pstore,
                                      const SelectedExpert* token_routes,
-                                     const float* x_norm_batch,
-                                     MoeWorkspace& ws, float* y_accum_batch,
-                                     bool policy_votes,
+                                     const float* x_norm_batch, MoeWorkspace& ws,
+                                     float* y_accum_batch, bool policy_votes,
                                      uint64_t* io_hits, uint64_t* io_misses,
                                      uint64_t* io_cold_bytes, double* io_stall_ms) noexcept {
-    const uint32_t top_k   = hp.n_experts_used;
-    const size_t   d_model = hp.d_model;
-    const size_t   n_ff    = hp.n_ff_exp;
+    if (n_tokens == 0) return;
+    const uint32_t top_k = hp.n_experts_used;
+    const uint32_t d_mod = hp.d_model;
+    const uint32_t n_ff  = hp.n_ff_exp;
 
-    // Pre-quantize all N token activations once before sweeping experts
+    const uint32_t x_q8k_stride = (d_mod + QK_K - 1) / QK_K;
+    const uint32_t x_q80_stride = (d_mod + QK8_0 - 1) / QK8_0;
+    uint64_t x_zmasks[64] = {};
+    MOKSHA_ASSERT(n_tokens <= 64, "n_tokens exceeds 64 in execute_moe_prefill_layer_major");
+
     for (uint32_t t = 0; t < n_tokens; ++t) {
-        const float* xt = x_norm_batch + static_cast<size_t>(t) * d_model;
-        if (d_model % 256 == 0) {
-            kernels.quantize_q8_K(xt, ws.x_q8k + static_cast<size_t>(t) * (d_model / 256),
-                                  d_model, nullptr, nullptr);
+        const float* xt = x_norm_batch + static_cast<size_t>(t) * d_mod;
+        if (d_mod % QK_K == 0) {
+            kernels.quantize_q8_K(xt, ws.x_q8k + static_cast<size_t>(t) * x_q8k_stride,
+                                  d_mod, &x_zmasks[t], nullptr);
         }
-        if (d_model % 32 == 0) {
-            kernels.quantize_q8_0(xt, ws.x_q80 + static_cast<size_t>(t) * (d_model / 32),
-                                  d_model, nullptr);
+        if (d_mod % QK8_0 == 0) {
+            kernels.quantize_q8_0(xt, ws.x_q80 + static_cast<size_t>(t) * x_q80_stride,
+                                  d_mod, (d_mod % QK_K != 0) ? &x_zmasks[t] : nullptr);
         }
     }
 
-    // Layer-Major Expert Sweep in ascending expert_id order [0 .. n_experts-1]:
-    //   1) Loads each needed expert AT MOST ONCE across all N prompt tokens!
-    //   2) Accumulates into y_accum_batch[t] in strictly ascending expert_id order,
-    //      preserving bit-exact INV-7 parity with token-by-token reduction!
+    // Layer-Major Expert Sweep: iterate ascending expert_id 0 .. E-1 -> canonical INV-7 reduction
+    // AND each active expert is loaded from SSD AT MOST ONCE across all B tokens!
     for (uint32_t e = 0; e < hp.n_experts; ++e) {
-        // Check if any token in [0 .. n_tokens) routed to expert e
-        bool any_routed = false;
-        for (uint32_t t = 0; t < n_tokens && !any_routed; ++t) {
-            const SelectedExpert* sr = token_routes + static_cast<size_t>(t) * top_k;
+        uint32_t matched_toks[64];
+        float    matched_wts[64];
+        uint32_t m_cnt = 0;
+
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            const SelectedExpert* sel = token_routes + static_cast<size_t>(t) * top_k;
             for (uint32_t k = 0; k < top_k; ++k) {
-                if (sr[k].expert_id == e) {
-                    any_routed = true;
+                if (sel[k].expert_id == e && sel[k].weight != 0.0f) {
+                    matched_toks[m_cnt] = t;
+                    matched_wts[m_cnt]  = sel[k].weight;
+                    m_cnt++;
                     break;
                 }
             }
         }
-        if (!any_routed) continue;
+        if (m_cnt == 0) continue;
 
-        ExpertPtrs ep{};
+        ExpertPtrs ep;
         pstore.acquire_layer_experts(layer, &e, 1, policy_votes, &ep,
                                      io_hits, io_misses, io_cold_bytes, io_stall_ms);
 
-        for (uint32_t t = 0; t < n_tokens; ++t) {
-            const SelectedExpert* sr = token_routes + static_cast<size_t>(t) * top_k;
-            float weight = 0.0f;
-            bool matched = false;
-            for (uint32_t k = 0; k < top_k; ++k) {
-                if (sr[k].expert_id == e) {
-                    weight  = sr[k].weight;
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) continue;
+        for (uint32_t m = 0; m < m_cnt; ++m) {
+            const uint32_t t        = matched_toks[m];
+            const float*   xt       = x_norm_batch + static_cast<size_t>(t) * d_mod;
+            const block_q8_K* xq8k  = ws.x_q8k + static_cast<size_t>(t) * x_q8k_stride;
+            const block_q8_0* xq80  = ws.x_q80 + static_cast<size_t>(t) * x_q80_stride;
+            const uint64_t    xz    = x_zmasks[t];
 
-            const float* xt = x_norm_batch + static_cast<size_t>(t) * d_model;
-            const block_q8_K* xqk = (d_model % 256 == 0) ? (ws.x_q8k + static_cast<size_t>(t) * (d_model / 256)) : nullptr;
-            const block_q8_0* xq0 = (d_model % 32 == 0)  ? (ws.x_q80 + static_cast<size_t>(t) * (d_model / 32))  : nullptr;
+            ExpertPtrs ptrs_one[1] = {ep};
+            const uint32_t up_tiles = (n_ff + kRowTile - 1) / kRowTile;
+            DecodeFusedUpCtx up_ctx{&hp, &kernels, ptrs_one, xt, xq8k, xq80, xz, ws.exp_mid, up_tiles};
+            pool.parallel_for_tiles(up_tiles, decode_fused_up_task, &up_ctx);
 
-            const uint32_t gu_tiles = static_cast<uint32_t>((n_ff + kRowTile - 1) / kRowTile);
-            FlatGateUpCtx gu_ctx{
-                &hp, &kernels, &ep, xt, xqk, xq0, 0ULL,
-                gu_tiles, ws.exp_gate, ws.exp_up, ws.exp_mid
-            };
-            pool.parallel_for_tiles(gu_tiles, &flat_gate_up_worker, &gu_ctx);
+            uint64_t mid_z[1] = {0};
+            if (n_ff % QK_K == 0) kernels.quantize_q8_K(ws.exp_mid, ws.exp_mid_q8k, n_ff, &mid_z[0], nullptr);
+            if (n_ff % QK8_0 == 0) kernels.quantize_q8_0(ws.exp_mid, ws.exp_mid_q80, n_ff, (n_ff % QK_K != 0) ? &mid_z[0] : nullptr);
 
-            uint64_t mid_zmask = 0;
-            if (n_ff % 256 == 0) {
-                kernels.quantize_q8_K(ws.exp_mid, ws.exp_mid_q8k, n_ff, &mid_zmask, nullptr);
-            }
-            if (n_ff % 32 == 0) {
-                uint64_t z0 = 0;
-                kernels.quantize_q8_0(ws.exp_mid, ws.exp_mid_q80, n_ff, &z0);
-                if (n_ff % 256 != 0) mid_zmask = z0;
-            }
+            const uint32_t down_tiles = (d_mod + kRowTile - 1) / kRowTile;
+            DecodeDownCtx down_ctx{&hp, &kernels, ptrs_one, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
+                                   mid_z, ws.exp_down, down_tiles,
+                                   static_cast<uint32_t>((n_ff + QK_K - 1) / QK_K),
+                                   static_cast<uint32_t>((n_ff + QK8_0 - 1) / QK8_0)};
+            pool.parallel_for_tiles(down_tiles, decode_down_task, &down_ctx);
 
-            const uint32_t dn_tiles = static_cast<uint32_t>((d_model + kRowTile - 1) / kRowTile);
-            FlatDownCtx dn_ctx{
-                &hp, &kernels, &ep, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
-                &mid_zmask, dn_tiles, ws.exp_down
-            };
-            pool.parallel_for_tiles(dn_tiles, &flat_down_worker, &dn_ctx);
-
-            float* yt = y_accum_batch + static_cast<size_t>(t) * d_model;
-            for (size_t i = 0; i < d_model; ++i) {
-                yt[i] += weight * ws.exp_down[i];
+            const float w  = matched_wts[m];
+            float* y_t     = y_accum_batch + static_cast<size_t>(t) * d_mod;
+            for (uint32_t j = 0; j < d_mod; ++j) {
+                y_t[j] += w * ws.exp_down[j];
             }
         }
 

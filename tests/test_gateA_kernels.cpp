@@ -101,20 +101,50 @@ int main() {
               "RMSNorm SIMD mismatch");
 
         std::vector<float> rope_ref = x_f32, rope_opt = x_f32;
-        scalar.rope_inplace(rope_ref.data(), 4, 128, 17, 10000.0f, true);
-        opt.rope_inplace(rope_opt.data(), 4, 128, 17, 10000.0f, true);
+        scalar.rope_inplace(rope_ref.data(), 4, 128, 128, 17, 10000.0f, true);
+        opt.rope_inplace(rope_opt.data(), 4, 128, 128, 17, 10000.0f, true);
         CHECK(cosine_similarity(rope_ref.data(), rope_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
               "RoPE NeoX SIMD mismatch");
 
+        // Partial RoPE (rope_dim = 64 < head_dim = 128, Qwen 3.8 Flash / DeepSeek V4 / GLM-5)
+        std::vector<float> prope_ref = x_f32, prope_opt = x_f32;
+        scalar.rope_inplace(prope_ref.data(), 4, 128, 64, 17, 10000.0f, true);
+        opt.rope_inplace(prope_opt.data(), 4, 128, 64, 17, 10000.0f, true);
+        CHECK(cosine_similarity(prope_ref.data(), prope_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
+              "Partial RoPE SIMD mismatch");
+
         std::vector<float> up_v(K), act_ref(K), act_opt(K);
         moksha::test::fill_deterministic_weights(up_v, K, 0x99887766ULL, 0.9f);
-        for (auto kind : {moksha::ActKind::SWIGLU, moksha::ActKind::RELU2, moksha::ActKind::GELU}) {
+        for (auto kind : {moksha::ActKind::SWIGLU, moksha::ActKind::RELU2,
+                          moksha::ActKind::GELU, moksha::ActKind::SWIGLU_OAI}) {
             scalar.act_fused(kind, x_f32.data(), up_v.data(), act_ref.data(), K);
             opt.act_fused(kind, x_f32.data(), up_v.data(), act_opt.data(), K);
             CHECK(cosine_similarity(act_ref.data(), act_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
                   "Fused activation SIMD mismatch");
         }
-        std::printf("  [PASS] Gate A: RMSNorm, RoPE, SwiGLU, ReLU^2, GELU match FP64 oracle (<1e-5)\n");
+
+        // L1D Fused Gate+Up Tile Kernel vs FP64 Oracle
+        if (opt.fused_gate_up && scalar.fused_gate_up) {
+            const size_t rb4 = moksha::ggml_row_bytes(moksha::GgmlType::Q4_0, K);
+            std::vector<uint8_t> wg(32 * rb4), wu(32 * rb4);
+            std::vector<float> wf1(32 * K), wf2(32 * K);
+            moksha::test::fill_deterministic_weights(wf1, 32 * K, 0x1234ULL, 0.1f);
+            moksha::test::fill_deterministic_weights(wf2, 32 * K, 0x5678ULL, 0.1f);
+            for (size_t r = 0; r < 32; ++r) {
+                moksha::quantize_f32_to_ggml_row(moksha::GgmlType::Q4_0, wf1.data() + r * K, wg.data() + r * rb4, K);
+                moksha::quantize_f32_to_ggml_row(moksha::GgmlType::Q4_0, wf2.data() + r * K, wu.data() + r * rb4, K);
+            }
+            std::vector<float> fg_ref(32), fg_opt(32);
+            scalar.fused_gate_up(scalar, moksha::GgmlType::Q4_0, wg.data(), moksha::GgmlType::Q4_0, wu.data(),
+                                 x_f32.data(), x_q8k_ref.data(), x_q80_ref.data(), moksha::ActKind::SWIGLU,
+                                 fg_ref.data(), 32, K, 0ULL, false);
+            opt.fused_gate_up(opt, moksha::GgmlType::Q4_0, wg.data(), moksha::GgmlType::Q4_0, wu.data(),
+                              x_f32.data(), x_q8k_opt.data(), x_q80_opt.data(), moksha::ActKind::SWIGLU,
+                              fg_opt.data(), 32, K, 0ULL, false);
+            CHECK(cosine_similarity(fg_ref.data(), fg_opt.data(), 32, &max_err) > 0.99999f && max_err < 1e-4f,
+                  "Fused Gate+Up L1D tile mismatch vs FP64 oracle");
+        }
+        std::printf("  [PASS] Gate A: RMSNorm, Full/Partial RoPE, SwiGLU/OAI, ReLU^2, GELU, FusedGateUp match FP64 oracle\n");
     }
 
     // Verify ARD v0.2 Track A (Lossless Exact-Zero Superblock Skip) & Track B (Frobenius Certificate)!

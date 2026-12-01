@@ -13,14 +13,38 @@ namespace moksha {
 //   - Explicit +1 causal token alignment: tokens[len + 1]
 //   - Raw pre-sampler top-32 logits (fp16) + exact log_z (fp32 logsumexp)
 //   - Lock-free SPSC ring buffer (never blocks decode; drops & counts if full)
-//   - Per-shard ephemeral 256-bit ChaCha20 DEK + 0600 permissions + crypto-shredding!
+//   - mlock()'d ephemeral 256-bit ChaCha20 DEK + 256 MiB shard rotation + .idx
+//     index + 0600 permissions + crypto-shredding!
 // ============================================================================
 class DrafterCapture {
 public:
-    static constexpr uint32_t kWindowW  = 64;
-    static constexpr uint32_t kTopK     = 32;
-    static constexpr uint32_t kRingCap  = 16;  // Power of two lock-free SPSC slots
-    static constexpr uint32_t kMaxDim   = 4096;
+    static constexpr uint32_t kWindowW       = 64;
+    static constexpr uint32_t kTopK          = 32;
+    static constexpr uint32_t kRingCap       = 16;
+    static constexpr uint32_t kMaxDim        = 4096;
+    static constexpr uint64_t kMaxShardBytes = (256ULL << 20);
+
+    #pragma pack(push, 1)
+    struct ShardIndexRecord {
+        uint64_t seg_id;
+        uint64_t seq_id;
+        uint32_t start_pos;
+        uint32_t len;
+        uint64_t byte_offset;
+    };
+    #pragma pack(pop)
+
+    struct DecryptedSegmentMeta {
+        uint64_t seg_id;
+        uint64_t seq_id;
+        uint32_t start_pos;
+        uint32_t len;
+        int32_t  tokens[kWindowW + 1];
+        float    log_z[kWindowW];
+        uint64_t reject_mask;
+        uint64_t model_hash;
+        uint64_t quant_hash;
+    };
 
     DrafterCapture() noexcept = default;
     ~DrafterCapture() noexcept { shutdown(); }
@@ -32,8 +56,6 @@ public:
               uint64_t quant_hash, bool session_no_log) noexcept;
     void shutdown() noexcept;
 
-    // Record one verified step at seq_pos: h_pre_lm[d_model] predicted next_verified_token
-    // from raw_logits[n_vocab]. Automatically flushes every 64 steps or on flush_sequence().
     void record_verified_step(uint64_t seq_id, uint32_t seq_pos, int32_t cond_token,
                               int32_t next_verified_token, const float* h_pre_lm,
                               const float* raw_logits, uint32_t n_vocab,
@@ -42,8 +64,12 @@ public:
 
     void flush_sequence() noexcept;
 
-    // Hard TTL Crypto-Shredding (§9.5): zeroizes & destroys the ephemeral DEK file
-    // before unlinking the encrypted shard so SSD wear-leveling cannot leak user states!
+    // Offline trainer / verification reader: decrypts seg_ordinal in shard_idx using its .idx + .dek!
+    // Returns false once crypto_shred_shard() has destroyed the ephemeral DEK!
+    static bool read_and_decrypt_segment(const char* log_dir, uint32_t shard_idx,
+                                         uint32_t seg_ordinal, DecryptedSegmentMeta* out_meta) noexcept;
+
+    // Hard TTL Crypto-Shredding (§9.5): overwrites & unlinks .dek, .enc, and .idx!
     static bool crypto_shred_shard(const char* log_dir, uint32_t shard_idx) noexcept;
 
     uint64_t segments_logged() const noexcept {

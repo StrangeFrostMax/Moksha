@@ -41,6 +41,8 @@ public:
     bool init(uint32_t n_layers, moksha_ard_mode_t mode, float eps_budget,
               StaticArena& arena) noexcept;
     void reset() noexcept;
+    void save_snapshot() noexcept;
+    void restore_snapshot() noexcept;
 
     moksha_ard_mode_t mode() const noexcept { return mode_; }
     float             eps_budget() const noexcept { return eps_budget_; }
@@ -68,6 +70,7 @@ private:
     uint32_t          n_layers_   = 0;
     float             eps_budget_ = 0.015f;
     ArdLayerState*    states_     = nullptr;
+    ArdLayerState*    snap_states_= nullptr;
 };
 
 } // namespace moksha

@@ -398,7 +398,8 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
         return sigma * mse_dot + qjl_term;
     }
 
-    float tmp[256];
+    MOKSHA_ASSERT(head_dim <= 1024, "head_dim exceeds 1024 in dot_rotated_q_key");
+    float tmp[1024];
     decode_rotated_kv(mode, k_compressed, head_dim, tmp);
     float sum = 0.0f;
     for (uint32_t i = 0; i < head_dim; ++i) sum += q_rot_f32[i] * tmp[i];
@@ -412,7 +413,8 @@ void madd_rotated_value(moksha_kv_mode_t mode, float weight, const void* v_compr
         for (uint32_t i = 0; i < head_dim; ++i) acc_rot[i] += weight * fp16_to_fp32(vh[i]);
         return;
     }
-    float tmp[256];
+    MOKSHA_ASSERT(head_dim <= 1024, "head_dim exceeds 1024 in madd_rotated_value");
+    float tmp[1024];
     decode_rotated_kv(mode, v_compressed, head_dim, tmp);
     for (uint32_t i = 0; i < head_dim; ++i) {
         acc_rot[i] += weight * tmp[i];

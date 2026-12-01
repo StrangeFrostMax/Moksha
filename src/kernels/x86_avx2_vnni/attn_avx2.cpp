@@ -52,17 +52,20 @@ MOKSHA_TARGET_AVX2 void avx2_rmsnorm(float* dst, const float* x, const float* we
 }
 
 MOKSHA_TARGET_AVX2 void avx2_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim,
-                                          uint32_t pos, float freq_base, bool neox_style) noexcept {
+                                          uint32_t rope_dim, uint32_t pos, float freq_base,
+                                          bool neox_style) noexcept {
+    const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
+    if (rdim == 0) return;
     // Precompute cos/sin for one head on stack, then broadcast across all heads via AVX2 FMA!
-    float cos_tbl[256];
-    float sin_tbl[256];
-    const uint32_t half = head_dim / 2;
-    if (half > 256) {
-        get_scalar_kernels().rope_inplace(qk, n_heads, head_dim, pos, freq_base, neox_style);
+    float cos_tbl[512];
+    float sin_tbl[512];
+    const uint32_t half = rdim / 2;
+    if (half > 512) {
+        get_scalar_kernels().rope_inplace(qk, n_heads, head_dim, rdim, pos, freq_base, neox_style);
         return;
     }
     for (uint32_t i = 0; i < half; ++i) {
-        const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
         const float angle = static_cast<float>(pos) * freq;
         cos_tbl[i] = std::cos(angle);
         sin_tbl[i] = std::sin(angle);
