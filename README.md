@@ -17,17 +17,18 @@ Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-5
 
 ## Core Architectural Breakthroughs (Synthesized from `arxiv-ML-Techs`)
 
-1. **Zero-`mmap`-Fault Direct Async Expert Streaming (`SSD-LLaMA`, `uGDS`, `FlatCake`):**
-   Replaces OS virtual-memory page faults with explicit `4096B`-sector-aligned DMA into a partitioned **`HOT` + `STAGE`** physical arena (`Mira`), scheduled onto Low-Power E-cores / Efficiency cores so compute threads never block in syscalls.
+1. **Dual-Regime Zero-Double-Buffering Expert Streaming (`Strata` + `SSD-LLaMA` + `Kraken-x` lessons):**
+   - **Regime A (Zero-Copy Mapped + `STRATA_IO_PREFETCH` Lookahead-2):** When the expert pool fits within ~1.35× free RAM, executes quantized `AVX-VNNI`/`NEON` kernels directly in-place over mapped GGUF pages warmed by 8 async `MADV_WILLNEED` threads — **zero `WARM` copy buffer, zero `memcpy`, 100% of free RAM holds unique experts**.
+   - **Regime B (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING` + `QD=24–48` Batched `io_uring`/`IoRing` DMA):** When models far exceed RAM, bypasses OS page cache (`0 B` duplicate cache) and coalesces scattered `(gate, up, down)` extents at high queue depth (`2.5–4.5 GB/s` vs `~590 MiB/s` at `QD=1`), backed by a 12 KiB L1-resident `uint16_t` slot table, LFU-with-aging, and frozen prefill voting.
 2. **Bit-Identical Deterministic Routing & Paging (`PSR` `2610.34721`, `2607.28097`):**
    Splits the MoE cache into a pure mathematical **Logical Cache `L`** (driven by `Fate` adjacent-gate lookahead and `Pre-Attention` predictors) and a timing-only **Physical Store `P`**, paired with canonical ascending-`expert_id` FP32 reductions. Paged runs at 25% RAM produce **0-byte logit difference** vs. 100% RAM-resident runs (**Gate B**).
-3. **Phase-Bifurcated Execution (`PDScope` `2610.39216`, `MoE-CORE` `2610.01950`, `Ostinato` `2611.11533`):**
+3. **Phase-Bifurcated Execution + `MTP` / Suffix-Lookup Amortization (`PDScope`, `MoE-CORE`, `Strata`):**
    - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX-VNNI / UMA Vulkan GEMMs.
-   - **Decode (`N = 1`):** **Token-Pipeline Async Overlap** + **`PREFETCHNTA` / `_mm256_stream_load_si256`** cache-bypass streaming so cold one-shot experts never pollute L3 LLC.
+   - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**.
 4. **Demoscene In-Register SIMD Microkernels (`Vec-LUT`, `T-MAC`, `PolyQ`, `BITCOS`):**
    Quantizes input activations once per sub-layer (`Q8_K` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **256-bit `vpdpbusd` (AVX-VNNI)** + **`vpshufb` 32-way nibble LUTs** on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`.
-5. **In-RAM Multi-Resolution Context Memory (`MRR` `2610.22863`, `ReadKV`, `KVFetch`, `MoEZip`):**
-   Native circular rings for Sliding Window Attention (SWA), recurrent state buffers for hybrid linear attention, and automatic in-RAM Hadamard INT4/INT2 demotion with 4-bit positional recall — preserving long-context verbatim recall without wearing out mobile UFS flash (`Gandalf` `2610.30791`).
+5. **SIMD-Vectorized `TurboQuant` (`turbo3`) + `Roto4` (`roto4` / `roto3`) KV Compression (Evolved from `Kraken-x`):**
+   Seeded sign-flip + in-register Fast Walsh-Hadamard rotation (`<q, k> = <Rq, Rk>`, zero key/value unrotation during attention!) paired with **Gaussian $N(0,1)$ Lloyd-Max codebooks and block-RMS $\sigma$ scaling** (`3.56×` at `roto4`, `4.57×` at `roto3`, `5.12×` at `turbo3`), decoded in **1 `vpshufb` + 1 `vpdpbusd` cycle per 32 dims** — freeing **2.5–5.0 GB of RAM** directly into resident MoE expert slots!
 
 ---
 
