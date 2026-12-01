@@ -24,38 +24,39 @@ We evaluated **C++20** vs. **Rust** strictly against Moksha's constraints (zero 
 
 ### 1.2 Five Core Pillars of the Approach
 
-1. **Treat Disk-Streamed MoE as a Real-Time Streaming Engine, Not Virtual Memory:**
-   Just as 1990s/2000s demoscene intros streamed megabytes of procedural/compressed assets into tiny RAM budgets with frame-locked double buffering, Moksha never lets the OS page-fault handler touch model weights. Pinned dense backbone stays in RAM; routed experts stream asynchronously through an explicit `4096B`-aligned **HOT + STAGE** physical slot arena (`P`) via Linux `io_uring`, Windows `IoRing`/IOCP, and Android `preadv`/`io_uring`.
+1. **Dual-Regime Zero-Double-Buffering Expert Streaming ("Compute Where the Bytes Live"):**
+   Copying a `2.6 MiB` expert into a user-space `WARM` slot to multiply an `8 KiB` vector burns 2×–3× DRAM bandwidth, and pairing `mmap` with a user-space cache duplicates pages in RAM. Moksha dynamically picks between:
+   - **Regime A (Zero-Copy Mapped + `STRATA_IO_PREFETCH` Lookahead-2, when `expert_pool <= 1.35 * free_ram`):** Zero user-space copy pool; 100% of free RAM holds unique experts; quantized `AVX-VNNI`/`NEON` kernels compute directly in-place on mapped pages warmed by 8 async `MADV_WILLNEED` threads.
+   - **Regime B (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING` + `QD=24–48` Batched `io_uring`/`IoRing` into `HOT+STAGE` `P`-Arena, when `expert_pool > 1.35 * free_ram`):** Zero OS page-cache footprint; coalesces scattered `(gate, up, down)` reads across 2 lookahead layers at high queue depth (`2.5–4.5 GB/s` vs `~590 MiB/s` at `QD=1`), governed by LFU-with-aging (`Kraken-x`) and frozen prefill voting.
 2. **Decouple Routing Mathematics (`L`) from Storage Timing (`P`):**
    Most "fast MoE offload" prototypes cheat accidentally or deliberately by skipping experts that haven't arrived from SSD yet — making output quality degrade unpredictably whenever background disk activity occurs. Moksha enforces **Prefetch-Steered Routing (`PSR`, 2610.34721)**: `L` is 100% deterministic and I/O-blind; `P` only controls *when* bytes arrive. A run with 25% RAM budget produces **bit-for-bit identical tokens and logits** to a run with 100% RAM budget (`Gate B`).
-3. **Split Prefill and Decode into Fundamentally Different Algorithms (`PDScope` + `MoE-CORE`):**
+3. **Split Prefill and Decode + Amortize Expert Reads with `MTP` & Suffix Lookup (`Strata` + `PDScope`):**
    - **Prefill = Layer-Major Expert Sweep:** Group all prompt tokens by expert at Layer $\ell$, load each active expert from SSD *at most once for the whole prompt*, and execute batched AVX-VNNI / UMA Vulkan GEMMs.
-   - **Decode = Token-Pipeline Overlap + Cache-Bypass NTA Loads:** Predict Layer $\ell+1$ experts right after Layer $\ell$ attention (`Fate` / `Pre-Attention`), fetch misses on Low-Power E-cores while P+E cores compute Layer $\ell$, and stream transient cold experts with `_mm_stream_load_si256` (`PREFETCHNTA`) so L3 cache never evicts hot state.
+   - **Decode = Flat `(expert, 64-row_tile)` SIMD Dispatch + `MTP` / Prompt-Lookup Amortization:** Flatten all `top_k` expert row blocks into one lock-free work queue across all physical P+E cores (eliminating per-expert stragglers and `unordered_map` locks via a 12 KiB L1-resident `uint16_t` slot array), bypass L3 cache on cold misses (`_mm256_stream_load_si256`), and verify 3–5 draft tokens per pass (`MTP` head + context suffix lookup) for a **1.6×–2.2× tok/s multiplier**.
 4. **Compute Directly on Compressed Nibble/Bit Representations Without AVX-512:**
    Exploit **256-bit AVX-VNNI (`vpdpbusd`)** + **`vpshufb` register LUTs** on Intel 135H/235U and **NEON `sdot`/`udot` + `i8mm` (`smmla`) + `vtbl` LUTs** on ARM64. Weights stay compressed all the way into SIMD registers; `gate` + `up` + `SwiGLU` fuse into one L1D-resident pass.
-5. **Compress Historical Context In-RAM Instead of Thrashing Flash (`MRR` + `KVFetch`):**
-   Keep sinks + recent 1,024 tokens in exact FP16/INT8, demote older KV blocks in-RAM to Hadamard-rotated INT4/INT2 progressive bitplanes (`MRR` 2610.22863 + `ReadKV` 2610.11245), use O(W) circular rings for SWA layers, and preserve verbatim recall via `KVFetch` (`2610.08811`) — protecting mobile UFS flash from write-amplification death (`Gandalf` 2610.30791).
+5. **SIMD-Vectorized `TurboQuant` (`turbo3`) + `Roto4` (`roto4` / `roto3`) KV Compression (Evolved from `Kraken-x`):**
+   Applies deterministic seeded sign-flips + orthogonal Fast Walsh-Hadamard rotation (`<q, k> = <Rq, Rk>`, zero key/value unrotation during attention!) with **Gaussian $N(0,1)$ Lloyd-Max codebooks and block-RMS $\sigma$ scaling** (`3.56×` at 4-bit `roto4`, `4.57×` at 3-bit `roto3`, `5.12×` at `turbo3`), decoded in **1 `vpshufb` + 1 `vpdpbusd` cycle per 32 dims** — freeing **2.5–5.0 GB of RAM** at 16K–64K context straight into resident MoE expert slots!
 
 ---
 
 ## 2. Concrete Merits & Hardware Roofline Math
 
-### 2.1 Usable Memory Envelopes (After OS Overhead)
-- **16 GB Laptop (Intel 135H / 235U, Windows 11 or Linux):** OS + compositor reserves ~3.5–4.2 GB → **~11.8 GB usable engine arena**; LPDDR5/5X effective BW ~85–110 GB/s; PCIe Gen4 NVMe ~3.5–5.0 GB/s sequential, ~1.5–2.8 GB/s multi-QD 256KB–2MB expert reads.
-- **12 GB Android Phone:** Android OS + framework reserves ~4.5–5.2 GB → **~6.8 GB usable engine arena**; LPDDR5/5X effective BW ~50–75 GB/s; UFS 4.0 ~2.8–4.0 GB/s sequential, ~1.0–1.8 GB/s coalesced extent reads (UFS 3.1: ~0.6–1.1 GB/s).
-- **8 GB Android Phone ("<12 GB" lower bound):** ~4.2 GB OS overhead → **~3.3 GB usable engine arena**.
+### 2.1 Usable Memory Envelopes & The `TurboQuant` / `Roto4` Expert-Residency Dividend
+- **16 GB Laptop (Intel 135H / 235U, Windows 11 or Linux):** ~11.8 GB usable arena; LPDDR5/5X ~85–110 GB/s; PCIe Gen4 NVMe ~3.5–5.0 GB/s sequential, ~2.5–4.2 GB/s at `QD=32` coalesced reads (or `4.5+ GB/s` with `moksha repack`).
+  - *32K Context KV Savings (`Qwen3-30B-A3B`):* `FP16` KV = **3.15 GB** → `roto4` (`3.56×`) = **0.88 GB** / `turbo3` (`5.12×`) = **0.61 GB** → **frees +2.54 GB of RAM (~980 extra resident experts!!)**.
+- **12 GB Android Phone:** ~6.8 GB usable arena; LPDDR5/5X ~50–75 GB/s; UFS 4.0 ~2.8–4.0 GB/s sequential, ~1.5–2.6 GB/s at `QD=16–32`.
+- **8 GB Android Phone ("<12 GB" lower bound):** ~3.3 GB usable arena.
 
-### 2.2 Model-by-Model Roofline & Expected Throughput (`MoE-Lens` 2504.09345 Methodology)
+### 2.2 Model-by-Model Roofline & Expected Throughput (Dual-Regime + `Turbo3/Roto4` KV; `[+MTP / Lookup]` in Brackets)
 
-Notice a critical structural difference between **Fine-Grained Modern MoEs** (64–128 experts/layer, 6–12% active, 2–4 MB per expert) and **Legacy Coarse MoEs** (8 experts/layer, 25% active, ~98 MB per expert):
-
-| Model Class | Total / Active Params | Q4 File / Backbone / Expert Pool | **16 GB Laptop** (135H / 235U, ~11.8 GB free) | **12 GB Phone** (UFS 4.0, ~6.8 GB free) | **8 GB Phone** (UFS 3.1/4.0, ~3.3 GB free) |
+| Model Class | Total / Active Params | Q4 (Q3) File / Backbone / Expert Pool | **16 GB Laptop** (135H / 235U, ~11.8 GB free) | **12 GB Phone** (UFS 4.0, ~6.8 GB free) | **8 GB Phone** (UFS 3.1/4.0, ~3.3 GB free) |
 |---|---|---|---|---|---|
-| **OLMoE-1B-7B** *(64 exp, top-8)* | 7B / 1.3B | 4.2 GB / 0.65 GB / 3.55 GB *(~3.5 MB/exp)* | **100% RAM Resident** → **90–130 tok/s** | **100% RAM Resident** → **55–85 tok/s** | **62% Expert Residency** → **22–35 tok/s** |
-| **Mellum2.1-12B / Moonlight-16B** *(64 exp, top-8)* | 12–16B / 2.5–3B | 7.4–9.2 GB / 1.2 GB / 6.2–8.0 GB *(~3.4 MB/exp)* | **100% RAM Resident** → **55–80 tok/s** | **65–82% Expert Residency** (~93% hit) → **18–30 tok/s** | **22–30% Residency** (Q3/Q4) → **7–15 tok/s** |
-| **Qwen3-30B-A3B** *(128 exp, top-8)* | 30.5B / 3.3B | 17.5 GB Q4 (12.8 GB Q3) / 1.6 GB / 15.9 GB *(~2.6 MB/exp)* | **60% Q4 (85% Q3) Residency** (~94% hit, ~45 MB/tok SSD overlapped) → **20–38 tok/s** *(mmap engines OOM or <2 tok/s!)* | **30% Q4 (48% Q3) Residency** (~82–90% hit) → **7–16 tok/s** | **Q2/DuoRate only** (~15% residency) → **2.5–5 tok/s** |
-| **Mixtral-8x7B** *(Coarse: 8 exp, top-2)* | 46.7B / 12.9B | 26.4 GB Q4 / 1.8 GB / 24.6 GB *(~96 MB/exp!)* | **38% Q4 (55% Q3) Residency** (~2–4 misses/tok = 200–380 MB SSD/tok) → **6–12 tok/s** | **18% Residency** (~600 MB SSD/tok) → **2–4 tok/s** | **Not viable at Q4** (use fine-grained 16B–30B MoE instead) |
-| **80B–109B Fine MoE** *(e.g., Qwen3-Next-80B-A3B / Scout)* | 80–109B / 3–17B | 38–55 GB Q3/Q4 | **20–28% Residency** → **8–18 tok/s** (for 3B active!) / **2.5–5 tok/s** (17B active) | **3B-active Q2/Q3 feasible** at **3–6 tok/s** | **Exceeds envelope** |
+| **OLMoE-1B-7B** *(64 exp, top-8)* | 7B / 1.3B | 4.2 GB / 0.65 GB / 3.55 GB *(~3.5 MB/exp)* | **100% Zero-Copy** → **105–145 tok/s** `[170–220 w/ Lookup]` | **100% Zero-Copy** → **65–95 tok/s** `[105–145]` | **72% Residency** → **28–42 tok/s** `[45–65]` |
+| **Mellum2.1-12B / Moonlight-16B** *(64 exp, top-8)* | 12–16B / 2.5–3B | 7.4–9.2 GB / 1.2 GB / 6.2–8.0 GB *(~3.4 MB/exp)* | **100% Zero-Copy** → **65–90 tok/s** `[105–150 w/ MTP/Lookup]` | **80–92% Residency** (`turbo3` KV) → **28–45 tok/s** `[45–70]` | **30–42% Residency** (Q3) → **12–22 tok/s** |
+| **Qwen3-30B-A3B** *(128 exp, top-8)* | 30.5B / 3.3B | 17.5 GB Q4 (12.8 GB Q3) / 1.6 GB / 15.9 GB *(~2.6 MB/exp)* | **Regime A Zero-Copy Q3 (92% res): 45–68 tok/s** `[75–110 w/ MTP]`; **Q4 (62% res, QD32): 30–48 tok/s** `[50–80]` | **Q3 (52% res, QD32): 16–26 tok/s** `[26–42]`; **Q4: 11–19 tok/s** | **Q2/Q3 (`QD=16`)** → **5–10 tok/s** |
+| **Qwen3-Next / Strata-Class Hybrid** *(3:1 GDN + Sparse Attn, 3B active)* | 35–80B / 3B | 18–38 GB Q3/Q4 *(KV ~3.5 KB/tok w/ `roto4`!)* | **35B Zero-Copy/Warm: 55–80 tok/s** `[95–135 w/ MTP]`; **80B Paged QD32: 18–30 tok/s** `[30–50]` | **35B Q3: 18–30 tok/s** `[30–48]`; **80B Q2/Q3: 7–13 tok/s** | **35B Q2/Q3** → **6–12 tok/s** |
+| **Mixtral-8x7B** *(Legacy Coarse: 8 exp, top-2)* | 46.7B / 12.9B | 26.4 GB Q4 / 1.8 GB / 24.6 GB *(~96 MB/exp!)* | **Q3/Q4 QD32 Striped DMA** → **10–18 tok/s** `[16–28]` | **18% Residency** → **3–6 tok/s** | **Use fine-grained 16B–35B MoE instead** |
 
 ### 2.3 Summary of Key Merits Over Existing Engines
 1. **Runs 30B-Parameter MoE Smoothly on <16 GB Laptops & 12 GB Phones** where `mmap`-based engines trigger OS swap storms, `lmkd` process kills, or multi-second stalls.

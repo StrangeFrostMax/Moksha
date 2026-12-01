@@ -49,18 +49,21 @@ Moksha/
 │   │       ├── vk_uma_ctx.cpp       # VK_EXT_external_memory_host zero-copy P-arena binding
 │   │       └── shaders/             # Pre-compiled SPIR-V subgroup GEMM / Layer-Major Prefill shaders
 │   ├── moe/
-│   │   ├── expert_index.h / .cpp    # 4096B sector-aligned extent map + Layer-0 pin planner
+│   │   ├── expert_index.h / .cpp    # 4096B sector-aligned extent map + Layer-0 pin + repack index
 │   │   ├── logical_cache.h / .cpp   # Normative PSR Logical Cache L (INV-1, INV-2, INV-9, INV-10)
 │   │   ├── predictor.h / .cpp       # Fate adjacent-gate scorer + Pre-Attention / SPICE hook
-│   │   ├── physical_store.h / .cpp  # Normative Physical Store P: HOT + STAGE slots, async DMA (INV-3..8)
-│   │   └── moe_exec.h / .cpp        # Token-Pipeline Decode + Layer-Major Expert Sweep Prefill + canonical reduce
+│   │   ├── physical_store.h / .cpp  # Dual-Regime P: Zero-Copy Mapped + O_DIRECT QD=32 DMA + L1 u16 table
+│   │   └── moe_exec.h / .cpp        # Flat (expert, 64-row) SIMD dispatch + Layer-Major Prefill + MTP
 │   ├── kv/
-│   │   ├── kv_cache.h / .cpp        # Hybrid context manager (Full GQA, SWA ring, GDN linear state)
-│   │   ├── mrr_quant.h / .cpp       # Fast Walsh-Hadamard INT4/INT2 in-RAM demotion + ReadKV progressive fetch
+│   │   ├── kv_cache.h / .cpp        # Refcounted CoW KV pages + SWA circular ring + GDN linear state
+│   │   ├── turbo_roto_kv.h / .cpp   # SIMD FWHT + Gaussian Lloyd-Max Turbo3 (5.12x) & Roto4/Roto3 (3.56x-4.57x)
 │   │   └── kv_fetch.h / .cpp        # 4-bit positional recall index + MoEZip router-Fisher scoring
+│   ├── ard/                         # ARD v0.2 (Tier-0 exact bitmask default; Mode G/S opt-in dense/shared)
+│   │   ├── ard_directory.h / .cpp   # 8-byte UCB directory, 1-of-M Horvitz-Thompson audit & Online ACI
+│   │   └── ard_sketch.h / .cpp      # Offline power-iteration γ_i + rank-4 INT8 subspace sketch
 │   └── vm/
 │       ├── bytecode.h / .cpp        # Static micro-op compiler & 2-4 fused region planner
-│       └── engine.h / .cpp          # Top-level moksha_context session, prefill/decode loop, SpecFit hook
+│       └── engine.h / .cpp          # Top-level moksha_context, MTP + Prompt-Lookup verifier, SpecFit gate
 ├── tools/
 │   ├── moksha_cli.cpp               # Interactive chat, single-shot completion, & benchmark CLI
 │   ├── moksha_bench.cpp             # Gate M0 hardware roofline & I/O probe + tok/s profiler
