@@ -28,8 +28,10 @@ public:
     KvCache() noexcept = default;
 
     bool init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
-              StaticArena& arena) noexcept;
+              StaticArena& arena, uint32_t sparse_top_m = 0) noexcept;
     void reset() noexcept;
+    void set_sparse_top_m(uint32_t top_m) noexcept { sparse_top_m_ = top_m; }
+    uint32_t sparse_top_m() const noexcept { return sparse_top_m_; }
 
     uint32_t            seq_len() const noexcept { return cur_pos_; }
     uint32_t            max_seq_len() const noexcept { return max_seq_len_; }
@@ -84,6 +86,7 @@ private:
     uint32_t         max_seq_len_    = 0;
     uint32_t         ring_cap_       = 0;
     uint32_t         cur_pos_        = 0;
+    uint32_t         sparse_top_m_   = 0;
     size_t           k_vec_bytes_    = 0;
     size_t           v_vec_bytes_    = 0;
     size_t           kv_bytes_total_ = 0;

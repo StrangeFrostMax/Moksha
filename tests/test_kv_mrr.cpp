@@ -158,7 +158,7 @@ int main() {
             moksha::turbo_rotate(hay_k.data() + (test_pos * kNKvHeads + 0) * kHeadDim,
                                  q_rot, kHeadDim, moksha::make_kv_head_seed(0, 0));
             uint32_t top_pos[16];
-            const uint32_t n_top = kv.fetch_index().top_matching_positions(0, 0, kSeqLen, q_rot, 16, top_pos);
+            const uint32_t n_top = kv.fetch_index().top_matching_positions(0, 0, kSeqLen, q_rot, kHeadDim, 16, top_pos);
             bool found = false;
             for (uint32_t i = 0; i < n_top; ++i) {
                 if (top_pos[i] == test_pos) found = true;

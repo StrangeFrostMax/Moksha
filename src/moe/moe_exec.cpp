@@ -110,7 +110,7 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
 
     ExpertPtrs ptrs[LogicalCache::kMaxTopK];
     pstore.acquire_layer_experts(layer, eids, active_k, /*policy_votes=*/true, ptrs,
-                                 io_hits, io_misses, io_cold_bytes, io_stall_ms);
+                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, ewts);
 
     // 1. Flat 2D parallel dispatch across (active_k * up_tiles) with L1D Gate+Up+Act fusion!
     const uint32_t up_tiles = (n_ff + kRowTile - 1) / kRowTile;
@@ -202,9 +202,14 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         }
         if (m_cnt == 0) continue;
 
+        float max_w = 0.0f;
+        for (uint32_t m = 0; m < m_cnt; ++m) {
+            if (matched_wts[m] > max_w) max_w = matched_wts[m];
+        }
+
         ExpertPtrs ep;
         pstore.acquire_layer_experts(layer, &e, 1, policy_votes, &ep,
-                                     io_hits, io_misses, io_cold_bytes, io_stall_ms);
+                                     io_hits, io_misses, io_cold_bytes, io_stall_ms, &max_w);
 
         for (uint32_t m = 0; m < m_cnt; ++m) {
             const uint32_t t        = matched_toks[m];

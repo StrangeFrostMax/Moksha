@@ -6,11 +6,23 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 namespace moksha::test {
+
+inline std::string temp_file_path(const char* leaf_name) {
+#if defined(_WIN32)
+    const char* td = std::getenv("TEMP");
+    if (!td || !td[0]) td = std::getenv("TMP");
+    if (td && td[0]) return std::string(td) + "\\" + leaf_name;
+    return std::string(leaf_name);
+#else
+    return std::string("/tmp/") + leaf_name;
+#endif
+}
 
 // ============================================================================
 // Pure C++20 Zero-Dependency GGUF v3 Binary Synthesizer

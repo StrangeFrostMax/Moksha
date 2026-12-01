@@ -7,11 +7,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
 #include <vector>
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
+    const char* emit_path  = nullptr;
     bool use_synthetic     = false;
     uint32_t prompt_len    = 32;
     uint32_t gen_len       = 32;
@@ -19,6 +19,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--model") && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (!std::strcmp(argv[i], "--emit-synthetic") && i + 1 < argc) {
+            emit_path = argv[++i];
         } else if (!std::strcmp(argv[i], "--synthetic")) {
             use_synthetic = true;
         } else if (!std::strcmp(argv[i], "--pp") && i + 1 < argc) {
@@ -26,6 +28,21 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--tg") && i + 1 < argc) {
             gen_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
+    }
+
+    if (emit_path) {
+        moksha::test::SynthModelSpec spec{};
+        spec.arch           = "qwen3moe";
+        spec.n_layers       = 4;
+        spec.d_model        = 256;
+        spec.n_experts      = 8;
+        spec.n_experts_used = 2;
+        spec.expert_type    = moksha::GgmlType::Q4_0;
+        if (!moksha::test::write_synthetic_model_gguf(emit_path, spec)) {
+            std::fprintf(stderr, "Failed to write synthetic MoE GGUF to %s\n", emit_path);
+            return 1;
+        }
+        return 0;
     }
 
     const moksha::CpuFeatures cpu = moksha::detect_cpu_features();
@@ -64,7 +81,8 @@ int main(int argc, char** argv) {
         std::printf("  Q4_K GEMV (1 thread): %.2f GB/s effective weight BW | %.2f GFLOP/s\n", gbps, gops);
     }
 
-    const char* synth_file = "/tmp/moksha_bench_synth.gguf";
+    const std::string synth_file_str = moksha::test::temp_file_path("moksha_bench_synth.gguf");
+    const char* synth_file = synth_file_str.c_str();
     if (!model_path || use_synthetic) {
         moksha::test::SynthModelSpec spec{};
         spec.n_layers       = 4;
@@ -89,7 +107,7 @@ int main(int argc, char** argv) {
         moksha_context_t* ctx = nullptr;
         if (moksha_open(model_path, &cfg, &ctx) != MOKSHA_OK) {
             std::fprintf(stderr, "moksha_open failed on %s\n", model_path);
-            if (use_synthetic) ::unlink(synth_file);
+            if (use_synthetic) (void)std::remove(synth_file);
             return 1;
         }
 
@@ -116,6 +134,6 @@ int main(int argc, char** argv) {
         moksha_close(ctx);
     }
 
-    if (use_synthetic) ::unlink(synth_file);
+    if (use_synthetic) (void)std::remove(synth_file);
     return 0;
 }

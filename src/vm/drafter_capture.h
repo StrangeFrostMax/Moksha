@@ -3,7 +3,9 @@
 
 #include "src/core/types.h"
 #include <atomic>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 
 namespace moksha {
 
@@ -98,9 +100,15 @@ private:
         block_q8_0 h_q8[kWindowW * (kMaxDim / 32)];
     };
 
-    static void* writer_thread_entry(void* raw) noexcept;
-    void         writer_loop() noexcept;
-    void         enqueue_staged() noexcept;
+#if defined(_WIN32)
+    static unsigned long __stdcall writer_thread_entry_win(void* raw) noexcept;
+    void*                 writer_tid_     = nullptr;
+#else
+    static void*          writer_thread_entry(void* raw) noexcept;
+    pthread_t             writer_tid_{};
+#endif
+    void                  writer_loop() noexcept;
+    void                  enqueue_staged() noexcept;
 
     bool                  enabled_        = false;
     bool                  no_log_         = false;
@@ -120,7 +128,6 @@ private:
     MOKSHA_ALIGN64 std::atomic<uint64_t> segs_logged_{0};
     MOKSHA_ALIGN64 std::atomic<uint64_t> segs_dropped_{0};
 
-    pthread_t             writer_tid_{};
     bool                  writer_running_ = false;
     uint32_t              cur_shard_idx_  = 0;
 };

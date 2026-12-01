@@ -1,12 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(moksha VERSION 1.1.0 LANGUAGES CXX)
+project(moksha VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/O2 /GR- /EHs-c- /W4)
+    add_compile_options(/O2 /GR- /EHs-c- /W4 /D_CRT_SECURE_NO_WARNINGS /wd4100 /wd4244 /wd4267 /wd4324)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        add_compile_options(/arch:AVX2)
+    endif()
 else()
     add_compile_options(-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -62,6 +65,12 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
         src/kernels/arm_neon/gemv_i8mm.cpp
         src/kernels/arm_neon/attn_neon.cpp
     )
+    if(NOT MSVC)
+        set_source_files_properties(src/kernels/arm_neon/gemv_dotprod.cpp
+            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
+        set_source_files_properties(src/kernels/arm_neon/gemv_i8mm.cpp
+            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
+    endif()
 endif()
 
 add_library(moksha STATIC ${MOKSHA_SRCS})
@@ -84,7 +93,14 @@ add_executable(moksha-pack tools/moksha_pack.cpp)
 target_link_libraries(moksha-pack PRIVATE moksha)
 
 enable_testing()
-foreach(t test_gate0_tokenizer test_gateA_kernels test_gateB_determinism test_gateC_modern_moes test_kv_mrr)
+foreach(t
+    test_gate0_tokenizer
+    test_gateA_kernels
+    test_gateB_determinism
+    test_gateC_modern_moes
+    test_gateD_phase2_tasks
+    test_kv_mrr
+)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha)
     add_test(NAME ${t} COMMAND ${t})

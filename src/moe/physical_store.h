@@ -37,8 +37,11 @@ public:
 
     bool init(const GgufReader& gguf, const ModelHParams& hp, const ExpertIndex& index,
               moksha_io_regime_t regime, float slot_fraction, uint32_t io_threads,
-              StaticArena& arena) noexcept;
+              StaticArena& arena, float bitplane_tail_threshold = 0.0f) noexcept;
     void shutdown() noexcept;
+
+    uint64_t plane0_reads() const noexcept { return plane0_reads_; }
+    uint64_t plane1_upgrades() const noexcept { return plane1_upgrades_; }
 
     bool is_zero_copy_resident() const noexcept { return zero_copy_; }
     uint32_t total_slots() const noexcept { return n_slots_; }
@@ -52,7 +55,8 @@ public:
     void acquire_layer_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t count,
                                bool policy_votes, ExpertPtrs* out_ptrs,
                                uint64_t* io_hits, uint64_t* io_misses,
-                               uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
+                               uint64_t* io_cold_bytes, double* io_stall_ms,
+                               const float* expert_weights = nullptr) noexcept;
 
     void release_layer_leases(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
@@ -72,12 +76,13 @@ private:
         uint16_t  freq_count;
         uint8_t   lease_count;
         uint8_t   pending_reads;
-        uint8_t   flags;         // bit 0: pinned_layer0; bit 1: stage_slot; bit 2: needs_bp_unpack
+        uint8_t   flags;         // b0: pinned; b1: stage; b2: full_unpack; b3: p0_unpack; b4: is_p0_only
         SlotState state;
         uint64_t  last_touch;
     };
 
     void     unpack_sidecar_slot_if_needed(uint16_t s) noexcept;
+    void     upgrade_slot_plane1_sync(uint16_t s, uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
     void     drain_completed_io(bool wait_at_least_one) noexcept;
     uint16_t alloc_victim_slot(bool for_stage_prefetch) noexcept;
     void     evict_slot(uint16_t s) noexcept;
@@ -101,6 +106,9 @@ private:
     SlotMeta*          slots_          = nullptr;
     uint64_t           access_tick_    = 1;
     uint32_t           stage_cursor_   = 0;
+    float              bp_tail_thresh_ = 0.0f;
+    uint64_t           plane0_reads_   = 0;
+    uint64_t           plane1_upgrades_= 0;
 };
 
 } // namespace moksha

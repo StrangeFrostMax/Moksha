@@ -91,7 +91,8 @@ int main() {
     // 1. Qwen 3.8 Flash (3:1 Gated DeltaNet + conv1d + alpha/beta + QK-norm +
     //    partial RoPE + gated shared expert + batched speculative rollback F-01!)
     // ------------------------------------------------------------------------
-    const char* qwen38_gguf = "/tmp/moksha_qwen38_flash.gguf";
+    const std::string qwen38_s = moksha::test::temp_file_path("moksha_qwen38_flash.gguf");
+    const char* qwen38_gguf = qwen38_s.c_str();
     {
         moksha::test::SynthModelSpec s{};
         s.arch             = "qwen3_8_flash";
@@ -169,7 +170,8 @@ int main() {
     // ------------------------------------------------------------------------
     // 2. DeepSeek V4 (MLA + Aux-Loss-Free Bias + Group-Limited Top-K + Leading Dense)
     // ------------------------------------------------------------------------
-    const char* dsv4_gguf = "/tmp/moksha_deepseek_v4.gguf";
+    const std::string dsv4_s = moksha::test::temp_file_path("moksha_deepseek_v4.gguf");
+    const char* dsv4_gguf = dsv4_s.c_str();
     {
         moksha::test::SynthModelSpec s{};
         s.arch                = "deepseek_v4";
@@ -221,7 +223,8 @@ int main() {
     // 3. Large-Head MLA (head_dim = 576 > 256, F-02 Stack Buffer Remediation!)
     // ------------------------------------------------------------------------
     {
-        const char* mla576_gguf = "/tmp/moksha_mla_576.gguf";
+        const std::string mla576_s = moksha::test::temp_file_path("moksha_mla_576.gguf");
+        const char* mla576_gguf = mla576_s.c_str();
         moksha::test::SynthModelSpec s{};
         s.arch             = "deepseek2";
         s.n_layers         = 2;
@@ -257,7 +260,8 @@ int main() {
     // 4. FLINT MoE (Null-Expert + Confidence Threshold Adaptive Variable-K + ReLU^2)
     // ------------------------------------------------------------------------
     {
-        const char* flint_gguf = "/tmp/moksha_flint_moe.gguf";
+        const std::string flint_s = moksha::test::temp_file_path("moksha_flint_moe.gguf");
+        const char* flint_gguf = flint_s.c_str();
         moksha::test::SynthModelSpec s{};
         s.arch               = "flint_moe";
         s.n_layers           = 2;
@@ -293,7 +297,8 @@ int main() {
     // 5. Llama-4 iRoPE (Interleaved NoPE Chunked SWA + RoPE Full + Sigmoid MoE)
     // ------------------------------------------------------------------------
     {
-        const char* llama4_gguf = "/tmp/moksha_llama4_irope.gguf";
+        const std::string llama4_s = moksha::test::temp_file_path("moksha_llama4_irope.gguf");
+        const char* llama4_gguf = llama4_s.c_str();
         moksha::test::SynthModelSpec s{};
         s.arch           = "llama4";
         s.n_layers       = 4;
@@ -312,7 +317,8 @@ int main() {
     // 5b. Additional Latest Intelligent MoEs (Kimi-K2, GLM-5, MiniMax-M2, GPT-OSS, Step-3.5, Dots1)
     // ------------------------------------------------------------------------
     for (const char* arch_name : {"kimi_k2", "glm5_moe", "minimax_m2", "gpt-oss", "step3_5_flash", "dots1"}) {
-        const char* mod_gguf = "/tmp/moksha_extra_moe.gguf";
+        const std::string mod_s = moksha::test::temp_file_path("moksha_extra_moe.gguf");
+        const char* mod_gguf = mod_s.c_str();
         moksha::test::SynthModelSpec s{};
         s.arch           = arch_name;
         s.n_layers       = 2;
@@ -334,8 +340,10 @@ int main() {
     // 6. .moksha.bp Bitplane Sidecar End-to-End Streaming (F-03 Remediation!)
     // ------------------------------------------------------------------------
     {
-        const char* bp_gguf = "/tmp/moksha_bp_test.gguf";
-        const char* bp_file = "/tmp/moksha_bp_test.moksha.bp";
+        const std::string bp_gguf_s = moksha::test::temp_file_path("moksha_bp_test.gguf");
+        const std::string bp_file_s = moksha::test::temp_file_path("moksha_bp_test.moksha.bp");
+        const char* bp_gguf = bp_gguf_s.c_str();
+        const char* bp_file = bp_file_s.c_str();
         moksha::test::SynthModelSpec s{};
         s.arch           = "qwen3moe";
         s.n_layers       = 2;
@@ -344,9 +352,7 @@ int main() {
         s.expert_type    = moksha::GgmlType::Q4_0;
         CHECK(moksha::test::write_synthetic_model_gguf(bp_gguf, s), "write bp test gguf");
 
-        char cmd[512];
-        std::snprintf(cmd, sizeof(cmd), "./build/bin/moksha-pack --in %s --out %s >/dev/null", bp_gguf, bp_file);
-        CHECK(std::system(cmd) == 0, "moksha-pack failed to create .moksha.bp sidecar");
+        CHECK(moksha::build_bitplane_sidecar(bp_gguf, bp_file, true), "build_bitplane_sidecar failed");
 
         CHECK(verify_resident_vs_paged_parity(bp_gguf, s.n_vocab, bp_file),
               "F-03 .moksha.bp bitplane sidecar streaming diverged from base GGUF!");
@@ -360,7 +366,8 @@ int main() {
     // 7. Drafter Refresh v3.1 AEAD Round-Trip Decryption + .idx + Shredding (F-06)
     // ------------------------------------------------------------------------
     {
-        const char* log_dir = "/tmp/moksha_drafter_f06";
+        const std::string log_dir_s = moksha::test::temp_file_path("moksha_drafter_f06");
+        const char* log_dir = log_dir_s.c_str();
         moksha::DrafterCapture::crypto_shred_shard(log_dir, 0);
 
         moksha_config_t cfg;
@@ -379,10 +386,14 @@ int main() {
         }
         moksha_close(ctx); // Flushes final segment to shard_000000.{enc,idx,dek}
 
+        char idx_file[300];
+        std::snprintf(idx_file, sizeof(idx_file), "%s/shard_000000.idx", log_dir);
         struct stat st_idx{};
-        CHECK(::stat("/tmp/moksha_drafter_f06/shard_000000.idx", &st_idx) == 0 && st_idx.st_size > 0,
+        CHECK(::stat(idx_file, &st_idx) == 0 && st_idx.st_size > 0,
               "Companion shard_000000.idx index missing!");
+#if !defined(_WIN32)
         CHECK((st_idx.st_mode & 0777) == 0600, "shard_000000.idx permissions must be 0600!");
+#endif
 
         moksha::DrafterCapture::DecryptedSegmentMeta meta{};
         CHECK(moksha::DrafterCapture::read_and_decrypt_segment(log_dir, 0, 0, &meta),

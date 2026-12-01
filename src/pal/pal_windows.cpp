@@ -44,7 +44,9 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
 
     // Open primary handle with FILE_FLAG_OVERLAPPED is avoided so sync pread works cleanly;
     // open a dedicated overlapped handle in os_direct_fd for true async IOCP!
-    HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    HANDLE hFile = CreateFileA(path, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
 
@@ -67,7 +69,9 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
 
     const DWORD async_flags = try_direct_io ? (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
                                             : FILE_FLAG_OVERLAPPED;
-    HANDLE hAsync = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    HANDLE hAsync = CreateFileA(path, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING,
                                 async_flags, nullptr);
     if (hAsync != INVALID_HANDLE_VALUE) {
         out_fh->os_direct_fd     = reinterpret_cast<intptr_t>(hAsync);

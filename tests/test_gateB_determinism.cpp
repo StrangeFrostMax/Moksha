@@ -5,7 +5,13 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 #define CHECK(cond, msg)                                                                           \
@@ -19,8 +25,10 @@
 int main() {
     std::printf("=== [Gate B] Dual-Regime L+P MoE Determinism, Speculative Verify & Drafter v3.1 ===\n");
 
-    const char* moe_gguf = "/tmp/moksha_gateB_moe.gguf";
-    const char* log_dir  = "/tmp/moksha_drafter_v31_logs";
+    const std::string moe_s = moksha::test::temp_file_path("moksha_gateB_moe.gguf");
+    const std::string log_s = moksha::test::temp_file_path("moksha_drafter_v31_logs");
+    const char* moe_gguf = moe_s.c_str();
+    const char* log_dir  = log_s.c_str();
 
     moksha::test::SynthModelSpec spec{};
     spec.arch             = "qwen3moe";
@@ -171,7 +179,11 @@ int main() {
         // Flush & close so background ChaCha20 writer commits encrypted v3.1 segment shard!
         moksha_stats_t spec_st{};
         moksha_reset_kv(sctx);
+#if defined(_WIN32)
+        Sleep(25);
+#else
         usleep(20000); // Allow async writer ring to drain
+#endif
         moksha_get_stats(sctx, &spec_st);
         moksha_close(sctx);
 
@@ -185,18 +197,26 @@ int main() {
         std::snprintf(dek_file, sizeof(dek_file), "%s/shard_000000.dek", log_dir);
         std::snprintf(enc_file, sizeof(enc_file), "%s/shard_000000.enc", log_dir);
         struct stat sb{};
+#if !defined(_WIN32)
         CHECK(::stat(dek_file, &sb) == 0 && (sb.st_mode & 0777) == 0600, "DEK file missing or not 0600");
+#else
+        CHECK(::stat(dek_file, &sb) == 0 && sb.st_size == 32, "DEK file missing");
+#endif
         CHECK(::stat(enc_file, &sb) == 0 && sb.st_size > 0, "Encrypted shard missing");
         CHECK(moksha::DrafterCapture::crypto_shred_shard(log_dir, 0), "crypto_shred_shard failed");
         CHECK(::stat(dek_file, &sb) != 0 && ::stat(enc_file, &sb) != 0,
               "Crypto-shredded DEK & shard must be destroyed!");
-        ::rmdir(log_dir);
+#if defined(_WIN32)
+        (void)_rmdir(log_dir);
+#else
+        (void)::rmdir(log_dir);
+#endif
 
         std::printf("  [PASS] Speculative Verify + Drafter Refresh v3.1: 100%% exact target tokens + "
                     "ChaCha20 0600 shard crypto-shredded cleanly!\n");
     }
 
-    ::unlink(moe_gguf);
+    (void)std::remove(moe_gguf);
     std::printf("=== ALL GATE B DETERMINISM, SPECULATIVE & DRAFTER v3.1 TESTS PASSED ===\n");
     return 0;
 }
