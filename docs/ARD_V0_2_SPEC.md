@@ -1,220 +1,935 @@
-# Activation Relevance Directory (ARD) — Version 0.2 Specification
-## Residual-Normalized, Sketch-Certified, Conformal-Controlled Dynamic Block Computation
+# Activation Relevance Directory (ARD)
 
-**Document type:** Upgraded formal research & systems specification (supersedes exploratory `v0.1`)  
-**Status:** Mathematically closed specification ready for Phase 1–5 empirical falsification  
-**Date:** 1 December 2026  
-**Target integration:** Standalone dense LLMs & dense/shared-expert sub-layers inside **Moksha** (`Orthodox C++20`, quantized GGUF, Intel 135H/235U `AVX-VNNI`, `<12 GB` ARM64 NEON/I8MM)
-
----
-
-## 0. Changelog: What Was Broken in `v0.1` and How `v0.2` Solves It
-
-`ARD v0.1` identified the right high-level goal — stateful, confidence-aware conditional execution without permanent parameter pruning — but contained **six foundational mathematical and hardware gaps** that would cause silent drift or net wall-clock slowdowns on real quantized LLMs. `ARD v0.2` resolves all six from first principles:
-
-| # | `v0.1` Gap / Failure Mode | `v0.2` Mathematical & Systems Resolution |
-|---|---|---|
-| **1** | **The Contribution Chicken-and-Egg (§7.2):** Computing $C_i = \|W_i x_i\|_2$ costs as much as computing the region itself. | **Calibration-Free Spectral + Rank-$r$ Subspace Sketch ($\hat C_i$):** Offline power-iteration extracts downstream block singular value $\gamma_i = \|W_{\text{down}}^{(:,i)}\|_{2\to 2}$ + rank-$r$ ($r=4$) `INT8` right-singular sketch $P_i \in \mathbb{R}^{r \times d}$ (`<1.8 MiB`/layer or `112 KiB` in FWHT space), estimating $\|u_i(x)\|_2$ in `<3 µs` via `AVX-VNNI` *before* touching $W_i$ in DRAM. |
-| **2** | **The Online Feedback Paradox (§4, §13, §20):** Skipping $i \notin S$ means $W_i x_i$ is *never observed*, making online error observation and recovery impossible without costly 2-pass fallbacks. | **1-of-$M$ Stratified Horvitz-Thompson Stochastic Audit (`HT-Audit`):** On every token, exactly $k_{\text{audit}} = 1$ dormant region $j \sim q_t$ is evaluated ($\le 1.8\%$ cost), yielding an **exact, unbiased estimator** $\widehat{E}_{\text{omit}}^2(t) = \|u_j(x_t)\|_2^2 / q_{t,j}$ of total omitted dormant energy and bounding worst-case staleness with zero full-layer recompute spikes. |
-| **3** | **Scale Blindness Across Layers (§12):** Absolute $\|e\|_2 \le \sum \|W_i\|\|x_i\|$ ignores the growing Pre-Norm residual stream $h_\ell$ and subsequent `RMSNorm` Jacobian. | **Residual-Relative Fréchet Perturbation Metric ($\rho_i$):** Relevance is normalized by live post-attention residual norm $\|h_\ell^{\text{mid}}\|_2$, directly bounding `RMSNorm` angular distortion $\|\Delta \operatorname{RMSNorm}(h)\|_2 \le 2\sqrt{d}\|w\|_\infty (\|e\|_2 / \|h\|_2)$ and automatically protecting shallow layers. |
-| **4** | **Unprincipled 6-Term Score Soup (§7.4, §11):** $R_i = f(A_i, C_i, I_i, P_i, U_i, H_i)$ introduced ~192 fragile per-layer tuning weights vulnerable to distribution shift (`2610.28369`). | **8-Byte Empirical-Bernstein UCB + Online Adaptive Conformal Inference (`ACI`):** Every directory field has exact statistical units (`gain κ_i`, `deviation σ_i`, `staleness Δt_i`). A single layer threshold $\tau_\ell(t)$ adapts via Gibbs–Candès Online ACI to guarantee long-run distortion exceedance $\le \alpha_{\text{risk}}$ on *arbitrary non-stationary streams*. |
-| **5** | **Cache-Line Fragmentation on Quantized GGUF (§5.3):** Splitting $x \in \mathbb{R}^{4096}$ into 64-dim input slices created 36-byte holes inside `Q4_K` rows, saving 0% DRAM bandwidth. | **Additive Rank-$B$ Coupled Neuron-Panel Regions ($B = 256 = \text{QK\_K}$):** Decomposes $y_{\text{FFN}}(x) = \sum_{i=1}^M u_i(x)$ along **256 intermediate neurons** (56 regions/layer), aligning 1:1 with `Q4_K` superblocks (`36.8 KiB` contiguous in `gate`/`up`, plus `110.6 KiB` 100%-contiguous skip with panel-major `W_down` per `arXiv:2511.04477`). |
-| **6** | **Autoregressive KV Cache Contamination:** Omitting regions on prompt/sink/pivotal tokens permanently bakes $\Delta K_t, \Delta V_t$ error into history. | **Token-Role Safe Zones + Logit-Margin Entropy Brake:** System/instruction/template tokens, attention sinks `[0..64)`, and initial generated tokens force $\tau_\ell = 0$ (warming and calibrating ARD for free!); high-entropy tokens tighten $\varepsilon_{\text{target}}(t)$ dynamically. |
+**Concept specification / research proposal**  
+**Status:** Exploratory; unvalidated hypothesis  
+**Version:** 0.2 (redesigned proposal; mathematical and hardware claims flagged for validation)  
+**Date:** 1 December 2026
 
 ---
 
-## 1. Exact Mathematical Formulation
+## 1. Executive summary
 
-### 1.1 Additive Module Decomposition (Replacing Input-Slice Fragmentation)
+The **Activation Relevance Directory (ARD)** is a compact metadata structure accompanying a dense neural network. It tracks input-dependent activity and estimated computational relevance of regions as information propagates through the network.
 
-Consider a Pre-Norm Transformer layer $\ell \in \{0, \dots, L-1\}$ with hidden dimension $d$ and FFN intermediate width $n_{\text{ff}}$. Let $h_\ell^{\text{mid}} = h_\ell + y_{\text{Attn}}(h_\ell)$ denote the residual state entering the FFN block, and let $x = \operatorname{RMSNorm}(h_\ell^{\text{mid}}) \in \mathbb{R}^d$.
+The full model architecture and parameters remain intact. The directory may help identify computation that is exact-zero, safely bounded, statistically low-contribution, uncertain, or worth evaluating. Dormant regions remain available and can be reconsidered.
 
-Partition the intermediate dimension $\{0, \dots, n_{\text{ff}}-1\}$ into $M = n_{\text{ff}} / B$ disjoint blocks of size $B = 256$ (matching the `QK_K = 256` superblock granularity of quantized GGUF formats). Then the **exact** dense FFN transformation decomposes into an **additive sum of $M$ self-contained rank-$B$ functional regions** $u_i : \mathbb{R}^d \to \mathbb{R}^d$:
+The central hypothesis is:
 
-$$h_{\ell+1} = h_\ell^{\text{mid}} + \sum_{i=1}^{M} u_i(x), \qquad u_i(x) \triangleq W_{\text{down}}^{(:, i)} \, \phi\!\left(W_{\text{gate}}^{(i)} x, \, W_{\text{up}}^{(i)} x\right)$$
+> Dense neural networks may contain substantial input-dependent computational redundancy. A compact, resident relevance directory, updated during computation, may estimate which regions need to participate in a particular forward pass and reduce the computational footprint without permanently modifying the model architecture or parameters.
 
-where:
-- $W_{\text{gate}}^{(i)} \in \mathbb{R}^{B \times d}$ and $W_{\text{up}}^{(i)} \in \mathbb{R}^{B \times d}$ are **contiguous $B$-row slabs** (`36.8 KiB` each in `Q4_K`, `576` contiguous 64-byte CPU cache lines),
-- $\phi(g, v) = \operatorname{SiLU}(g) \odot v$ (or $\operatorname{ReLU}^2(v)$ for non-gated architectures where $W_{\text{gate}} = \varnothing$),
-- $W_{\text{down}}^{(:, i)} \in \mathbb{R}^{d \times B}$ is the $i$-th $B$-column panel of $W_{\text{down}}$ (exact superblock index $i$ in every row of raw GGUF, or a single contiguous `36.8 KiB` `[B, d]` / `[d, B]` panel in repacked panel-major layout per `arXiv:2511.04477`).
+**ARD v0.2 narrows the original proposal.** The persistent predictive directory is not assumed to be necessary or profitable. Research must first establish whether exact-zero marking, cheap certificates, and stateless screening can identify meaningful opportunities. Stateful prediction is a later track and must demonstrate incremental benefit over simpler methods.
 
-*(Note: For Grouped-Query Attention in Phase 6, the analogous additive unit is a KV-head group $h \in \{1, \dots, H_{kv}\}$ via $y_{\text{Attn}}(x) = \sum_{h=1}^{H_{kv}} W_O^{(:, h)} \operatorname{HeadGroup}_h(x)$, never sub-head dimension slices that break `RoPE` pairs or `TurboQuant` Hadamard blocks.)*
+ARD is **not a claim of novelty, accuracy, or speedup**. Conditional computation, activation sparsity, dynamic structured sparsity, and predictive skipping have substantial prior art. The research question is whether the specific combination of resident relevance state, continuous updates, confidence, predictive relevance, and reactivation/reassessment provides additional measurable value.
 
----
+## 2. Goals
 
-### 1.2 Downstream `RMSNorm` Perturbation Bound (Why Residual Normalization Is Mandatory)
+### 2.1 Primary goals
 
-In Pre-Norm architectures, $h_{\ell+1}$ is consumed by subsequent `RMSNorm` operations $\operatorname{RN}(z) = \frac{\sqrt{d}}{\|z\|_2} (z \odot w_{\text{rn}})$. If a subset $S \subseteq \{1, \dots, M\}$ of regions is evaluated and $D = \{1, \dots, M\} \setminus S$ is omitted ($e = \sum_{i \in D} u_i(x)$), let $z = h_\ell^{\text{mid}} + \sum_{i=1}^M u_i(x)$ and $\tilde z = z - e$.
+- Track compact input-dependent activity/relevance metadata for computational regions.
+- Produce activity metadata while activations are already being calculated, where practical.
+- Distinguish exact-zero opportunities, mathematically bounded omission, statistical screening, and prediction.
+- Estimate contribution or downstream relevance rather than using activation magnitude as a sufficient criterion.
+- Preserve the complete model and permit dormant regions to reactivate.
+- Measure actual omitted work, memory traffic, overhead, quality impact, and wall-clock benefit.
+- Compare every dynamic method with simple static compute-reduction baselines at matched measured latency or compute budget.
 
-**Lemma 1 (Residual-Relative `RMSNorm` Stability):** Whenever $\|e\|_2 \le \frac{1}{2}\|z\|_2$, the normalized representation error satisfies:
+### 2.2 Non-goals
 
-$$\|\operatorname{RN}(\tilde z) - \operatorname{RN}(z)\|_2 \le 2\sqrt{d}\,\|w_{\text{rn}}\|_\infty \cdot \frac{\|e\|_2}{\|z\|_2}$$
+- Permanent pruning or deletion of parameters.
+- Replacing dense models with a fixed sparse model.
+- Defining ARD as an MoE router or expert-selection system.
+- Assuming small activation means small contribution.
+- Treating stochastic audits as a complete safety guarantee.
+- Claiming a universal sparsity threshold or speedup.
+- Prescribing a particular inference engine, programming language, processor, or deployment platform.
 
-*Proof sketch:* Write $\frac{\tilde z}{\|\tilde z\|} - \frac{z}{\|z\|} = \frac{\tilde z - z}{\|\tilde z\|} + z \frac{\|z\| - \|\tilde z\|}{\|z\|\|\tilde z\|}$ and apply the reverse triangle inequality $|\|z\| - \|\tilde z\|| \le \|e\|_2$. $\square$
+## 3. Terminology
 
-**Direct consequence:** True computational relevance of region $i$ at token $t$ is **dimensionless and residual-normalized**:
+| Term | Definition |
+|---|---|
+| Computational region | A structured group of activation dimensions, neurons, channels, matrix tiles, or operations that can be selected as a unit. |
+| Activity | A descriptor of current activation magnitude, distribution, or exact-zero state. |
+| Contribution | The actual or estimated effect of a region on a downstream result. |
+| Influence / sensitivity | Estimate of how perturbations in a region affect later outputs. |
+| Relevance | Combined estimate of whether computation for a region is necessary or materially useful for the current input. |
+| Directory | Compact metadata containing activity/relevance state, optional confidence, prediction, and history. |
+| Dormant candidate | Region estimated to be low relevance. This is not proof of irrelevance or permanent deletion. |
+| Uncertain | Evidence is insufficient to justify omission. |
+| Oracle analysis | Retrospective analysis using full computation to determine actual contribution/relevance. Not available to a real online decision. |
+| Certificate | A mathematically valid bound that supports an omission decision under stated assumptions. |
+| Statistical screen | A calibrated predictor of low contribution, not a deterministic guarantee. |
+| Reassessment | Re-evaluation of previously dormant regions to reduce stale-state and blind-spot risk. |
 
-$$\rho_i^\star(t) \triangleq \frac{\|u_i(x_t)\|_2}{\|h_\ell^{\text{mid}}(t)\|_2}$$
+## 4. Revised conceptual architecture
 
-Because $\|h_\ell^{\text{mid}}\|_2$ grows roughly monotonically with depth $\ell$ in Pre-Norm LLMs (`arXiv:2608.05646`), $\rho_i^\star(t)$ automatically suppresses skipping in shallow layers ($\ell \in \{0, 1, 2\}$ where $\|h_\ell^{\text{mid}}\|_2$ is small) and unlocks safe skipping in deeper layers without per-layer heuristic multipliers.
+ARD v0.2 separates three research tracks instead of bundling all mechanisms:
 
----
-
-### 1.3 Calibration-Free Contribution & Sensitivity Estimator (Solving §7.2 & §7.3)
-
-We need a fast upper/point proxy for $\|u_i(x)\|_2 = \|W_{\text{down}}^{(:,i)} m_i(x)\|_2$, where $m_i(x) = \phi(W_{\text{gate}}^{(i)} x, W_{\text{up}}^{(i)} x) \in \mathbb{R}^B$, **without** loading $W_{\text{gate}}^{(i)}, W_{\text{up}}^{(i)}, W_{\text{down}}^{(:,i)}$ from DRAM.
-
-#### Offline One-Time Structural Extraction (Zero Training Data Required)
-At model load (or stored in a tiny `.ard` metadata header inside `.moksha`), compute for each region $i \in \{1, \dots, M\}$ via 4 steps of randomized block power iteration (~15 ms total across a 7B–14B model):
-1. **Downstream Operator Sensitivity ($\gamma_i \in \mathbb{R}_+$, `fp16`):**
-   $$\gamma_i = \sigma_{\max}\!\left(W_{\text{down}}^{(:, i)}\right), \qquad \bar\gamma_i = \frac{1}{\sqrt{B}} \left\|W_{\text{down}}^{(:, i)}\right\|_F$$
-   So $\|u_i(x)\|_2 \le \gamma_i \|m_i(x)\|_2$ holds **deterministically for every input $x$**, and $\bar\gamma_i \|m_i(x)\|_2$ is the isotropic root-mean-square expectation.
-2. **Rank-$r$ Input Subspace Sketch ($r = 4$, `INT8`):**
-   Extract the top-$r$ right singular vectors (scaled by singular values) of $W_{\text{gate}}^{(i)}$ and $W_{\text{up}}^{(i)}$:
-   $$P_{\text{gate}}^{(i)} = \Sigma_{1:r}^{(i,g)} \big(V_{1:r}^{(i,g)}\big)^\top \in \mathbb{R}^{r \times d}, \qquad P_{\text{up}}^{(i)} = \Sigma_{1:r}^{(i,u)} \big(V_{1:r}^{(i,u)}\big)^\top \in \mathbb{R}^{r \times d}$$
-   stored as contiguous `Q8_0` rows across all $M$ regions (`2 × M × r` rows = `448` rows for $M=56, r=4$ — just **`1.8 MiB` per layer**, or **`224 KiB` per layer** if compressed onto the top-512 Fast Walsh-Hadamard coordinates of $x$!).
-
-#### Two Execution Rungs (Selectable by Hardware Bandwidth Profile)
-- **Rung 1 — Stateless/Stateful Gate-Exact Screen (`Mode G`, 0 Bytes Sketch Overhead):**
-  Evaluate $g_i = W_{\text{gate}}^{(i)} x_t$ for candidate regions; observe exact $\| \operatorname{SiLU}(g_i) \|_2$ in registers; if $\bar\gamma_i \|\operatorname{SiLU}(g_i)\|_2 \cdot \hat v_i / \|h_\ell^{\text{mid}}\|_2$ falls below threshold, skip $W_{\text{up}}^{(i)}$ and $W_{\text{down}}^{(:,i)}$ (up to **66.7% of FFN weight traffic skipped** with exact gate visibility).
-- **Rung 2 — Full Sketch Pre-Screen (`Mode S`, Skips All Three Matrices `gate + up + down`):**
-  Compute all $M$ sketch projections $s_{i,g} = P_{\text{gate}}^{(i)} x_t \in \mathbb{R}^r$ and $s_{i,u} = P_{\text{up}}^{(i)} x_t \in \mathbb{R}^r$ in **one tiny `AVX-VNNI` (`vpdpbusd`) micro-GEMV** (`<3 µs`), and form the raw contribution proxy:
-  $$\hat\rho_i^{\text{raw}}(t) = \frac{\bar\gamma_i \cdot \psi\!\left(\|s_{i,g}\|_2\right) \cdot \|s_{i,u}\|_2}{\|h_\ell^{\text{mid}}(t)\|_2}$$
-  where $\psi(z) = z \cdot \sigma(z)$ mirrors $\operatorname{SiLU}$ scaling. Skipping region $i$ under `Mode S` skips **100% of `(gate, up, down)` DRAM reads** for that region!
-
----
-
-## 2. The 8-Byte Directory & Statistical Control Law
-
-### 2.1 Cache-Line-Compact Directory Layout (`448 Bytes` per Layer)
-
-For $M = 56$ regions ($n_{\text{ff}} = 14336, B = 256$), the entire layer's Activation Relevance Directory occupies **`56 × 8 = 448 bytes` (`7` CPU cache lines — permanently resident in L1D cache)**:
-
-```cpp
-enum class ArdRegionState : uint8_t {
-    ACTIVE     = 0, // Selected for full evaluation this token
-    DORMANT    = 1, // Omitted with high confidence (eligible for 1-of-M stochastic audit)
-    UNCERTAIN  = 2, // Forced evaluation due to UCB width, input shift, or cold init
-    AUDIT      = 3  // Dormant region drawn by stratified Horvitz-Thompson audit this token
-};
-
-struct alignas(8) ArdRegionEntry {    // Exactly 8 bytes (64 bits) per 256-neuron region
-    uint16_t gain_kappa_fp16;         // H_i: EWMA of (true_rho / raw_rho), init = 1.0
-    uint16_t ucb_rad_fp16;            // U_i: EWMA of |true_rho - gain * raw_rho| (Empirical-Bernstein radius)
-    uint16_t last_rho_fp16;           // P_i: Last observed true_rho = ||u_i||_2 / ||h_mid||_2
-    uint8_t  staleness;               // Δt_i: Tokens elapsed since region i was actually computed (sat at 255)
-    uint8_t  meta;                    // bits [1:0]: ArdRegionState; bits [7:2]: consecutive dormant streak
-};
-
-struct alignas(64) ArdLayerDirectory {
-    ArdRegionEntry entries[64];       // Up to M=64 regions (n_ff up to 16,384) -> 512 bytes (8 cache lines)
-    float          tau_aci;           // Online Adaptive Conformal Inference (ACI) layer budget threshold
-    float          prev_x_sketch[16]; // Tiny 16-float FWHT fingerprint of x_{t-1} to measure input shift ||Δx||
-    uint64_t       rng_state;         // Deterministic SplitMix64 state for 1-of-M audit sampling
-    uint64_t       exact_zero_mask;   // Zero-cost bitmask populated inside quantize_q8 (Tier-0 lossless skip)
-};
+```text
+                    Full dense model
+                           |
+                           v
+                 Activation production
+                           |
+          +----------------+----------------+
+          |                |                |
+          v                v                v
+     Track A            Track B            Track C
+  Exact activity     Stateless screen    Persistent state
+  /zero metadata     + certificates      + prediction
+          |                |                |
+          v                v                v
+   Exact-zero skip   Bounded/statistical  History, confidence,
+   (if layout allows)  candidate omission  reassessment, recovery
+          |                |                |
+          +----------------+----------------+
+                           |
+                           v
+                  Selective execution
+                           |
+                           v
+             Measure error and actual benefit
 ```
 
-### 2.2 Upper Confidence Bound (UCB) Relevance Score
+**Track A:** Exact activity directory.  
+**Track B:** Stateless contribution screening and certificates.  
+**Track C:** Persistent predictive relevance directory.
 
-Before evaluating layer $\ell$ on token $t$, compute the normalized input-shift scalar $\delta_x(t) = \frac{\|\Pi_{16} x_t - \Pi_{16} x_{t-1}\|_2}{\|\Pi_{16} x_t\|_2 + \epsilon}$ from 16 fixed FWHT coordinates of $x_t$ (`16` float ops). Then for each region $i \in \{1, \dots, M\}$, its **Upper Confidence Relevance** is:
+Each track must independently demonstrate incremental value before the next is justified.
 
-$$\rho_i^{\text{UCB}}(t) = \underbrace{\kappa_i(t) \cdot \hat\rho_i^{\text{raw}}(t)}_{\text{Calibrated Point Estimate}} + \underbrace{\beta_{\text{ucb}} \cdot r_i^{\text{EB}}(t)}_{\text{Estimation Uncertainty}} + \underbrace{\lambda_{\text{shift}} \cdot \delta_x(t) \cdot \min(\Delta t_i, \Delta_{\max}) \cdot \rho_i^{\text{last}}}_{\text{Staleness × Input-Shift Drift Guard}}$$
+## 5. Directory state model
 
-Look at the three failure modes this closed-form UCB prevents simultaneously:
-1. **Sketch underestimation on heavy-tailed regions:** If region $i$'s rank-$r$ sketch under-predicts its full rank-$B$ norm, `gain_kappa_fp16` ($\kappa_i$) automatically scales up to match true $\|u_i\|_2 / \hat\rho_i^{\text{raw}}$ whenever region $i$ is evaluated!
-2. **Noisy / uncalibrated regions (`Low Relevance + Low Confidence`):** High prediction variance inflates $r_i^{\text{EB}}(t)$, pushing $\rho_i^{\text{UCB}}(t)$ above threshold so the region stays `UNCERTAIN -> Compute` until its error shrinks.
-3. **Abrupt topic / syntax / modality shift:** Even if $\hat\rho_i^{\text{raw}}(t)$ momentarily misses a subspace shift, $\delta_x(t)$ spikes on the exact transition token, multiplying $\Delta t_i \cdot \rho_i^{\text{last}}$ and waking stale dormant regions **immediately** without waiting for downstream errors.
+The directory should not duplicate activation values; the activation tensor already contains them. It stores compact decision-oriented metadata.
 
----
+A conceptual region state may contain:
 
-### 2.3 Selection, 1-of-$M$ Horvitz-Thompson Stochastic Audit, and Online Conformal Risk Control
+- Activity state.
+- Relevance class.
+- Confidence/uncertainty.
+- Optional predicted relevance.
+- Evidence freshness.
+- Reassessment flag.
+- Optional historical evidence.
 
-1. **Water-Filling Selection under Layer Budget $\tau_\ell(t)$:**
-   Order candidate regions by $\rho_i^{\text{UCB}}(t)$ ascending. Let $D_t$ be the maximal prefix of regions such that:
-   $$\sum_{i \in D_t} \big(\rho_i^{\text{UCB}}(t)\big)^2 \le \tau_\ell^2(t) \qquad \text{and} \qquad |D_t| \le M - M_{\min}$$
-   All regions outside $D_t$ are marked `ACTIVE` ($S_t = \{1, \dots, M\} \setminus D_t$).
+### 5.1 States
 
-2. **Stratified 1-of-$M$ Horvitz-Thompson Audit (Solves the Online Feedback Paradox):**
-   If $|D_t| \ge 1$, draw **one** dormant region $j \in D_t$ using deterministic `SplitMix64` (seeded solely by token position + layer ID so runs remain **100% deterministic and reproducible**!) with probability proportional to UCB mass:
-   $$q_{t, i} = (1 - \xi) \frac{\rho_i^{\text{UCB}}(t)}{\sum_{m \in D_t} \rho_m^{\text{UCB}}(t)} + \frac{\xi}{|D_t|}, \qquad \xi = 0.25$$
-   Evaluate $u_j(x_t)$ alongside $S_t$ (adding $u_j(x_t)$ to the layer output, or tempered Horvitz-Thompson weight $1 + \lambda_{\text{HT}}(q_{t,j}^{-1}-1)$ with $\lambda_{\text{HT}} \in [0, 0.2]$ per `arXiv:2608.05464` in ablation studies).
-   Now compute the **unbiased single-sample Horvitz-Thompson estimate of total omitted dormant distortion**:
-   $$\widehat{\mathcal{L}}_\ell(t) = \sqrt{ \max\!\left(0, \; \frac{\big(\rho_j^\star(t)\big)^2}{q_{t, j}} - \big(\rho_j^\star(t)\big)^2 \right) }$$
-   where $\rho_j^\star(t) = \|u_j(x_t)\|_2 / \|h_\ell^{\text{mid}}(t)\|_2$ is the **exact** observed contribution of the audited dormant region $j$!
-
-3. **Fused Directory Update (On Computed Set $S_t \cup \{j\}$ Only — Zero Second Pass):**
-   - For every $i \in S_t \cup \{j\}$: we just computed $u_i(x_t)$ in SIMD registers! Compute $\|u_i(x_t)\|_2$ during the output reduction (zero extra memory pass!), update EWMA `gain_kappa`, `ucb_rad`, `last_rho`, and reset `staleness = 0`.
-   - For every $i \in D_t \setminus \{j\}$: increment `staleness` (saturating at 255).
-
-4. **Gibbs–Candès Online Adaptive Conformal Update for $\tau_\ell(t)$:**
-   Given per-layer target distortion ceiling $\varepsilon_\ell = \varepsilon_{\text{global}}(t) / \sqrt{L}$ and miscoverage tolerance $\alpha_{\text{risk}} \in [0.01, 0.05]$:
-   $$\tau_\ell(t+1) = \operatorname{clamp}\!\Big( \tau_\ell(t) + \eta_{\text{aci}} \big( \alpha_{\text{risk}} - \mathbb{I}[\widehat{\mathcal{L}}_\ell(t) > \varepsilon_\ell] \big), \; 0, \; \tau_{\max} \Big)$$
-   - **Emergency Circuit Breaker:** Only in the rare event ($\le \alpha_{\text{risk}}$) that $\widehat{\mathcal{L}}_\ell(t) > 3 \varepsilon_\ell$, promote the top half of $D_t$ immediately before leaving layer $\ell$. Unlike naive 2-pass recovery (`bench_act_recovery.cpp`), this fires on $<1\%$ of tokens instead of every uncertain token.
-   - **Distribution-Free Guarantee:** By Gibbs & Candès (2021), $\frac{1}{T}\sum_{t=1}^T \mathbb{I}[\widehat{\mathcal{L}}_\ell(t) > \varepsilon_\ell] \to \alpha_{\text{risk}}$ over *any* input sequence without stationarity or i.i.d. assumptions.
-
----
-
-## 3. Autoregressive Safe Zones & KV-Contamination Immunity
-
-Unlike feedforward classifiers, LLMs write every token's $(K_t, V_t)$ into long-lived context state. `ARD v0.2` enforces three hard invariants:
-
-1. **Zero-Skip Calibration Warmup on Protected Tokens (`SafeStart` `2611.06147` + `2610.22454`):**
-   $\tau_\ell(t)$ is forced to **`0.0` (100% exact dense execution)** on:
-   - Attention-sink prefix tokens (`pos < 64`),
-   - System prompt & chat-template / tool-boundary spans (`pos >= prompt_len - 32`),
-   - The first $N_{\text{warm}} = 8$ generated decode tokens.
-   *Crucial bonus:* During these exact dense tokens, every region's `gain_kappa_fp16`, `ucb_rad_fp16`, and `last_rho_fp16` are calibrated **for free** on the user's actual prompt domain before skipping ever activates!
-2. **Logit-Margin Entropy Modulation (Training-Free `WIDE` `2607.28418` Effect):**
-   At the end of token $t-1$'s LM head, observe the top-2 logit margin $\Delta z_{t-1} = z_{(1)} - z_{(2)}$:
-   $$\varepsilon_{\text{global}}(t) = \varepsilon_{\text{base}} \cdot \operatorname{clamp}\!\left(\frac{\Delta z_{t-1} - \Delta_{\min}}{\Delta_{\text{high}} - \Delta_{\min}}, \; 0.0, \; 1.5\right)$$
-   - When the model is choosing a pivotal reasoning branch ($\Delta z_{t-1} < 1.0$, e.g. a digit, sign, or variable name), $\varepsilon_{\text{global}}(t) \to 0$ (**exact dense pass!**).
-   - When emitting deterministic syntax/boilerplate ($\Delta z_{t-1} > 5.0$), $\varepsilon_{\text{global}}(t)$ opens up safely.
-3. **Batch / Prefill Union Rule:**
-   During chunked prefill of mid-prompt document body tokens (excluding protected head/tail spans), ARD runs at **chunk-block granularity** ($C = 32$ tokens): region $i$ is skipped for the 32-token micro-GEMM iff $\max_{t \in \text{chunk}} \rho_i^{\text{UCB}}(t) \le \tau_\ell$. If chunk union density exceeds $85\%$, ARD auto-bypasses directory screening for that prefill chunk so GEMM runs with zero mask overhead (`Gate C`).
-
----
-
-## 4. Exact Role Inside Moksha (Where ARD v0.2 Helps vs. Where It Is Disabled)
-
-| Target Layer / Model Type | Moksha Policy | Reason |
+| State | Meaning | Default policy |
 |---|---|---|
-| **Tier-0 Exact-Zero `Q8_K` Superblock Bitmask** | **ALWAYS ON (Default)** | Populated in 2 SIMD instructions per 256 dims inside `quantize_q8`; **100% bit-exact** (`Gate A/B` invariant preserved); gives free speedups on ReLU/ReLU² models (`Nemotron-H`, etc.). |
-| **Routed Fine-Grained MoE Experts** *(e.g. 128 experts, top-8)* | **DISABLED** | Already 93.75% sparse; individual experts are 2.6 MB specialized modules visited ~once per 16 tokens. |
-| **Always-Active Shared Experts & Dense Early MLP Layers in MoEs** *(DeepSeek, Qwen-MoE)* | **OPT-IN (`--ard-shared`)** | Shared experts & dense Layers 0–2 run on *every single token* (100% temporal continuity, fresh directory state, fixed bandwidth tax on every token). |
-| **Dense Fallback GGUF Models (`1B–32B` Dense)** | **PRIMARY TARGET (`--ard-dense`)** | Dense models have no MoE router; `ARD v0.2` turns batch=1 dense decode into bandwidth-proportional conditional execution on `<16 GB` laptops & `<12 GB` phones. |
+| Active | Known or strongly estimated relevant | Compute |
+| Exact-zero | Activation is mathematically zero for the operation | Skip contribution if dependency/layout supports exact omission |
+| Dormant candidate | Low estimated relevance | Eligible for a validated screen/certificate, not automatic omission |
+| Uncertain | Evidence is insufficient | Compute conservatively |
+| Predicted active | Likely to matter based on available evidence | Compute or prepare, subject to validation |
+| Reassessment required | Dormant state may be stale | Re-evaluate or increase coverage |
 
----
+Four states can be represented in two bits, but practical metadata may need more than two bits for confidence, freshness, scores, or audit information. Compactness is a goal, not a fixed encoding requirement.
 
-## 5. Upgraded Baselines & Falsification Gates (What `ARD v0.2` Must Beat)
+## 6. Region granularity and physical work
 
-Following `Don't Skip the Baseline` (`arXiv:2610.28369`) and `2:4 Sparsity vs. Lower Bits` (`arXiv:2610.28947`), **FLOP counts are not accepted as evidence**. Every gate is evaluated at **matched end-to-end wall-clock latency (`ms/token`) and matched `DRAM bytes/token`** on Intel 135H/235U (`AVX-VNNI`) and ARM64:
+Region size is a trade-off:
 
-1. **Baseline B0 — Unmodified `Q4_K` Dense Execution** (reference accuracy, perplexity, GSM8K/HumanEval, RTSI safety).
-2. **Baseline B1 — Lower-Bit Static Quantization at Equal Bytes/Token (`Q3_K` Dense vs. `Q4_K + 25% ARD Skip`):**
-   *The Ultimate Falsifier:* If skipping 25% of `Q4_K` regions reads the exact same `MB/token` from LPDDR5X as dense `Q3_K`, **`Q4_K + ARD v0.2` must beat dense `Q3_K` on perplexity and reasoning accuracy at equal wall-clock `tok/s`**. If dense `Q3_K` wins, dynamic skipping is inferior to static lower-bit quantization on that model!
-3. **Baseline B2 — Static Offline Rank/Region Pruning (`Don't Skip the Baseline` `2610.28369`):**
-   Permanently drop the lowest-$\gamma_i$ regions to match ARD's average skip rate with `0 ns` runtime directory overhead.
-4. **Baseline B3 — Stateless Gate-Screen (`CATS` `2404.08763` / `TEAL` `2408.14690`):**
-   Compute `W_gate` densely, threshold `\|\operatorname{SiLU}(g_i)\|_2`, skip `W_up` & `W_down` with **0 stateful directory**. (`Mode S` Sketch + Directory must beat `B3` in wall-clock `tok/s` at matched quality to justify `P_gate`/`P_up` sketch storage!)
-5. **Baseline B4 — Frozen Prompt-Flock Mask (`Griffin` `2402.19427`):**
-   Calibrate active regions during prompt prefill and hold the mask static during decode. (Tests whether continuous online `ACI` + `1-of-M HT-Audit` + `δ_x` shift-waking beats static prompt-level flock sparsity on multi-topic / long-chain-of-thought generation!)
+- Small regions increase selection precision but can add metadata, scheduling, fragmented accesses, and vectorisation loss.
+- Large regions reduce control overhead but can include both relevant and irrelevant work.
 
-### Pre-Registered Falsification Criteria
-- **Gate ARD-1 (Concentration):** On dense SwiGLU (`Qwen3-8B` / `Llama-3.1-8B`) and shared-expert MoE layers, oracle residual-normalized sorting must omit $\ge 30\%$ of $B=256$ regions in layers $\ell \ge 3$ while keeping $\mathcal{L}_\ell < 0.02$ and $\Delta \text{PPL} < +0.08$.
-- **Gate ARD-2 (Sketch + UCB Calibration):** Online $\rho_i^{\text{UCB}}$ + `1-of-M HT-Audit` must achieve realized distortion exceedance within $\pm 1.5\text{ pp}$ of target $\alpha_{\text{risk}} = 0.03$ across abrupt domain-shift prompts (prose $\to$ Python $\to$ math proof).
-- **Gate ARD-3 (Overhead Ceiling):** Total `Mode S` sketch + 8-byte directory update + `1-of-M` audit cost must be **$< 4\%$ of dense layer GEMV latency** on single-thread and all-core 135H/235U `AVX-VNNI`.
-- **Gate ARD-4 (The Byte-Matched Pareto Win):** At matched `tok/s` on `<16 GB` CPU decode, `Q4_K + ARD v0.2` must strictly Pareto-dominate **all four** of `B1` (`Q3_K` dense), `B2` (static width cut), `B3` (`CATS` stateless), and `B4` (`Griffin` frozen flock) on WikiText-2 PPL + GSM8K/HumanEval. Any component (`Mode S` vs `Mode G`, `HT` rescaling vs pure audit) that fails to improve the Pareto frontier is stripped out.
+**A computational region must map to physical work that can actually be avoided.** Logical sparsity alone does not guarantee that weight bytes, cache lines, decoding operations, or arithmetic are eliminated.
 
----
+Region granularity must be swept experimentally. Do not assume one block size or one minimum byte size is universally optimal. Report alignment, packing, cache-line behaviour, quantisation block layout, prefetch behaviour, and whether loads are actually omitted.
 
-## 6. Complete Prior-Art Positioning Matrix (Updated from `v0.1 §23`)
+### 6.1 Memory-layout implications
 
-| Prior Work | Mechanism | What `ARD v0.2` Adds Beyond It |
+For row-major matrices, skipping arbitrary input-column slices can leave adjacent cache lines fetched by hardware prefetch or by the remaining active elements. Fine-grained column masks may therefore reduce arithmetic while saving little or no DRAM traffic and adding branch/mask overhead.
+
+Contiguous output-row tiles may offer better physical omission opportunities for projections stored row-major. However, FFN projections have different memory orientations:
+
+- Gate/up projections: output-row tiles may be contiguous.
+- Down projection: the corresponding activation region is represented along input columns.
+
+A gate/up skip does not automatically imply that the corresponding down-projection work or traffic can be skipped efficiently. Evaluate the entire FFN path and layout, not a single matrix in isolation.
+
+## 7. Relevance estimation
+
+Activity magnitude is not a sufficient relevance criterion. A small activation may be amplified by weights; a large activation may have small or cancelling downstream effect.
+
+### 7.1 Activity signals
+
+Possible low-cost descriptors:
+
+- Maximum absolute activation.
+- RMS or L2 norm.
+- Exact-zero count/rate.
+- Near-zero count/rate under an experimental threshold.
+- Quantile or distribution summaries.
+- Change from previous activity state.
+
+These are screening signals, not proof of irrelevance.
+
+### 7.2 Contribution
+
+For a partitioned linear operation:
+
+\[
+ y = \sum_{i=1}^{N} W_i x_i
+\]
+
+Actual region contribution:
+
+\[
+ c_i = W_i x_i
+\]
+
+Contribution magnitude:
+
+\[
+ C_i = \|c_i\|_2
+\]
+
+Contribution is more informative than activation magnitude but can require the computation that the method hopes to avoid. The research must distinguish oracle contribution from information genuinely available before omission.
+
+### 7.3 Influence / sensitivity
+
+For \(y=f(x)\), local sensitivity is represented by:
+
+\[
+ J=\frac{\partial y}{\partial x}
+\]
+
+A region-specific sensitivity proxy may approximate \(\|J_i\|\). Full Jacobian analysis is a diagnostic/oracle tool, not a runtime requirement.
+
+### 7.4 Combined relevance
+
+A conceptual score:
+
+\[
+ R_i=f(A_i,C_i,I_i,P_i,U_i,H_i)
+\]
+
+where activity \(A_i\), contribution estimate \(C_i\), influence \(I_i\), prediction \(P_i\), uncertainty \(U_i\), and history \(H_i\) are optional evidence sources. No universal scoring function is assumed. Simpler methods must be baselines.
+
+## 8. Exact-zero activity marking (Track A)
+
+For activation functions that produce mathematical exact zeros, such as ReLU:
+
+\[
+ a_i=\max(0,z_i)
+\]
+
+If a region is exactly zero:
+
+\[
+ a_i=0 \implies W_i a_i=0
+\]
+
+Omitting the zero contribution is exact, provided the operation's dependencies and implementation semantics support it.
+
+### 8.1 Fused marking
+
+Where possible, produce exact-zero/activity metadata while activation values are already being computed or quantised, avoiding a separate full activation scan.
+
+### 8.2 Separate validation gates
+
+- **A0 — Mask-production cost:** Is metadata generation effectively free in the tested path?
+- **A1 — Useful zero density:** Does the mask identify enough zero regions?
+- **A2 — Physical omission:** Can downstream weight loads/decoding/arithmetic be omitted?
+- **A3 — Memory traffic:** Are cache-line/DRAM reads actually reduced?
+- **A4 — End-to-end benefit:** Does total latency or energy improve?
+
+A low-cost bitmask is not itself proof of a downstream speedup. Exact-zero marking should be instrumented first, then selective execution tested independently.
+
+## 9. Stateless screening and norm certificates (Track B)
+
+Track B must be evaluated before persistent state.
+
+### 9.1 Frobenius-norm certificate
+
+For a region:
+\[
+\|W_i x_i\|_2\leq\|W_i\|_F\|x_i\|_2
+\]
+
+Precompute and retain:
+\[
+ n_i=\|W_i\|_F
+\]
+
+At runtime, obtain the activation norm:
+\[
+ a_i=\|x_i\|_2
+\]
+
+Then:
+\[
+ b_i=n_i a_i
+\]
+
+is a valid upper bound on that region's contribution under the stated partition and arithmetic assumptions.
+
+### 9.2 Cumulative omission budget
+
+Per-region thresholds do not imply a layer-level bound. If a set \(D\) is omitted:
+\[
+ e=\sum_{i\in D}W_i x_i
+\]
+
+and a conservative bound is:
+\[
+ \|e\|_2\leq\sum_{i\in D}\|W_i\|_F\|x_i\|_2
+ =\sum_{i\in D}b_i
+\]
+
+Therefore, certified omission must use a **shared cumulative error budget**:
+\[
+ \sum_{i\in D}b_i\leq\epsilon_l
+\]
+
+or a justified alternative budget allocation. Do not permit each skipped region to independently consume the full layer tolerance.
+
+### 9.3 Certificate limitations
+
+- Frobenius bounds can be conservative and may certify very few omissions.
+- The bound's usefulness must be measured, not assumed.
+- Compare Frobenius bounds, spectral-norm estimates, empirical contribution, and oracle contribution.
+- A certificate for one operation does not automatically bound final logits or sequence-level quality.
+- Layer-local bounds do not automatically account for nonlinear propagation, residuals, normalisation, attention, or KV-cache effects.
+
+Use norm metadata in oracle/shadow analysis first. Certified skipping is an experiment until useful coverage and total error behaviour are demonstrated.
+
+## 10. Stateless statistical screening
+
+A statistical screen predicts low contribution based on current input and calibrated evidence. It is not a deterministic guarantee.
+
+Possible screens:
+
+- Activation magnitude.
+- Gate magnitude.
+- Gate plus calibrated up-projection estimate.
+- Offline weight statistics.
+- Lightweight predictor.
+- Empirical contribution distributions.
+
+Each method must state exactly what it knows before skipping, what computation it has already paid for, and what omitted contribution is not bounded.
+
+### 10.1 SwiGLU caveat
+
+For:
+\[
+ g=\operatorname{SiLU}(W_gx),\quad u=W_ux,\quad a=g\odot u
+\]
+
+A small gate alone does not mathematically guarantee a small final activation unless the up-projection term is also bounded or otherwise justified.
+
+Useful inequalities include:
+\[
+ \|g\odot u\|_2\leq\|g\|_\infty\|u\|_2
+\]
+
+and:
+\[
+ \|g\odot u\|_2\leq\|g\|_2\|u\|_\infty
+\]
+
+But \(u\) may be the expensive quantity the screen seeks to avoid. Gate-only screening must therefore be labelled **statistical/approximate**, not exact or certified, unless a valid bound on the missing term is available.
+
+Evaluate at least:
+
+| Screen | Evidence | Classification |
 |---|---|---|
-| **DejaVu** (`arXiv:2310.17157`, ICML '23) & **PowerInfer / PowerInfer-2** (`2312.12456`, `2406.06282`) | Trained 2-layer MLP per-layer neuron predictors (~10–20% parameter overhead!). | **Zero trained predictor weights:** uses calibration-free SVD rank-4 `INT8` sketches (`<1%` bytes) + `8-byte` online gain/UCB directory. |
-| **Griffin** (`arXiv:2402.19427`, 2024) | Training-free flock sparsity: selects top-$k$ FFN neurons from prefill activation history and freezes/decays heuristic scores. | Adds **residual-stream normalization ($\|h_\ell^{\text{mid}}\|$)**, **input-shift $\delta_x$ instant wakeup**, **1-of-$M$ Horvitz-Thompson unbiased error auditing**, and **Gibbs–Candès Online ACI** risk guarantees when reasoning shifts mid-generation. |
-| **CATS** (`arXiv:2404.08763`) & **TEAL** (`arXiv:2408.14690`) | Stateless SwiGLU / magnitude thresholding (`compute gate → skip up/down`). | Retains stateless gate-screen as `Rung 1 (Mode G)`, and adds `Rung 2 (Mode S)` pre-gate sketch + stateful UCB to skip `W_gate` as well, weighted by downstream singular value $\gamma_i = \|W_{\text{down}}^{(:,i)}\|_{2\to 2}$. |
-| **Dynamic Quantized Sparsity** (`arXiv:2511.04477`, Nov 2025) & **WIDE** (`arXiv:2607.28418`, Jul 2026) | Co-designed block/zigzag quantized layouts & token-difficulty dynamic width. | Co-aligns regions with `QK_K = 256` superblocks + optional panel-major `W_down` repack, and achieves token-difficulty width scaling **training-free** via output logit-margin modulation ($\Delta z_{t-1}$). |
-| **Online ACI** (Gibbs & Candès, NeurIPS '21) & **CRC for Truncated Bases** (`arXiv:2608.03360`, Aug 2026) | Distribution-free online conformal risk control under basis truncation & shift. | First synthesis of **1-of-$M$ Horvitz-Thompson dormant auditing + Online ACI** to control Pre-Norm Transformer residual distortion without two-pass recomputation stalls. |
-| **Don't Skip the Baseline** (`arXiv:2610.28369`, Oct 2026) & **2:4 vs. Bit-Width** (`arXiv:2610.28947`, Oct 2026) | Proves dynamic skipping often loses to static top-$k$ or lower-bit quantization at equal wall-clock / bytes. | Adopts both (`B1: Q3_K dense`, `B2: static γ_i cut`) as mandatory **Gate ARD-4** falsifiers measured in real wall-clock `ms/token`. |
+| Gate-only magnitude | Gate values | Statistical |
+| Gate + calibrated up estimate | Gate and approximate up information | Statistical |
+| Gate + valid upper bound | Gate and mathematically bounded up term | Potentially certified |
+| Full contribution oracle | Complete calculation | Oracle only |
+
+## 11. Persistent predictive relevance (Track C)
+
+Only proceed after Track A/B demonstrate a meaningful opportunity and measurable online relevance accuracy.
+
+Track C may retain:
+
+- Prior activity/relevance state.
+- Evidence freshness.
+- Confidence.
+- Prediction of future relevance.
+- Reassessment history.
+- Error/audit observations.
+
+The key comparison is **stateful ARD versus the best stateless baseline**. Historical state must demonstrate incremental value after accounting for predictor, metadata, audit, and recovery costs.
+
+## 12. Confidence, uncertainty, and selection policy
+
+| Estimated relevance | Confidence | Default policy |
+|---|---|---|
+| High | High | Compute |
+| High | Low | Compute |
+| Low | High | Eligible for a validated screen/certificate |
+| Low | Low | Compute conservatively or reassess |
+
+Low relevance plus low confidence is not equivalent to safe dormancy. False dormancy is the principal correctness risk.
+
+Selection may be budget-based rather than a single threshold:
+\[
+ S=\operatorname{Select}(R_i,B,\epsilon)
+\]
+where \(B\) is a compute budget and \(\epsilon\) is an error/relevance budget where a meaningful bound is available.
+
+## 13. Continuous update, auditing, and recovery
+
+Where practical, activity metadata is updated while activations are produced. This avoids a separate scan, but does not by itself establish profitable selective execution.
+
+### 13.1 Online update
+
+1. Produce activation values.
+2. Store values normally.
+3. Derive activity metadata during/immediately after production.
+4. Update directory state.
+5. Combine new evidence with prior state only in Track C.
+
+### 13.2 Stochastic dormant-region auditing
+
+Randomly auditing dormant regions can provide evidence about predictor/calibration errors and missed contribution. Sampling must have known probabilities and a correctly designed estimator if unbiased estimates are claimed.
+
+A sampled region does **not** guarantee detection of rare dangerous regions. Stochastic auditing is a discovery/calibration mechanism, not the sole safety guarantee.
+
+For a region sampled with probability \(p_i\), a Horvitz-Thompson-style contribution estimator may use:
+\[
+ \hat c_i=\frac{c_i}{p_i}
+\]
+under the estimator's sampling assumptions. Estimating the norm of a total omitted vector is more difficult because contributions may align or cancel. Do not claim an unbiased omitted-norm estimate without a derivation.
+
+### 13.3 Anti-blind-spot policy
+
+- Dormant state must not become permanent.
+- Confidence must decay or be refreshed according to evidence and input change.
+- Uncertain regions receive conservative treatment.
+- Periodic or randomized reassessment is evaluated for cost and detection quality.
+- Input distribution change may trigger broader computation.
+- Recovery cost must be measured; a second full pass may erase multi-token savings.
+
+## 14. Component applicability and sequence effects
+
+| Component | Preliminary assessment | Notes |
+|---|---|---|
+| ReLU/ReLU² FFN | Exact-zero candidate | Exact omission possible for zero terms; physical benefit must be measured. |
+| SwiGLU FFN | Statistical screening research | Native activations are generally dense; gate-only screen is not a certificate. |
+| Dense FFN | Oracle/stateless research target | Measure contribution concentration before stateful design. |
+| Dense/shared components | Possible Track C candidates | Repeated execution may help evidence freshness, but must be demonstrated. |
+| MoE experts | Defer intra-expert ARD | Existing coarse routing already reduces work; incremental benefit/state freshness uncertain. Not categorically impossible. |
+| Attention | Later, higher-risk track | Small changes can affect scores, softmax, context, and downstream values. |
+| Residual pathways | Conservative | Include residual contribution and propagation in error analysis. |
+| Output/logit layer | High sensitivity | Small changes can alter ranking; evaluate separately. |
+
+### 14.1 Decode versus prefill/batching
+
+Begin with batch-1 decode experiments. Do not extrapolate decode sparsity directly to prefill.
+
+For batched tokens, a tile may be skipped only if the execution scheme can omit it for the relevant token group. The union of active regions across diverse tokens may approach dense coverage:
+\[
+ M_{\mathrm{batch}}=\bigcup_{t=1}^{B}M_t
+\]
+
+Token grouping, reordering, or token-specific execution may preserve opportunities but add overhead. Evaluate separately:
+
+- Batch-1 decode.
+- Small-batch decode.
+- Prefill at multiple lengths.
+- Diverse versus homogeneous token groups.
+- Mixed prompt lengths.
+
+### 14.2 KV-cache contamination
+
+An approximation at token \(t\) may change hidden states and retained keys/values:
+\[
+ (K_t,V_t)\rightarrow(\tilde K_t,\tilde V_t)
+\]
+Those altered cache entries can affect later tokens even if later computation is full. Measure sequence-level effects, not only layer-local error.
+
+Initial policy: full computation during prefill; ARD may operate in shadow mode to collect statistics. Approximate skipping during decode is the first selective-execution target. This is an experimental policy, not a claim that prefill is inherently impossible to optimise.
+
+## 15. Research phases and tracks
+
+### Phase 0 — Prior-art and baseline review
+
+Review conditional computation, dynamic activation sparsity, structured block skipping, gate screening, predictive methods, and negative results. Define comparisons and matched-budget baselines before experiments.
+
+### Phase 1 — Full-observation activation and contribution statistics
+
+No skipping. Collect activation distributions, exact/near-zero rates, contribution statistics, block correlations, pattern stability, layer variation, decode/prefill differences, and oracle sensitivity where feasible.
+
+### Phase 2 — Oracle upper bound
+
+Use full computation to determine the best achievable selective-computation trade-off for each region size and error/quality budget. This is an oracle analysis, not an online method.
+
+### Phase 3 — Exact-zero activity metadata (Track A)
+
+Instrument fused exact-zero marking. Test mask cost, zero density, downstream physical omission, memory traffic, and end-to-end impact as separate gates.
+
+### Phase 4 — Stateless screening and certificates (Track B)
+
+Evaluate activation/gate screens, offline weight norms, valid cumulative bounds, and statistical screens. No historical state. Measure certificate coverage and conservatism.
+
+### Phase 5 — Online shadow directory
+
+Make decisions using only information available at runtime, but still execute the full model. Compare against oracle decisions and measure false-dormant rate, calibration, overhead, and potential savings.
+
+### Phase 6 — Simulated selective execution
+
+Apply online decisions in a reference/simulation path. Measure layer-local error, cumulative error, final logits, task quality, KV-cache impact, and recovery frequency.
+
+### Phase 7 — Real selective execution
+
+Only proceed if prior gates justify it. Measure physical weight reads/traffic, actual work omitted, end-to-end latency/throughput, metadata, scheduling, fragmentation, audit, and recovery overhead.
+
+### Phase 8 — Stateful/predictive ARD (Track C, optional)
+
+Compare persistent state and prediction against the best stateless method. Proceed only if it adds measurable benefit after overhead.
+
+## 16. Mandatory baselines
+
+At minimum:
+
+1. Full dense baseline.
+2. **Static uniform width/rank reduction** at matched compute and matched measured latency.
+3. **Static prefix/contiguous-width reduction** where relevant to physical layout.
+4. Static structured block reduction.
+5. Exact-zero skipping, if mathematically applicable.
+6. Stateless activation-magnitude screen.
+7. Stateless gate screen for gated FFNs.
+8. Norm-certificate screen, with cumulative budget.
+9. Oracle contribution selection (upper bound; not an online baseline).
+10. Stateful ARD, only after stateless methods, compared directly against the best stateless baseline.
+
+Dynamic methods must not be celebrated for FLOP reduction alone. Compare at matched measured wall-clock latency or compute budget, and report both quality and actual resource use.
+
+## 17. Evaluation metrics
+
+### 17.1 Computation and memory
+
+- Estimated FLOPs removed.
+- Actual operations removed, where measurable.
+- Region omission rate.
+- Weight bytes/cache lines not fetched, if instrumentable.
+- DRAM/cache traffic.
+- End-to-end latency and throughput.
+- Metadata, selection, predictor, audit, and recovery overhead.
+- Energy/power, only with reliable measurement.
+
+### 17.2 Relevance quality
+
+- False-dormant rate.
+- False-active rate.
+- Precision/recall against oracle labels.
+- Contribution-weighted omission.
+- Certificate coverage and conservatism.
+- Confidence calibration.
+- Predictor accuracy.
+- Audit detection rate and cost.
+- Dormant-region reactivation behaviour.
+
+### 17.3 Output and sequence quality
+
+- Layer-wise absolute/relative error.
+- Final representation/logit error.
+- Top-k changes and ranking stability.
+- Distribution divergence.
+- Task quality.
+- Error accumulation.
+- KV-cache perturbation and later-token effects.
+- Recovery behaviour.
+
+### 17.4 Robustness
+
+- Distribution shift.
+- Rare inputs.
+- Long sequences.
+- Extended dormancy followed by relevance.
+- Diverse batches/prefill.
+- Pathological activation and contribution patterns.
+
+## 18. Acceptance gates
+
+Numeric limits must be pre-registered for the model/task and not chosen after observing results.
+
+- **Gate 0 — Baselines:** Full dense and matched-wall-clock static baselines exist.
+- **Gate 1 — Opportunity:** Oracle analysis shows meaningful contribution concentration and potential benefit.
+- **Gate 2 — Activity metadata:** Fused metadata cost is measured independently.
+- **Gate 3 — Physical omission:** Actual weight traffic or computation is eliminated, not merely masked.
+- **Gate 4 — Relevance quality:** Online decisions approximate oracle decisions within defined tolerance.
+- **Gate 5 — Certificate utility:** Bound coverage and conservatism are quantified; cumulative error budget is respected.
+- **Gate 6 — Quality:** Output/task/sequence impact stays within predeclared tolerance.
+- **Gate 7 — Overhead:** Metadata, screening, selection, audit, recovery, and fragmentation cost less than the avoided work.
+- **Gate 8 — Wall-clock benefit:** End-to-end latency, throughput, or energy improves against matched-budget baselines.
+- **Gate 9 — Stateful increment:** Track C improves over the best stateless method after all state/prediction costs.
+
+A failed gate is a valid result and may terminate or narrow a track.
+
+## 19. Risks and mitigations
+
+| Risk | Mitigation / test |
+|---|---|
+| Activation magnitude misrepresents contribution | Contribution/oracle analysis and sensitivity diagnostics. |
+| Small activation amplified by weights | Weight-aware estimates or valid norm certificates. |
+| Per-region bounds accumulate | Shared layer-level omission budget. |
+| Frobenius bounds are too conservative | Measure certificate coverage; compare alternative proxies without mislabeling guarantees. |
+| Gate-only SwiGLU screen misses up projection | Label statistical; test calibrated estimate and valid bound variants. |
+| Logical skip does not reduce memory traffic | Instrument bytes/cache lines and verify physical load omission. |
+| Fine-grained skips fragment execution | Sweep region sizes/layouts and matched-wall-clock baselines. |
+| Down-projection layout defeats paired skipping | Evaluate complete FFN/layout; don't assume gate/up/down savings are symmetric. |
+| Stateful directory becomes stale | Freshness, confidence decay, input-shift triggers, reassessment. |
+| Dormant region never observed | Controlled stochastic audit/coverage; audit is not sole safety guarantee. |
+| Recovery requires expensive second pass | Measure recovery cost and avoid policies whose recovery erases savings. |
+| Approximation contaminates KV cache | Full prefill initially; decode sequence-level tests. |
+| Batch/prefill union becomes dense | Separate batch/prefill studies and token-grouping cost. |
+| Dynamic method loses to static reduction | Matched-wall-clock static baselines. |
+| Novelty overstated | Prior-art review; claim only demonstrated distinctions. |
+
+## 20. Preliminary algorithm sketches
+
+### 20.1 Track A: exact-zero marking
+
+```text
+produce activation region
+store activation values
+while activation values are already being produced:
+    mark exact-zero/activity state
+pass metadata to downstream operation
+if region is exactly zero and operation permits exact omission:
+    omit its contribution
+measure physical loads, compute, and total latency
+```
+
+### 20.2 Track B: stateless screening
+
+```text
+for each region:
+    obtain current activation evidence
+    obtain offline weight metadata if available
+    estimate relevance or calculate a valid contribution bound
+
+select candidate regions under:
+    compute budget
+    and/or cumulative error budget
+
+compute selected regions
+label decisions as certified or statistical
+measure output error and actual saved work
+```
+
+### 20.3 Track C: persistent directory
+
+```text
+for each stage:
+    read available input and previous directory state
+    estimate relevance, confidence, freshness, and prediction
+    compute high-relevance and uncertain regions conservatively
+    select dormant candidates only under validated policy
+    compute selected regions
+    update observed evidence and history
+    audit/reassess dormant regions according to policy
+    if uncertainty or policy limit is exceeded:
+        expand coverage or use conservative fallback
+```
+
+These sketches do not prescribe a final score, predictor, encoding, threshold, or kernel.
+
+## 21. Research questions
+
+1. How concentrated is actual downstream contribution across regions for a given input?
+2. Does activation magnitude predict contribution, and where does it fail?
+3. How useful are offline norm bounds, and how conservative are they?
+4. Can cumulative layer error budgets certify meaningful omissions?
+5. Can a gate-only or other stateless screen save work without unacceptable error?
+6. Can online relevance estimate approximate oracle selection without future/full-computation information?
+7. Does persistent state improve over stateless screening?
+8. How often must dormant regions be reassessed?
+9. Can audit strategies detect rare dangerous regions at useful cost?
+10. Which region sizes and physical layouts provide real load/compute omission?
+11. Does selective computation improve wall-clock time at matched quality/budget?
+12. What are sequence-level and KV-cache error effects?
+13. How does prefill/batch union affect the available sparsity?
+14. Which components benefit, and which should remain dense?
+15. What aspects, if any, are distinct from existing conditional-computation and dynamic-sparsity methods?
+
+## 22. Expected outcomes
+
+- **Positive Track A:** Exact-zero marking is cheap and physical skipping yields benefit in suitable activation/layout combinations.
+- **Positive Track B:** Stateless screening or certificates identify useful omissions at lower total cost and acceptable quality.
+- **Positive Track C:** Persistent state/prediction improves over the best stateless method after overhead.
+- **Mixed:** Opportunity exists, but metadata, fragmentation, or recovery overhead limits benefit; narrow to suitable regions/layouts.
+- **Negative:** Contribution is not sufficiently concentrated/predictable, certificates are too conservative, or dynamic execution loses to static baselines. Reject or narrow the hypothesis.
+- **Component-specific:** The mechanism works only in particular layers, activation types, batch regimes, or layouts; restrict claims to demonstrated cases.
+
+## 23. Prior art and reading links
+
+These sources are adjacent research and must be reviewed before novelty claims. Links are supplied as reading starting points; exact claims, versions, and reported results should be checked against the papers.
+
+### Conditional computation and dynamic sparsity
+
+1. **Conditional Computation in Neural Networks for Faster Models (2015)** — early input-dependent selective computation.  
+   https://arxiv.org/abs/1511.06297
+
+2. **DejaVu: Contextual Sparsity for Efficient LLMs (2023)** — contextual sparsity and prediction-based selective computation.  
+   https://arxiv.org/abs/2310.17157
+
+3. **PowerInfer (2023)** — activation locality and heterogeneous inference using hot/cold neuron behaviour.  
+   https://arxiv.org/abs/2312.12456
+
+4. **PowerInfer-2 (2024)** — related neuron-cluster and mobile/heterogeneous inference work.  
+   https://arxiv.org/abs/2406.06282
+
+5. **GRIFFIN: Prompt-prompted Adaptive Structured Pruning for Efficient LLM Generation (2024)** — directly relevant sequence-level selection of FFN components.  
+   https://arxiv.org/abs/2404.01365
+
+### Stateless activation/gate screening
+
+6. **CATS (2024)** — contextual activation sparsity / threshold-based skipping.  
+   https://arxiv.org/abs/2404.08763
+
+7. **TEAL (2024)** — training-free activation sparsity and thresholding.  
+   https://arxiv.org/abs/2408.14690
+
+8. **DSTI / dynamic activation-sparsity work** — verify title, version, and overlap before relying on this citation; the supplied identifier has been associated with more than one description in prior summaries.  
+   https://arxiv.org/abs/2310.04361
+
+### Structured dynamic computation and baselines
+
+9. **WIDE (2026)** — token-level dynamic width/structured pruning; investigate physical layout, prefix/contiguous execution, and mask/kernel co-design.  
+   https://arxiv.org/abs/2607.28418
+
+10. **Don't Skip the Baseline (2026)** — cited as a negative-result study of dynamic MoE expert skipping versus static reduction at matched cost. Its MoE conclusions should not be treated as direct proof about dense ARD.  
+    https://arxiv.org/abs/2610.28369
+
+11. **Threshold-Based Early Stopping of Accumulations (2026)** — cited as microkernel-level early stopping of dot-product accumulations; verify scope and statistical guarantees.  
+    https://arxiv.org/abs/2608.06177
+
+### General background
+
+12. **Sparsity in Deep Learning (JMLR survey, 2021)** — broad review of sparse and dynamic methods.  
+    https://www.jmlr.org/papers/v22/21-0366.html
+
+13. **Conditional computation in neural networks: Principles and research trends (2024)** — survey/background.  
+    https://doi.org/10.3233/IA-240035
+
+14. **Dynamic Convolutions: Exploiting Spatial Sparsity for Faster Inference (CVPR 2020)** — conditional computation and structured gating.  
+    https://openaccess.thecvf.com/content_CVPR_2020/papers/Verelst_Dynamic_Convolutions_Exploiting_Spatial_Sparsity_for_Faster_Inference_CVPR_2020_paper.pdf
+
+15. **Exploration of block-wise dynamic sparseness (2021)** — dynamic block omission and language-model/matrix-vector settings.  
+    https://doi.org/10.1016/j.patrec.2021.08.013
+
+16. **Exploiting neuro-inspired dynamic sparsity for energy-efficient intelligent perception (2025)** — taxonomy/background on dynamic sparsity.  
+    https://www.nature.com/articles/s41467-025-65387-7
+
+## 24. Naming and positioning
+
+Working name: **Activation Relevance Directory (ARD)**.
+
+Alternative descriptive names:
+
+- Dynamic Relevance Directory (DRD)
+- Resident Relevance Map (RRM)
+- Progressive Activation-Relevance State (PARS)
+
+ARD is a working label. Naming does not imply novelty, priority, or validated benefit.
+
+## 25. Bottom line
+
+The compact directory is easy to represent; reliable relevance estimation and profitable physical omission are the difficult research problems.
+
+The revised evaluation order is:
+
+\[
+\boxed{\text{Exact zeros}\rightarrow\text{Certificates}\rightarrow\text{Stateless screens}\rightarrow\text{Persistent prediction}}
+\]
+
+1. Establish matched-wall-clock static baselines.
+2. Measure full-model activation and contribution distributions.
+3. Determine the oracle upper bound for selective computation.
+4. Test exact-zero metadata and physical omission independently.
+5. Evaluate stateless screening and cumulative norm certificates.
+6. Test online shadow decisions against the oracle.
+7. Simulate omissions and measure local, final, and sequence-level errors.
+8. Implement selective execution only if the evidence justifies it.
+9. Add persistent state/prediction only if it beats the best stateless method after all overheads.
+
+ARD succeeds only if it identifies a useful relevance signal and removes actual computation or memory traffic with acceptable output/sequence impact and measurable end-to-end benefit. Negative results should narrow or reject the hypothesis rather than be worked around.
+
+
+# 21. ARD v0.2 Redesigned Architecture (First-Principles Proposal)
+
+This section incorporates the proposed redesign based on raw 2024–2026 paper-dump mining, numerical linear algebra, statistical sampling theory, and GGUF/cache-line geometry. It supersedes earlier v0.2 mechanisms where explicitly stated, while retaining the experimental caution and falsification framework above.
+
+**Status:** research proposal. The mechanisms below are not treated as proven speedups or unconditional mathematical guarantees. Claimed microbenchmarks, paper results, constants, and hardware properties require reproducible validation in the target implementation.
+
+## 21.1 Design objectives
+
+The redesigned ARD aims to: 
+
+- avoid a full second pass over a layer to discover omitted contributions;
+- keep the directory small and cache-resident;
+- use sampling to maintain feedback on dormant regions;
+- estimate downstream effect, not just activation magnitude;
+- account for residual-stream scale and layer depth;
+- select regions that correspond to contiguous, physically omittable memory/compute panels;
+- retain deterministic, reproducible execution;
+- enforce conservative execution zones and explicit falsification gates.
+
+## 21.2 Coupled 256-neuron panels
+
+Partition the intermediate FFN axis into coupled panels of size \(B=256\):
+
+\[
+M = \lceil n_{\mathrm{ff}}/256 \rceil.
+\]
+
+For panel \(i\), the conceptual additive contribution is:
+
+\[
+u_i(x)=W_{\mathrm{down}}^{(:,i)}\,\phi(W_{\mathrm{gate}}^{(i)}x, W_{\mathrm{up}}^{(i)}x),
+\quad u(x)=\sum_i u_i(x).
+\]
+
+The intended mapping is to coupled gate/up neuron panels and their corresponding down-projection panel. The proposal is to align panel boundaries with the 256-element GGUF K-quant superblock geometry where the tensor layout and kernel permit it. This is a layout/kernel co-design requirement, not an automatic property of every GGUF tensor: physical byte contiguity, quantisation block boundaries, row/column orientation, alignment, padding, and prefetch behaviour must be verified for each supported format.
+
+The proposed panel is preferred over fine-grained K-axis holes because fine-grained skips may not prevent cache-line or prefetch fetches. The exact skipped-byte count must be measured from the actual packed layout.
+
+## 21.3 Residual-normalised relevance score
+
+The proposed relevance target is normalised by the live post-attention residual scale:
+
+\[
+\rho_i^\star(t)=\frac{\|u_i(x_t)\|_2}{\|h_\ell^{\mathrm{mid}}(t)\|_2+\epsilon}.
+\]
+
+This provides a scale-aware score that can make an equal absolute perturbation more significant in a low-norm residual stream than in a high-norm one.
+
+**Important limitation:** residual normalisation is a heuristic for scale comparability, not a complete bound on downstream model error. The claimed RMSNorm perturbation inequality must state its assumptions, including the exact RMSNorm definition, epsilon, learned scale vector, and norm conventions. Residual normalisation alone does not guarantee logit stability, token stability, or sequence-level quality.
+
+## 21.4 Downstream sensitivity metadata
+
+At model load, estimate per-panel downstream sensitivity for the corresponding columns of \(W_{\mathrm{down}}\), using a small number of randomized power-iteration steps or another low-cost estimator. Store compact scalars such as:
+
+- \(\gamma_i\): estimated top singular value/operator sensitivity;
+- \(\bar\gamma_i\): scaled Frobenius or related aggregate norm estimate.
+
+The proposed load-time method uses four power-iteration steps. These do **not** produce an exact top singular value in general. A power-iteration estimate is normally an approximation and may be a lower estimate of the largest singular value. A certified upper bound must be separately constructed if it is to be used as a mathematical certificate. Frobenius norm is an upper bound on spectral norm, but the scaling/normalisation and storage precision must be documented.
+
+The proposal's stated metadata target is four bytes per region for sensitivity metadata. Actual bytes, load time, accuracy, and memory overhead are to be benchmarked.
+
+## 21.5 Rank-4 INT8 input-subspace sketches
+
+The proposed screening metadata uses rank-4 INT8 input-subspace sketches for gate and up projections, \(P_{\mathrm{gate}}^{(i)}\) and \(P_{\mathrm{up}}^{(i)}\), to estimate panel input/activation energy before accessing the large projection weights. The intended fast path is a single AVX-VNNI dot-product micro-pass.
+
+Proposed operating modes:
+
+- **Mode S (sketch screen):** estimate region energy/relevance from the compact sketch and skip the panel's large weight reads when the screen declares it dormant.
+- **Mode G (gate-exact screen):** compute the gate projection exactly for the panel, then use a screening decision to omit the up/down work when permitted. The claimed byte reduction is layout- and execution-dependent.
+
+Sketch predictions are not certificates by themselves. Calibration-free operation means no additional training dataset or learned predictor training is required; it does not mean the sketch has zero false-negative risk. Sketch calibration, quantisation error, projection drift, and distribution shift need to be measured. The claimed sub-3-microsecond pass is a benchmark target, not a portable guarantee.
+
+## 21.6 Dormant-region stochastic audit
+
+When at least one region is dormant, the proposal audits one dormant region per layer and token. Let \(D_t\) be the dormant set and let \(q_{t,i}\) be the audit selection probability:
+
+\[
+q_{t,i}=(1-\xi)\frac{\rho_i^{\mathrm{UCB}}}{\sum_{j\in D_t}\rho_j^{\mathrm{UCB}}}+\frac{\xi}{|D_t|},\quad i\in D_t,
+\]
+
+with \(\xi>0\), ensuring positive selection probability for each dormant region. Select one panel using deterministic SplitMix64 keyed by token position and layer ID (and any additional stream/model identity required to avoid accidental seed collisions). This makes the audit reproducible while preserving pseudo-random sampling behaviour.
+
+### Sampling estimator correction
+
+For target total squared omitted contribution \(S_t=\sum_{i\in D_t}(\rho_i^\star)^2\), the single-sample Horvitz-Thompson estimator is:
+
+\[\widehat S_t=\frac{(\rho_j^\star)^2}{q_{t,j}},\quad j\sim q_t.
+\]
+
+This is unbiased for \(S_t\), provided the target contributions are defined for the sampling frame and the sampling probabilities are correct. The square-root estimator \(\sqrt{\widehat S_t}\) is **not generally unbiased** for \(\sqrt{S_t}\), because square root is nonlinear. Also, the previously proposed expression \(\sqrt{\max(0,(\rho_j^\star)^2/q_{t,j}-(\rho_j^\star)^2)}\) is not established as an unbiased estimator of total omitted distortion; it must be derived against a clearly defined target or replaced.
+
+Sampling gives positive probability of revisit, but it does not guarantee that every dormant region is audited within a finite time or that rare high-contribution regions are promptly detected. The audit is a statistical feedback mechanism, not a deterministic safety proof. Its compute cost is approximately 1/M only under equal-cost panels and when audit work is comparable to ordinary panel work.
+
+## 21.7 Online confidence and relevance controller
+
+The proposed compact directory entry is eight bytes:
+
+| Field | Proposed encoding | Purpose |
+|---|---:|---|
+| \(\kappa_i\) | FP16 | Sketch-to-observed gain calibration |
+| \(r_i^{\mathrm{EB}}\) | FP16 | Empirical-Bernstein residual/radius metadata |
+| \(\rho_i^{\mathrm{last}}\) | FP16 | Last observed contribution/relevance |
+| Staleness \(\Delta t_i\) | U8 | Tokens since last observation |
+
+For at most 64 panels, the raw entries occupy 512 bytes, or eight 64-byte cache lines. This is a compactness target. Actual cache residency and cache-line behaviour must be measured in the real access pattern.
+
+Proposed score:
+
+\[
+\rho_i^{\mathrm{UCB}}(t)=\kappa_i(t)\hat\rho_i^{\mathrm{raw}}(t)+\beta_{\mathrm{ucb}}r_i^{\mathrm{EB}}(t)+\lambda_{\mathrm{shift}}\delta_x(t)\min(\Delta t_i,\Delta_{\max})\rho_i^{\mathrm{last}}.
+\]
+
+The proposed input-shift detector is:
+
+\[
+\delta_x(t)=\frac{\|\Pi_{16}(x_t-x_{t-1})\|_2}{\|\Pi_{16}x_t\|_2+\epsilon}.
+\]
+
+A shift spike raises stale-region relevance and may force reactivation. The exact projection \(\Pi_{16}\), its storage, precision, and cost must be specified. This UCB expression is a proposed predictor, not automatically a statistically valid confidence bound. Empirical-Bernstein guarantees require assumptions about boundedness, sampling, and the update process. Those assumptions must be explicit and tested.
+
+The per-layer budget \(\tau_\ell(t)\) is proposed to adapt through Online Adaptive Conformal Inference (ACI), using the audit feedback. The specification must distinguish empirical long-run calibration objectives from formal guarantees. ACI does not, without its conditions and precise update/feedback definition, guarantee the desired exceedance rate on every arbitrary non-stationary stream. Define the calibration target, loss, exceedance event, update rule, risk level, reset policy, and feedback availability.
+
+## 21.8 Safe execution zones
+
+The proposal forces exact dense execution (\(\tau_\ell=0\)) in conservative zones:
+
+- attention-sink positions (proposed \(pos<64\));
+- system and chat-template spans;
+- the first eight decode tokens;
+- tokens with a tight preceding logit margin, when a reliable margin is available and the threshold is defined.
+
+These are policy safeguards to test, not universal constants. Their effectiveness, interaction, and cost must be measured. Exact execution in these zones can provide full-observation calibration samples, but such samples are not free: the full computation is still performed, and calibration overhead is part of the system cost.
+
+## 21.9 Memory and byte geometry
+
+The intended panel geometry is to avoid small fragmented holes that remain inside cache lines or are fetched by prefetchers. A panel skip is credited only when instrumentation demonstrates that its associated bytes and operations are not fetched/executed.
+
+Proposed layout targets include:
+
+- 256-neuron coupled panels;
+- alignment with relevant quantisation superblocks where tensor geometry supports it;
+- a panel-major/repacked down-projection layout when needed to make skipped columns physically contiguous;
+- mode-specific byte accounting for gate, up, and down projections.
+
+The cited per-panel byte counts and 110.6 KiB total contiguous-skip target are hypotheses to verify against tensor dimensions, quantisation formats, packing, padding, and actual kernel access. They must not be hard-coded as universal GGUF properties.
+
+## 21.10 Falsification gate ARD-4: byte-matched, wall-clock-matched comparison
+
+ARD is not accepted on FLOP counts alone. The proposed rejection/acceptance comparison should include:
+
+1. Dense baseline at the same model quality target.
+2. Dense Q4_K plus ARD.
+3. Dense Q3_K baseline (quantisation-quality and byte trade-off).
+4. Static \(\gamma_i\)-based width/panel pruning.
+5. Stateless CATS-style gate screening.
+6. Frozen prompt-flock/sequence-level selection baseline, where applicable.
+7. Existing exact activation-zero superblock skipping as a separately reported Tier-0 method.
+
+Compare at matched measured wall-clock latency and report DRAM bytes/token, quality, output/logit distortion, perplexity or task metrics, token-level and sequence-level failure rates, determinism, memory overhead, calibration cost, and recovery/audit cost. Static and dynamic baselines must use comparable tuning budgets.
+
+The target scope is dense fallback models and always-on MoE shared-expert paths where dense work remains. Routed MoE experts should remain a separate experiment because expert routing already creates conditional sparsity.
+
+## 21.11 Revised experimental sequence
+
+| Gate | Experiment | Required evidence |
+|---|---|---|
+| ARD-0 | Dense and static baselines | Matched latency/bytes/quality controls |
+| ARD-1 | Full-observation panel stats | Activation, contribution, sketch and residual-scale distributions |
+| ARD-2 | Oracle headroom | Full-compute contribution analysis; no skipping |
+| ARD-3 | Sensitivity/sketch validation | Estimate error, bound coverage if claimed, calibration drift |
+| ARD-4 | Selective execution falsification | Byte-matched and wall-clock-matched comparison; quality gates |
+| ARD-5 | Stateful controller | Incremental benefit over stateless screen, audit cost, shift response |
+| ARD-6 | Sequence and KV impact | Long-context, prefill/decode, cache contamination and recovery |
+
+Failure at any gate stops escalation to more complex stateful mechanisms.
+
+## 21.12 Revised research verdict
+
+The redesigned ARD is more concrete than the original concept because it jointly considers statistical feedback, scale normalisation, compact state, and physically skippable memory panels. Its strongest ideas are the panel geometry, deterministic audit sampling, residual-aware relevance, and a strict byte/wall-clock falsification criterion.
+
+The principal unresolved risks are: (1) whether the rank-4 sketches predict true contribution reliably enough; (2) whether estimated sensitivity values can support conservative bounds; (3) whether the proposed HT distortion expression is correctly derived; (4) whether ACI's guarantee applies to the defined feedback and stream; (5) whether panel skipping truly reduces DRAM traffic in each packed format; and (6) whether the stateful controller beats stateless/static baselines after calibration and audit costs.
+
+**Updated hypothesis:** a small, deterministic, continuously calibrated relevance controller may make structured FFN panel omission practical on dense/shared paths, but it earns acceptance only if it beats static and stateless alternatives at matched measured wall-clock and bytes/token while preserving specified quality and sequence-level constraints.

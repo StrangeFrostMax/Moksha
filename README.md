@@ -36,7 +36,7 @@ Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-5
 
 - **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete clean-sheet architecture, `arxiv-ML-Techs` paper-by-paper synthesis (adoptions, adaptations, and explicit rejections), 135H/235U & ARM64 microarchitecture design, subsystem specs, and Gates `F0 / 0 / M0 / A / B / C / S`.
 - **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Orthodox C++20 vs. Rust rationale, exact memory/roofline throughput math across 8 GB phone, 12 GB phone, and 16 GB 135H/235U laptop tiers, and 12 candid physical/algorithmic limitations.
-- **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Upgraded formal **Activation Relevance Directory (ARD v0.2)** specification: coupled $B=256$ superblock panels, rank-$r$ subspace sketch + residual-normalized Fréchet bounds, 8-byte Empirical-Bernstein UCB directory, 1-of-$M$ Horvitz-Thompson dormant auditing, and Gibbs–Candès Online Adaptive Conformal Inference (`ACI`) for dense fallback models & always-on shared experts.
+- **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Merged **Activation Relevance Directory (ARD v0.2)** research specification: staged `Track A (Exact-Zero) -> Track B (Stateless Screens & Certificates) -> Track C (Persistent Directory)` ladder, coupled $B=256$ panel proposal, explicit mathematical/sampling caveats, and byte-matched / wall-clock-matched falsification gates (`ARD-0..ARD-6`).
 - **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout, cross-platform zero-dependency build structure, and Phase 1–5 implementation sequence.
 
 ---
