@@ -65,11 +65,14 @@ int main() {
         moksha::GgmlType::Q5_1,   moksha::GgmlType::Q8_0,   moksha::GgmlType::IQ4_NL,
         moksha::GgmlType::IQ4_XS, moksha::GgmlType::Q2_K,   moksha::GgmlType::Q3_K,
         moksha::GgmlType::Q4_K,   moksha::GgmlType::Q5_K,   moksha::GgmlType::Q6_K,
-        moksha::GgmlType::TQ1_0,  moksha::GgmlType::TQ2_0
+        moksha::GgmlType::TQ1_0,  moksha::GgmlType::TQ2_0,
+        moksha::GgmlType::Q1_0,   moksha::GgmlType::PQ1_0,
+        moksha::GgmlType::Q2_0,   moksha::GgmlType::PQ2_0,  moksha::GgmlType::PTQ1_0
     };
     const char* fmt_names[] = {
         "F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL",
-        "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "TQ1_0", "TQ2_0"
+        "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "TQ1_0", "TQ2_0",
+        "Q1_0", "PQ1_0", "Q2_0", "PQ2_0", "PTQ1_0"
     };
 
     for (size_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]); ++fi) {
@@ -146,7 +149,24 @@ int main() {
             CHECK(cosine_similarity(fg_ref.data(), fg_opt.data(), 32, &max_err) > 0.99999f && max_err < 1e-4f,
                   "Fused Gate+Up L1D tile mismatch vs FP64 oracle");
         }
-        std::printf("  [PASS] Gate A: RMSNorm, Full/Partial RoPE, SwiGLU/OAI, ReLU^2, GELU, FusedGateUp match FP64 oracle\n");
+
+        // Verify Scaled RoPE + Register-Blocked Batched GEMM + PrismML Sylvester FWHT orthogonality!
+        std::vector<float> srope_ref = x_f32, srope_opt = x_f32;
+        moksha::rope_inplace_scaled(scalar, srope_ref.data(), 4, 128, 64, 23, 1000000.0f, 0.25f, true);
+        moksha::rope_inplace_scaled(opt,    srope_opt.data(), 4, 128, 64, 23, 1000000.0f, 0.25f, true);
+        CHECK(cosine_similarity(srope_ref.data(), srope_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
+              "Scaled RoPE SIMD mismatch");
+
+        std::vector<int32_t> h_signs(K);
+        for (size_t i = 0; i < K; ++i) h_signs[i] = ((i * 7 + 3) & 1) ? 1 : -1;
+        std::vector<float> x_rot(K), x_rec = x_f32;
+        moksha::prism_fwht_forward(x_f32.data(), x_rot.data(), K, 128, h_signs.data());
+        std::memcpy(x_rec.data(), x_rot.data(), K * sizeof(float));
+        moksha::prism_fwht_inverse_inplace(x_rec.data(), K, 128, h_signs.data());
+        CHECK(cosine_similarity(x_f32.data(), x_rec.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
+              "PrismML FWHT forward/inverse orthogonality failed");
+
+        std::printf("  [PASS] Gate A: RMSNorm, Full/Partial/Scaled RoPE, FWHT, SwiGLU/OAI, ReLU^2, GELU, FusedGateUp match FP64 oracle\n");
     }
 
     // Verify ARD v0.2 Track A (Lossless Exact-Zero Superblock Skip) & Track B (Frobenius Certificate)!

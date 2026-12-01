@@ -83,6 +83,7 @@ private:
     ModelHParams     hp_{};
     moksha_kv_mode_t k_mode_         = MOKSHA_KV_ROTO4;
     moksha_kv_mode_t v_mode_         = MOKSHA_KV_ROTO4;
+    uint32_t         n_kv_layers_    = 0;
     uint32_t         max_seq_len_    = 0;
     uint32_t         ring_cap_       = 0;
     uint32_t         cur_pos_        = 0;

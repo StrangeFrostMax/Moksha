@@ -301,6 +301,77 @@ void scalar_dequant_row(GgmlType w_type, const void* MOKSHA_RESTRICT src_row,
             }
             return;
         }
+        case GgmlType::Q1_0: {
+            const auto* b = static_cast<const block_q1_0*>(src_row);
+            for (size_t bi = 0; bi < k / 128; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (int j = 0; j < 128; ++j) {
+                    dst[bi * 128 + j] = ((b[bi].qs[j >> 3] >> (j & 7)) & 1u) ? d : -d;
+                }
+            }
+            return;
+        }
+        case GgmlType::PQ1_0: {
+            const auto* b = static_cast<const block_pq1_0*>(src_row);
+            for (size_t bi = 0; bi < k / 64; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (int j = 0; j < 64; ++j) {
+                    dst[bi * 64 + j] = ((b[bi].qs[j >> 3] >> (j & 7)) & 1u) ? d : -d;
+                }
+            }
+            return;
+        }
+        case GgmlType::Q2_0: {
+            const auto* b = static_cast<const block_q2_0*>(src_row);
+            for (size_t bi = 0; bi < k / 64; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (int j = 0; j < 64; ++j) {
+                    const int q = (b[bi].qs[j >> 2] >> ((j & 3) * 2)) & 3;
+                    dst[bi * 64 + j] = static_cast<float>(q - 1) * d;
+                }
+            }
+            return;
+        }
+        case GgmlType::PQ2_0: {
+            const auto* b = static_cast<const block_pq2_0*>(src_row);
+            for (size_t bi = 0; bi < k / 128; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (int j = 0; j < 128; ++j) {
+                    const int q = (b[bi].qs[j >> 2] >> ((j & 3) * 2)) & 3;
+                    dst[bi * 128 + j] = static_cast<float>(q - 1) * d;
+                }
+            }
+            return;
+        }
+        case GgmlType::PTQ1_0: {
+            const auto* b = static_cast<const block_ptq1_0*>(src_row);
+            static constexpr uint8_t kPow3[5]  = {1, 3, 9, 27, 81};
+            static constexpr size_t  kStages[2] = {16, 8};
+            for (size_t bi = 0; bi < k / 128; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                float* y = dst + bi * 128;
+                size_t j_off = 0;
+                for (size_t s = 0; s < 2; ++s) {
+                    const size_t c = kStages[s];
+                    for (size_t n = 0; n < 5; ++n) {
+                        for (size_t m = 0; m < c; ++m) {
+                            const uint8_t q  = static_cast<uint8_t>(b[bi].qs[j_off + m] * kPow3[n]);
+                            const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                            *y++             = static_cast<float>(xi - 1) * d;
+                        }
+                    }
+                    j_off += c;
+                }
+                for (size_t n = 0; n < 4; ++n) {
+                    for (size_t h = 0; h < 2; ++h) {
+                        const uint8_t q  = static_cast<uint8_t>(b[bi].qh[h] * kPow3[n]);
+                        const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                        *y++             = static_cast<float>(xi - 1) * d;
+                    }
+                }
+            }
+            return;
+        }
         default:
             MOKSHA_ASSERT(false, "Unsupported GgmlType in scalar_dequant_row");
     }
@@ -685,6 +756,126 @@ void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
                 }
                 break;
             }
+            case GgmlType::Q1_0: {
+                const auto* wb = reinterpret_cast<const block_q1_0*>(wr);
+                const size_t nb = k / 128;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    for (size_t sub = 0; sub < 4; ++sub) {
+                        const block_q8_0& xb = x_q80[b * 4 + sub];
+                        const float d = dw * fp16_to_fp32(xb.d);
+                        int32_t dot = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int idx = static_cast<int>(sub * 32) + j;
+                            const int w   = ((wb[b].qs[idx >> 3] >> (idx & 7)) & 1u) ? 1 : -1;
+                            dot += w * xb.qs[j];
+                        }
+                        sum += static_cast<double>(d) * dot;
+                    }
+                }
+                break;
+            }
+            case GgmlType::PQ1_0: {
+                const auto* wb = reinterpret_cast<const block_pq1_0*>(wr);
+                const size_t nb = k / 64;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 4) < 64 && ((exact_zero_mask >> (b / 4)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    for (size_t sub = 0; sub < 2; ++sub) {
+                        const block_q8_0& xb = x_q80[b * 2 + sub];
+                        const float d = dw * fp16_to_fp32(xb.d);
+                        int32_t dot = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int idx = static_cast<int>(sub * 32) + j;
+                            const int w   = ((wb[b].qs[idx >> 3] >> (idx & 7)) & 1u) ? 1 : -1;
+                            dot += w * xb.qs[j];
+                        }
+                        sum += static_cast<double>(d) * dot;
+                    }
+                }
+                break;
+            }
+            case GgmlType::Q2_0: {
+                const auto* wb = reinterpret_cast<const block_q2_0*>(wr);
+                const size_t nb = k / 64;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 4) < 64 && ((exact_zero_mask >> (b / 4)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    for (size_t sub = 0; sub < 2; ++sub) {
+                        const block_q8_0& xb = x_q80[b * 2 + sub];
+                        const float d = dw * fp16_to_fp32(xb.d);
+                        int32_t dot = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int idx = static_cast<int>(sub * 32) + j;
+                            const int q   = (wb[b].qs[idx >> 2] >> ((idx & 3) * 2)) & 3;
+                            dot += (q - 1) * xb.qs[j];
+                        }
+                        sum += static_cast<double>(d) * dot;
+                    }
+                }
+                break;
+            }
+            case GgmlType::PQ2_0: {
+                const auto* wb = reinterpret_cast<const block_pq2_0*>(wr);
+                const size_t nb = k / 128;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    for (size_t sub = 0; sub < 4; ++sub) {
+                        const block_q8_0& xb = x_q80[b * 4 + sub];
+                        const float d = dw * fp16_to_fp32(xb.d);
+                        int32_t dot = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int idx = static_cast<int>(sub * 32) + j;
+                            const int q   = (wb[b].qs[idx >> 2] >> ((idx & 3) * 2)) & 3;
+                            dot += (q - 1) * xb.qs[j];
+                        }
+                        sum += static_cast<double>(d) * dot;
+                    }
+                }
+                break;
+            }
+            case GgmlType::PTQ1_0: {
+                const auto* wb = reinterpret_cast<const block_ptq1_0*>(wr);
+                static constexpr uint8_t kPow3[5]   = {1, 3, 9, 27, 81};
+                static constexpr size_t  kStages[2] = {16, 8};
+                const size_t nb = k / 128;
+                int8_t trits[128];
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    size_t out_i = 0, j_off = 0;
+                    for (size_t s = 0; s < 2; ++s) {
+                        const size_t c = kStages[s];
+                        for (size_t n = 0; n < 5; ++n) {
+                            for (size_t m = 0; m < c; ++m) {
+                                const uint8_t q  = static_cast<uint8_t>(wb[b].qs[j_off + m] * kPow3[n]);
+                                const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                                trits[out_i++]   = static_cast<int8_t>(xi - 1);
+                            }
+                        }
+                        j_off += c;
+                    }
+                    for (size_t n = 0; n < 4; ++n) {
+                        for (size_t h = 0; h < 2; ++h) {
+                            const uint8_t q  = static_cast<uint8_t>(wb[b].qh[h] * kPow3[n]);
+                            const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                            trits[out_i++]   = static_cast<int8_t>(xi - 1);
+                        }
+                    }
+                    for (size_t sub = 0; sub < 4; ++sub) {
+                        const block_q8_0& xb = x_q80[b * 4 + sub];
+                        const float d = dw * fp16_to_fp32(xb.d);
+                        int32_t dot = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            dot += trits[sub * 32 + j] * xb.qs[j];
+                        }
+                        sum += static_cast<double>(d) * dot;
+                    }
+                }
+                break;
+            }
             default:
                 MOKSHA_ASSERT(false, "Unsupported GgmlType in scalar_gemv_rows");
         }
@@ -813,6 +1004,76 @@ const KernelTable& get_scalar_kernels() noexcept {
         &scalar_fused_gate_up
     };
     return kScalar;
+}
+
+void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
+                         uint32_t rope_dim, uint32_t pos, float freq_base, float freq_scale,
+                         bool neox_style) noexcept {
+    if (freq_scale == 1.0f) {
+        kt.rope_inplace(qk, n_heads, head_dim, rope_dim, pos, freq_base, neox_style);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (kt.rope_inplace == &avx2_rope_inplace) {
+        avx2_rope_inplace_scaled(qk, n_heads, head_dim, rope_dim, pos, freq_base, freq_scale, neox_style);
+        return;
+    }
+#endif
+    const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
+    if (rdim == 0) return;
+    const uint32_t half = rdim / 2;
+    const float eff_pos = static_cast<float>(pos) * freq_scale;
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        float* v = qk + static_cast<size_t>(h) * head_dim;
+        for (uint32_t i = 0; i < half; ++i) {
+            const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
+            const float angle = eff_pos * freq;
+            const float c     = std::cos(angle);
+            const float s     = std::sin(angle);
+            if (neox_style) {
+                const float v0 = v[i];
+                const float v1 = v[i + half];
+                v[i]           = v0 * c - v1 * s;
+                v[i + half]    = v0 * s + v1 * c;
+            } else {
+                const float v0 = v[2 * i + 0];
+                const float v1 = v[2 * i + 1];
+                v[2 * i + 0]   = v0 * c - v1 * s;
+                v[2 * i + 1]   = v0 * s + v1 * c;
+            }
+        }
+    }
+}
+
+void gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
+                     const float* x_f32_batch, size_t x_f32_stride,
+                     const block_q8_K* x_q8k_batch, const block_q8_0* x_q80_batch,
+                     float* y_batch, size_t y_stride, size_t batch_m,
+                     size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept {
+    if (batch_m == 0 || n_rows == 0) return;
+    if (batch_m == 1) {
+        kt.gemv_rows(w_type, w_rows, x_f32_batch, x_q8k_batch, x_q80_batch,
+                     y_batch, n_rows, k, zero_masks ? zero_masks[0] : 0ULL, false);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (kt.rmsnorm == &avx2_rmsnorm) {
+        avx2_gemm_batch_rows(kt, w_type, w_rows, x_f32_batch, x_f32_stride,
+                             x_q8k_batch, x_q80_batch, y_batch, y_stride,
+                             batch_m, n_rows, k, zero_masks);
+        return;
+    }
+#endif
+    const size_t q8k_stride = (k % QK_K == 0) ? (k / QK_K) : 0;
+    const size_t q80_stride = (k % QK8_0 == 0) ? (k / QK8_0) : 0;
+    for (size_t b = 0; b < batch_m; ++b) {
+        kt.gemv_rows(w_type, w_rows,
+                     x_f32_batch ? (x_f32_batch + b * x_f32_stride) : nullptr,
+                     x_q8k_batch ? (x_q8k_batch + b * q8k_stride) : nullptr,
+                     x_q80_batch ? (x_q80_batch + b * q80_stride) : nullptr,
+                     y_batch + b * y_stride, n_rows, k,
+                     zero_masks ? zero_masks[b] : 0ULL, false);
+    }
 }
 
 } // namespace moksha

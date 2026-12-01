@@ -65,7 +65,12 @@ enum class GgmlType : uint32_t {
     BF16    = 30,
     TQ1_0   = 34,
     TQ2_0   = 35,
-    COUNT   = 36
+    Q1_0    = 41,
+    Q2_0    = 42,
+    PQ2_0   = 142,
+    PTQ1_0  = 143,
+    PQ1_0   = 144,
+    COUNT   = 145
 };
 
 // ============================================================================
@@ -199,6 +204,38 @@ struct block_tq2_0 {
 };
 static_assert(sizeof(block_tq2_0) == 66, "block_tq2_0 ABI mismatch");
 
+// PrismML Bonsai 1 / 2 / 2.5 & upstream 1-bit / 2-bit / group-128 ternary codecs
+struct block_q1_0 {
+    uint16_t d;      // FP16 scale (group 128)
+    uint8_t  qs[16]; // 128 1-bit signs (LSB first: 0 -> -d, 1 -> +d)
+};
+static_assert(sizeof(block_q1_0) == 18, "block_q1_0 ABI mismatch");
+
+struct block_pq1_0 {
+    uint16_t d;     // FP16 scale (group 64)
+    uint8_t  qs[8]; // 64 1-bit signs (LSB first: 0 -> -d, 1 -> +d)
+};
+static_assert(sizeof(block_pq1_0) == 10, "block_pq1_0 ABI mismatch");
+
+struct block_q2_0 {
+    uint16_t d;      // FP16 scale (group 64)
+    uint8_t  qs[16]; // 64 2-bit codes (LSB-first 2b: {0,1,2,3} -> {-1,0,+1,+2} * d)
+};
+static_assert(sizeof(block_q2_0) == 18, "block_q2_0 ABI mismatch");
+
+struct block_pq2_0 {
+    uint16_t d;      // FP16 scale (group 128)
+    uint8_t  qs[32]; // 128 2-bit codes (LSB-first 2b: {0,1,2,3} -> {-1,0,+1,+2} * d)
+};
+static_assert(sizeof(block_pq2_0) == 34, "block_pq2_0 ABI mismatch");
+
+struct block_ptq1_0 {
+    uint8_t  qs[24]; // 120 base-3 trits (stages 16x5 + 8x5)
+    uint8_t  qh[2];  // 8 base-3 trits (2x4)
+    uint16_t d;      // Trailing FP16 scale (group 128)
+};
+static_assert(sizeof(block_ptq1_0) == 28, "block_ptq1_0 ABI mismatch");
+
 struct block_q2_K {
     uint8_t  scales[QK_K / 16]; // 16 bytes: scales & mins quantized to 4 bits
     uint8_t  qs[QK_K / 4];      // 64 bytes: 2-bit quants
@@ -266,6 +303,11 @@ inline constexpr size_t ggml_blck_size(GgmlType t) noexcept {
         case GgmlType::Q5_1:
         case GgmlType::Q8_0:
         case GgmlType::IQ4_NL: return 32;
+        case GgmlType::Q2_0:
+        case GgmlType::PQ1_0:  return 64;
+        case GgmlType::Q1_0:
+        case GgmlType::PQ2_0:
+        case GgmlType::PTQ1_0: return 128;
         case GgmlType::Q2_K:
         case GgmlType::Q3_K:
         case GgmlType::Q4_K:
@@ -299,7 +341,48 @@ inline constexpr size_t ggml_type_size(GgmlType t) noexcept {
         case GgmlType::Q8_K:   return sizeof(block_q8_K);
         case GgmlType::TQ1_0:  return sizeof(block_tq1_0);
         case GgmlType::TQ2_0:  return sizeof(block_tq2_0);
+        case GgmlType::Q1_0:   return sizeof(block_q1_0);
+        case GgmlType::Q2_0:   return sizeof(block_q2_0);
+        case GgmlType::PQ2_0:  return sizeof(block_pq2_0);
+        case GgmlType::PTQ1_0: return sizeof(block_ptq1_0);
+        case GgmlType::PQ1_0:  return sizeof(block_pq1_0);
         default:               return 0;
+    }
+}
+
+inline constexpr bool ggml_uses_q8_K(GgmlType t) noexcept {
+    switch (t) {
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::Q6_K:
+        case GgmlType::Q8_K:
+        case GgmlType::IQ4_XS:
+        case GgmlType::TQ1_0:
+        case GgmlType::TQ2_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr bool ggml_uses_q8_0(GgmlType t) noexcept {
+    switch (t) {
+        case GgmlType::Q4_0:
+        case GgmlType::Q4_1:
+        case GgmlType::Q5_0:
+        case GgmlType::Q5_1:
+        case GgmlType::Q8_0:
+        case GgmlType::IQ4_NL:
+        case GgmlType::Q1_0:
+        case GgmlType::Q2_0:
+        case GgmlType::PQ2_0:
+        case GgmlType::PTQ1_0:
+        case GgmlType::PQ1_0:
+            return true;
+        default:
+            return false;
     }
 }
 

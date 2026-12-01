@@ -27,6 +27,28 @@ bool ThreadPool::init(uint32_t num_threads, const int32_t* cpu_affinity_ids) noe
     stop_flag_.store(false, std::memory_order_relaxed);
     generation_.store(0, std::memory_order_relaxed);
     active_workers_.store(0, std::memory_order_relaxed);
+    sleeping_workers_.store(0, std::memory_order_relaxed);
+    master_waiting_.store(0, std::memory_order_relaxed);
+
+    // Pin calling thread 0 to primary performance core when affinity is requested
+    if (cpu_affinity_ids && cpu_affinity_ids[0] >= 0) {
+#if defined(_WIN32)
+        if (cpu_affinity_ids[0] < 64) {
+            (void)SetThreadAffinityMask(GetCurrentThread(), 1ULL << cpu_affinity_ids[0]);
+        }
+#elif defined(__linux__) || defined(__ANDROID__)
+        if (cpu_affinity_ids[0] < CPU_SETSIZE) {
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            CPU_SET(cpu_affinity_ids[0], &cpuset);
+#if defined(__ANDROID__)
+            (void)sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+#else
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
+        }
+#endif
+    }
 
     if (num_threads_ == 1) {
         running_ = true;
@@ -109,17 +131,24 @@ void* ThreadPool::worker_entry(void* raw) noexcept {
 void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
     uint32_t seen_gen = 0;
     for (;;) {
-        // Two-phase spin (~400 pauses) then zero-power futex park
+        // Active userspace spin (~2048 pauses) then Dekker-fenced zero-power futex park
         uint32_t cur_gen = generation_.load(std::memory_order_acquire);
         if (cur_gen == seen_gen) {
-            for (int spin = 0; spin < 400; ++spin) {
+            for (int spin = 0; spin < 2048; ++spin) {
                 MOKSHA_CPU_PAUSE();
                 cur_gen = generation_.load(std::memory_order_acquire);
                 if (cur_gen != seen_gen) break;
             }
-            while ((cur_gen = generation_.load(std::memory_order_acquire)) == seen_gen) {
-                if (stop_flag_.load(std::memory_order_acquire)) return;
-                pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&generation_), seen_gen);
+            if (cur_gen == seen_gen) {
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+                while ((cur_gen = generation_.load(std::memory_order_seq_cst)) == seen_gen) {
+                    if (stop_flag_.load(std::memory_order_acquire)) {
+                        sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&generation_), seen_gen);
+                }
+                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
             }
         }
         if (stop_flag_.load(std::memory_order_acquire)) return;
@@ -135,8 +164,10 @@ void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
             fn(tile, thread_idx, ctx);
         }
 
-        if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            pal::futex_wake_one(reinterpret_cast<volatile uint32_t*>(&active_workers_));
+        if (active_workers_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            if (master_waiting_.load(std::memory_order_seq_cst) != 0) {
+                pal::futex_wake_one(reinterpret_cast<volatile uint32_t*>(&active_workers_));
+            }
         }
     }
 }
@@ -156,8 +187,10 @@ void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* c
     work_cursor_.store(0, std::memory_order_relaxed);
     active_workers_.store(num_threads_ - 1, std::memory_order_relaxed);
 
-    generation_.fetch_add(1, std::memory_order_acq_rel);
-    pal::futex_wake_all(reinterpret_cast<volatile uint32_t*>(&generation_));
+    generation_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) != 0) {
+        pal::futex_wake_all(reinterpret_cast<volatile uint32_t*>(&generation_));
+    }
 
     // Thread 0 participates directly in pulling micro-tiles
     for (;;) {
@@ -166,15 +199,17 @@ void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* c
         fn(tile, 0, ctx);
     }
 
-    // Spin-then-futex wait for remaining workers
-    for (int spin = 0; spin < 400; ++spin) {
+    // Spin-then-futex wait for remaining workers (zero syscalls in hot active window)
+    for (int spin = 0; spin < 2048; ++spin) {
         if (active_workers_.load(std::memory_order_acquire) == 0) return;
         MOKSHA_CPU_PAUSE();
     }
+    master_waiting_.store(1, std::memory_order_seq_cst);
     uint32_t rem;
-    while ((rem = active_workers_.load(std::memory_order_acquire)) != 0) {
+    while ((rem = active_workers_.load(std::memory_order_seq_cst)) != 0) {
         pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&active_workers_), rem);
     }
+    master_waiting_.store(0, std::memory_order_relaxed);
 }
 
 } // namespace moksha

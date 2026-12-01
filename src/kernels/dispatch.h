@@ -71,24 +71,51 @@ const KernelTable& get_optimal_kernels() noexcept;
 #if defined(__x86_64__) || defined(_M_X64)
 void fill_avx2_kernels(KernelTable* tbl) noexcept;
 void fill_avx_vnni_kernels(KernelTable* tbl) noexcept;
+void avx2_quantize_row_q8_K(const float* x, block_q8_K* out_q8,
+                            size_t k, uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
+void avx2_quantize_row_q8_0(const float* x, block_q8_0* out_q8,
+                            size_t k, uint64_t* out_exact_zero_mask) noexcept;
 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows, const block_q8_K* x_q8k,
                         const block_q8_0* x_q80, float* y_out, size_t n_rows, size_t k,
                         uint64_t exact_zero_mask) noexcept;
 void avx2_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
 void avx2_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                        uint32_t pos, float freq_base, bool neox_style) noexcept;
+void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
+                              uint32_t pos, float freq_base, float freq_scale, bool neox_style) noexcept;
 void avx2_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n) noexcept;
 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
                         GgmlType up_t, const void* w_up,
                         const float* x_f32, const block_q8_K* x_q8k, const block_q8_0* x_q80,
                         ActKind act, float* hidden_out, size_t ffn_dim, size_t n_embd,
                         uint64_t x_zero_mask, bool is_cold_stream) noexcept;
+void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
+                          const float* x_f32_batch, size_t x_f32_stride,
+                          const block_q8_K* x_q8k_batch, const block_q8_0* x_q80_batch,
+                          float* y_batch, size_t y_stride, size_t batch_m,
+                          size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept;
 void fill_arm_i8mm_kernels(KernelTable* tbl) noexcept;
 #endif
+
+void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
+                         uint32_t rope_dim, uint32_t pos, float freq_base, float freq_scale,
+                         bool neox_style) noexcept;
+
+void gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
+                     const float* x_f32_batch, size_t x_f32_stride,
+                     const block_q8_K* x_q8k_batch, const block_q8_0* x_q80_batch,
+                     float* y_batch, size_t y_stride, size_t batch_m,
+                     size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept;
+
+// PrismML Bonsai normalized Sylvester Walsh-Hadamard online rotations
+void prism_fwht_forward(const float* src, float* dst, uint32_t k, uint32_t block_size,
+                        const int32_t* signs, uint32_t perm_nk = 0, uint32_t perm_nv = 0) noexcept;
+void prism_fwht_inverse_inplace(float* vec, uint32_t k, uint32_t block_size,
+                                const int32_t* signs) noexcept;
 
 void quantize_f32_to_ggml_row(GgmlType dst_type, const float* src, void* dst, size_t k) noexcept;
 

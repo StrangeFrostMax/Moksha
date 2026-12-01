@@ -111,6 +111,170 @@ void quantize_row_q8_0_ref(const float* MOKSHA_RESTRICT x, block_q8_0* MOKSHA_RE
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+#define MOKSHA_QACT_AVX2 __attribute__((target("avx2,fma,f16c")))
+#else
+#define MOKSHA_QACT_AVX2
+#endif
+
+MOKSHA_QACT_AVX2 void avx2_quantize_row_q8_K(const float* x, block_q8_K* out_q8,
+                                             size_t k, uint64_t* out_exact_zero_mask,
+                                             float* out_l2_norm) noexcept {
+    MOKSHA_ASSERT(k % QK_K == 0, "avx2_quantize_row_q8_K requires k multiple of 256");
+    const size_t nb = k / QK_K;
+    uint64_t zero_mask = 0;
+    double sum_sq_total = 0.0;
+
+    const __m256 abs_mask   = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m128i min_s16   = _mm_set1_epi16(-127);
+    const __m128i bias128   = _mm_set1_epi8(-128);
+    const __m128i zero128   = _mm_setzero_si128();
+
+    for (size_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * QK_K;
+        __m256 best_abs = _mm256_setzero_ps();
+        __m256 best_val = _mm256_setzero_ps();
+        __m256 sq_acc   = _mm256_setzero_ps();
+
+        for (size_t i = 0; i < QK_K; i += 8) {
+            const __m256 v  = _mm256_loadu_ps(xb + i);
+            const __m256 av = _mm256_and_ps(v, abs_mask);
+            const __m256 gt = _mm256_cmp_ps(av, best_abs, _CMP_GT_OQ);
+            best_abs        = _mm256_blendv_ps(best_abs, av, gt);
+            best_val        = _mm256_blendv_ps(best_val, v, gt);
+            if (out_l2_norm) {
+                sq_acc = _mm256_fmadd_ps(v, v, sq_acc);
+            }
+        }
+
+        if (out_l2_norm) {
+            __m128 hi = _mm256_extractf128_ps(sq_acc, 1);
+            __m128 lo = _mm256_castps256_ps128(sq_acc);
+            __m128 s  = _mm_add_ps(lo, hi);
+            s         = _mm_hadd_ps(s, s);
+            s         = _mm_hadd_ps(s, s);
+            sum_sq_total += static_cast<double>(_mm_cvtss_f32(s));
+        }
+
+        alignas(32) float a_lanes[8];
+        alignas(32) float v_lanes[8];
+        _mm256_store_ps(a_lanes, best_abs);
+        _mm256_store_ps(v_lanes, best_val);
+
+        float max_abs = 0.0f;
+        float max_val = 0.0f;
+        for (int l = 0; l < 8; ++l) {
+            if (a_lanes[l] > max_abs) {
+                max_abs = a_lanes[l];
+                max_val = v_lanes[l];
+            }
+        }
+
+        if (max_abs == 0.0f) {
+            out_q8[b].d = 0.0f;
+            std::memset(out_q8[b].qs, 0, sizeof(out_q8[b].qs));
+            std::memset(out_q8[b].bsums, 0, sizeof(out_q8[b].bsums));
+            if (b < 64) zero_mask |= (1ULL << b);
+            continue;
+        }
+
+        const float iscale   = -127.0f / max_val;
+        out_q8[b].d          = 1.0f / iscale;
+        const __m256 viscale = _mm256_set1_ps(iscale);
+
+        for (size_t j = 0; j < QK_K / 16; ++j) {
+            const __m256 v0  = _mm256_mul_ps(_mm256_loadu_ps(xb + j * 16 + 0), viscale);
+            const __m256 v1  = _mm256_mul_ps(_mm256_loadu_ps(xb + j * 16 + 8), viscale);
+            const __m256i i0 = _mm256_cvtps_epi32(v0);
+            const __m256i i1 = _mm256_cvtps_epi32(v1);
+
+            __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            p0         = _mm_max_epi16(p0, min_s16);
+            p1         = _mm_max_epi16(p1, min_s16);
+
+            const __m128i q8 = _mm_packs_epi16(p0, p1); // clamped [-127, 127]
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_q8[b].qs + j * 16), q8);
+
+            // 1-cycle unsigned SAD sum over 16 signed bytes: sum(q8 + 128) - 2048
+            const __m128i sad = _mm_sad_epu8(_mm_xor_si128(q8, bias128), zero128);
+            const int32_t s16 = _mm_cvtsi128_si32(sad) + _mm_extract_epi32(sad, 2) - 2048;
+            out_q8[b].bsums[j] = static_cast<int16_t>(s16);
+        }
+    }
+
+    if (out_exact_zero_mask) *out_exact_zero_mask = zero_mask;
+    if (out_l2_norm) *out_l2_norm = static_cast<float>(std::sqrt(sum_sq_total));
+}
+
+MOKSHA_QACT_AVX2 void avx2_quantize_row_q8_0(const float* x, block_q8_0* out_q8,
+                                             size_t k, uint64_t* out_exact_zero_mask) noexcept {
+    MOKSHA_ASSERT(k % QK8_0 == 0, "avx2_quantize_row_q8_0 requires k multiple of 32");
+    const size_t nb     = k / QK8_0;
+    const __m256 absm   = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m128i min16 = _mm_set1_epi16(-127);
+
+    for (size_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * QK8_0;
+        const __m256 v0 = _mm256_loadu_ps(xb + 0);
+        const __m256 v1 = _mm256_loadu_ps(xb + 8);
+        const __m256 v2 = _mm256_loadu_ps(xb + 16);
+        const __m256 v3 = _mm256_loadu_ps(xb + 24);
+
+        __m256 m0 = _mm256_max_ps(_mm256_and_ps(v0, absm), _mm256_and_ps(v1, absm));
+        __m256 m1 = _mm256_max_ps(_mm256_and_ps(v2, absm), _mm256_and_ps(v3, absm));
+        __m256 mv = _mm256_max_ps(m0, m1);
+
+        __m128 hi  = _mm256_extractf128_ps(mv, 1);
+        __m128 lo  = _mm256_castps256_ps128(mv);
+        __m128 mx4 = _mm_max_ps(lo, hi);
+        mx4        = _mm_max_ps(mx4, _mm_movehl_ps(mx4, mx4));
+        mx4        = _mm_max_ss(mx4, _mm_shuffle_ps(mx4, mx4, 1));
+        const float amax = _mm_cvtss_f32(mx4);
+
+        if (amax == 0.0f) {
+            out_q8[b].d = 0;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_q8[b].qs), _mm256_setzero_si256());
+            continue;
+        }
+
+        const float d   = amax / 127.0f;
+        const __m256 id = _mm256_set1_ps(1.0f / d);
+        out_q8[b].d     = static_cast<uint16_t>(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT), 0));
+
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, id));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, id));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, id));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, id));
+
+        const __m128i p0 = _mm_max_epi16(_mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1)), min16);
+        const __m128i p1 = _mm_max_epi16(_mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1)), min16);
+        const __m128i p2 = _mm_max_epi16(_mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1)), min16);
+        const __m128i p3 = _mm_max_epi16(_mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1)), min16);
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_q8[b].qs + 0),  _mm_packs_epi16(p0, p1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_q8[b].qs + 16), _mm_packs_epi16(p2, p3));
+    }
+
+    if (out_exact_zero_mask) {
+        uint64_t sb_zero_mask = 0;
+        const size_t n_sb = k / QK_K;
+        for (size_t sb = 0; sb < n_sb && sb < 64; ++sb) {
+            bool all_z = true;
+            for (size_t sub = 0; sub < 8; ++sub) {
+                if (out_q8[sb * 8 + sub].d != 0) {
+                    all_z = false;
+                    break;
+                }
+            }
+            if (all_z) sb_zero_mask |= (1ULL << sb);
+        }
+        *out_exact_zero_mask = sb_zero_mask;
+    }
+}
+#endif // __x86_64__ || _M_X64
+
 // ============================================================================
 // Reference Weight Encoders (FP32 -> Any GgmlType, for Synthetic GGUF & Packing)
 // ============================================================================
@@ -641,8 +805,262 @@ void quantize_f32_to_ggml_row(GgmlType dst_type, const float* src, void* dst, si
             }
             return;
         }
+        case GgmlType::Q1_0: {
+            auto* out = static_cast<block_q1_0*>(dst);
+            const size_t nb = k / 128;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 128;
+                float sum_abs = 0.0f;
+                for (int j = 0; j < 128; ++j) sum_abs += std::fabs(xb[j]);
+                out[b].d = fp32_to_fp16(sum_abs / 128.0f);
+                std::memset(out[b].qs, 0, 16);
+                for (int j = 0; j < 128; ++j) {
+                    if (xb[j] >= 0.0f) {
+                        out[b].qs[j >> 3] |= static_cast<uint8_t>(1u << (j & 7));
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::PQ1_0: {
+            auto* out = static_cast<block_pq1_0*>(dst);
+            const size_t nb = k / 64;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 64;
+                float sum_abs = 0.0f;
+                for (int j = 0; j < 64; ++j) sum_abs += std::fabs(xb[j]);
+                out[b].d = fp32_to_fp16(sum_abs / 64.0f);
+                std::memset(out[b].qs, 0, 8);
+                for (int j = 0; j < 64; ++j) {
+                    if (xb[j] >= 0.0f) {
+                        out[b].qs[j >> 3] |= static_cast<uint8_t>(1u << (j & 7));
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q2_0: {
+            auto* out = static_cast<block_q2_0*>(dst);
+            const size_t nb = k / 64;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 64;
+                float d_cand = 0.0f;
+                for (int j = 0; j < 64; ++j) {
+                    const float c = (xb[j] >= 0.0f) ? (xb[j] * 0.5f) : (-xb[j]);
+                    if (c > d_cand) d_cand = c;
+                }
+                out[b].d = fp32_to_fp16(d_cand);
+                const float rd = fp16_to_fp32(out[b].d);
+                const float id = (rd > 0.0f) ? (1.0f / rd) : 0.0f;
+                std::memset(out[b].qs, 0, 16);
+                for (int j = 0; j < 64; ++j) {
+                    int q = static_cast<int>(std::lround(xb[j] * id)) + 1;
+                    q = (q < 0) ? 0 : ((q > 3) ? 3 : q);
+                    out[b].qs[j >> 2] |= static_cast<uint8_t>(q << ((j & 3) * 2));
+                }
+            }
+            return;
+        }
+        case GgmlType::PQ2_0: {
+            auto* out = static_cast<block_pq2_0*>(dst);
+            const size_t nb = k / 128;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 128;
+                float d_cand = 0.0f;
+                for (int j = 0; j < 128; ++j) {
+                    const float c = (xb[j] >= 0.0f) ? (xb[j] * 0.5f) : (-xb[j]);
+                    if (c > d_cand) d_cand = c;
+                }
+                out[b].d = fp32_to_fp16(d_cand);
+                const float rd = fp16_to_fp32(out[b].d);
+                const float id = (rd > 0.0f) ? (1.0f / rd) : 0.0f;
+                std::memset(out[b].qs, 0, 32);
+                for (int j = 0; j < 128; ++j) {
+                    int q = static_cast<int>(std::lround(xb[j] * id)) + 1;
+                    q = (q < 0) ? 0 : ((q > 3) ? 3 : q);
+                    out[b].qs[j >> 2] |= static_cast<uint8_t>(q << ((j & 3) * 2));
+                }
+            }
+            return;
+        }
+        case GgmlType::PTQ1_0: {
+            auto* out = static_cast<block_ptq1_0*>(dst);
+            const size_t nb = k / 128;
+            static constexpr size_t kStages[2] = {16, 8};
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 128;
+                float amax = 0.0f;
+                for (int j = 0; j < 128; ++j) {
+                    const float av = std::fabs(xb[j]);
+                    if (av > amax) amax = av;
+                }
+                out[b].d = fp32_to_fp16(amax);
+                const float id = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+
+                size_t j_off = 0;
+                const float* xp = xb;
+                for (size_t s = 0; s < 2; ++s) {
+                    const size_t c = kStages[s];
+                    for (size_t m = 0; m < c; ++m) {
+                        uint16_t q = 0;
+                        for (size_t n = 0; n < 5; ++n) {
+                            int xi = static_cast<int>(std::lround(xp[m + n * c] * id)) + 1;
+                            xi = (xi < 0) ? 0 : ((xi > 2) ? 2 : xi);
+                            q = static_cast<uint16_t>(q * 3u + static_cast<uint16_t>(xi));
+                        }
+                        out[b].qs[j_off + m] = static_cast<uint8_t>((q * 256u + 242u) / 243u);
+                    }
+                    j_off += c;
+                    xp    += 5 * c;
+                }
+                for (size_t h = 0; h < 2; ++h) {
+                    uint16_t q = 0;
+                    for (size_t m = 0; m < 4; ++m) {
+                        int xi = static_cast<int>(std::lround(xp[h + m * 2] * id)) + 1;
+                        xi = (xi < 0) ? 0 : ((xi > 2) ? 2 : xi);
+                        q = static_cast<uint16_t>(q * 3u + static_cast<uint16_t>(xi));
+                    }
+                    q = static_cast<uint16_t>(q * 3u);
+                    out[b].qh[h] = static_cast<uint8_t>((q * 256u + 242u) / 243u);
+                }
+            }
+            return;
+        }
         default:
             MOKSHA_ASSERT(false, "Unsupported GgmlType in quantize_f32_to_ggml_row");
+    }
+}
+
+namespace {
+
+void fwht_blocks_inplace_scalar(float* vec, uint32_t k, uint32_t block_size) noexcept {
+    if (block_size <= 1 || (k % block_size) != 0) return;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(block_size));
+    for (uint32_t base = 0; base < k; base += block_size) {
+        float* b = vec + base;
+        for (uint32_t len = 1; len < block_size; len <<= 1) {
+            for (uint32_t i = 0; i < block_size; i += (len << 1)) {
+                for (uint32_t j = 0; j < len; ++j) {
+                    const float u      = b[i + j];
+                    const float v      = b[i + len + j];
+                    b[i + j]           = u + v;
+                    b[i + len + j]     = u - v;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < block_size; ++i) b[i] *= scale;
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+MOKSHA_QACT_AVX2 void fwht_blocks_inplace_avx2(float* vec, uint32_t k, uint32_t block_size) noexcept {
+    if (block_size < 8 || (block_size & (block_size - 1)) != 0 || (k % block_size) != 0) {
+        fwht_blocks_inplace_scalar(vec, k, block_size);
+        return;
+    }
+    const float scale    = 1.0f / std::sqrt(static_cast<float>(block_size));
+    const __m256 v_scale = _mm256_set1_ps(scale);
+
+    for (uint32_t base = 0; base < k; base += block_size) {
+        float* b = vec + base;
+        // Fuse stages len = 1, 2, 4 completely inside YMM registers!
+        for (uint32_t i = 0; i < block_size; i += 8) {
+            __m256 x = _mm256_loadu_ps(b + i);
+            // len = 1: (0+1, 0-1, 2+3, 2-3, 4+5, 4-5, 6+7, 6-7)
+            __m256 a1 = _mm256_permute_ps(x, 0xA0); // 0,0,2,2
+            __m256 b1 = _mm256_permute_ps(x, 0xF5); // 1,1,3,3
+            x         = _mm256_addsub_ps(a1, _mm256_xor_ps(b1, _mm256_setr_ps(-0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f)));
+            // Wait: addsub computes even: a - b, odd: a + b; with -b -> even: a + b, odd: a - b! Exact!
+            // len = 2: (0+2, 1+3, 0-2, 1-3)
+            __m256 a2 = _mm256_shuffle_ps(x, x, 0x44); // 0,1,0,1
+            __m256 b2 = _mm256_shuffle_ps(x, x, 0xEE); // 2,3,2,3
+            b2        = _mm256_xor_ps(b2, _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f));
+            x         = _mm256_add_ps(a2, b2);
+            // len = 4: cross 128-bit lanes
+            __m128 lo = _mm256_castps256_ps128(x);
+            __m128 hi = _mm256_extractf128_ps(x, 1);
+            x         = _mm256_set_m128(_mm_sub_ps(lo, hi), _mm_add_ps(lo, hi));
+            if (block_size == 8) {
+                x = _mm256_mul_ps(x, v_scale);
+            }
+            _mm256_storeu_ps(b + i, x);
+        }
+
+        for (uint32_t len = 8; len < block_size; len <<= 1) {
+            const bool is_last = ((len << 1) == block_size);
+            for (uint32_t i = 0; i < block_size; i += (len << 1)) {
+                for (uint32_t j = 0; j < len; j += 8) {
+                    const __m256 u = _mm256_loadu_ps(b + i + j);
+                    const __m256 v = _mm256_loadu_ps(b + i + len + j);
+                    __m256 s0      = _mm256_add_ps(u, v);
+                    __m256 s1      = _mm256_sub_ps(u, v);
+                    if (is_last) {
+                        s0 = _mm256_mul_ps(s0, v_scale);
+                        s1 = _mm256_mul_ps(s1, v_scale);
+                    }
+                    _mm256_storeu_ps(b + i + j,       s0);
+                    _mm256_storeu_ps(b + i + len + j, s1);
+                }
+            }
+        }
+    }
+}
+#endif
+
+} // namespace
+
+void prism_fwht_forward(const float* src, float* dst, uint32_t k, uint32_t block_size,
+                        const int32_t* signs, uint32_t perm_nk, uint32_t perm_nv) noexcept {
+    if (k == 0) return;
+    // Step 1: Optional GDN tiled -> grouped V-head permutation (for ssm_out.weight when gdn_v_grouped)
+    if (perm_nk > 0 && perm_nv > perm_nk && (perm_nv % perm_nk) == 0 && (k % perm_nv) == 0) {
+        MOKSHA_ASSERT(src != dst, "prism_fwht_forward permutation requires distinct src and dst");
+        const uint32_t hd  = k / perm_nv;
+        const uint32_t rep = perm_nv / perm_nk;
+        for (uint32_t ik = 0; ik < perm_nk; ++ik) {
+            for (uint32_t ir = 0; ir < rep; ++ir) {
+                const float* s = src + static_cast<size_t>(ir * perm_nk + ik) * hd;
+                float*       d = dst + static_cast<size_t>(ik * rep + ir) * hd;
+                std::memcpy(d, s, hd * sizeof(float));
+            }
+        }
+    } else if (src != dst) {
+        std::memcpy(dst, src, k * sizeof(float));
+    }
+
+    // Step 2: Diagonal +/-1 sign flip
+    if (signs) {
+        for (uint32_t i = 0; i < k; ++i) {
+            if (signs[i] < 0) dst[i] = -dst[i];
+        }
+    }
+
+    // Step 3: Normalized block-diagonal Sylvester Walsh-Hadamard transform
+#if defined(__x86_64__) || defined(_M_X64)
+    if (get_optimal_kernels().rmsnorm == &avx2_rmsnorm) {
+        fwht_blocks_inplace_avx2(dst, k, block_size);
+        return;
+    }
+#endif
+    fwht_blocks_inplace_scalar(dst, k, block_size);
+}
+
+void prism_fwht_inverse_inplace(float* vec, uint32_t k, uint32_t block_size,
+                                const int32_t* signs) noexcept {
+    if (k == 0) return;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (get_optimal_kernels().rmsnorm == &avx2_rmsnorm) {
+        fwht_blocks_inplace_avx2(vec, k, block_size);
+    } else {
+        fwht_blocks_inplace_scalar(vec, k, block_size);
+    }
+#else
+    fwht_blocks_inplace_scalar(vec, k, block_size);
+#endif
+    if (signs) {
+        for (uint32_t i = 0; i < k; ++i) {
+            if (signs[i] < 0) vec[i] = -vec[i];
+        }
     }
 }
 

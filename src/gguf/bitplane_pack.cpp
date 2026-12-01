@@ -135,12 +135,22 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     hdr.plane0_bytes = p0_bytes;
     hdr.data_offset  = data_off;
 
-    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+    const auto write_exact = [](const void* buf, size_t elem_sz, size_t cnt, FILE* f) noexcept -> bool {
+        return cnt == 0 || std::fwrite(buf, elem_sz, cnt, f) == cnt;
+    };
 
-    void* scratch = pal::vm_alloc(slot_bytes + align_up(raw_sum, kSectorSize) +
-                                  align_up(n_entries * sizeof(BitplaneEntryDesc), kSectorSize));
+    if (!write_exact(&hdr, sizeof(hdr), 1, fp)) {
+        std::fclose(fp);
+        std::remove(out_bp_path);
+        return false;
+    }
+
+    const size_t scratch_bytes = slot_bytes + align_up(raw_sum, kSectorSize) +
+                                 align_up(n_entries * sizeof(BitplaneEntryDesc), kSectorSize);
+    void* scratch = pal::vm_alloc(scratch_bytes);
     if (!scratch) {
         std::fclose(fp);
+        std::remove(out_bp_path);
         return false;
     }
     auto* raw_buf   = static_cast<uint8_t*>(scratch);
@@ -160,42 +170,58 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
             cur_off += slot_bytes;
         }
     }
-    std::fwrite(descs, sizeof(BitplaneEntryDesc), n_entries, fp);
+    bool io_ok = write_exact(descs, sizeof(BitplaneEntryDesc), n_entries, fp);
 
     // Pad header up to 4096B data_offset
     const size_t cur_pos = sizeof(hdr) + n_entries * sizeof(BitplaneEntryDesc);
-    if (data_off > cur_pos) {
+    if (io_ok && data_off > cur_pos) {
         std::memset(slot_buf, 0, data_off - cur_pos);
-        std::fwrite(slot_buf, 1, data_off - cur_pos, fp);
+        io_ok = write_exact(slot_buf, 1, data_off - cur_pos, fp);
     }
 
-    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+    for (uint32_t l = 0; l < hp.n_layers && io_ok; ++l) {
         if (!hp.layer_is_moe(l)) continue;
-        for (uint32_t e = 0; e < hp.n_experts; ++e) {
+        for (uint32_t e = 0; e < hp.n_experts && io_ok; ++e) {
             uint64_t off_g = 0, off_u = 0, off_d = 0;
             if (packed_3d) {
                 if (has_gate) {
                     std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate_exps.weight", l);
-                    off_g = gguf.find_tensor(name_g)->abs_offset + static_cast<uint64_t>(e) * g_bytes;
+                    const auto* tg = gguf.find_tensor(name_g);
+                    if (!tg) { io_ok = false; break; }
+                    off_g = tg->abs_offset + static_cast<uint64_t>(e) * g_bytes;
                 }
                 std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up_exps.weight", l);
                 std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down_exps.weight", l);
-                off_u = gguf.find_tensor(name_u)->abs_offset + static_cast<uint64_t>(e) * u_bytes;
-                off_d = gguf.find_tensor(name_d)->abs_offset + static_cast<uint64_t>(e) * d_bytes;
+                const auto* tu = gguf.find_tensor(name_u);
+                const auto* td = gguf.find_tensor(name_d);
+                if (!tu || !td) { io_ok = false; break; }
+                off_u = tu->abs_offset + static_cast<uint64_t>(e) * u_bytes;
+                off_d = td->abs_offset + static_cast<uint64_t>(e) * d_bytes;
             } else {
                 if (has_gate) {
                     std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate.%u.weight", l, e);
-                    off_g = gguf.find_tensor(name_g)->abs_offset;
+                    const auto* tg = gguf.find_tensor(name_g);
+                    if (!tg) { io_ok = false; break; }
+                    off_g = tg->abs_offset;
                 }
                 std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up.%u.weight", l, e);
                 std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down.%u.weight", l, e);
-                off_u = gguf.find_tensor(name_u)->abs_offset;
-                off_d = gguf.find_tensor(name_d)->abs_offset;
+                const auto* tu = gguf.find_tensor(name_u);
+                const auto* td = gguf.find_tensor(name_d);
+                if (!tu || !td) { io_ok = false; break; }
+                off_u = tu->abs_offset;
+                off_d = td->abs_offset;
             }
 
-            if (g_bytes > 0) (void)pal::file_pread_sync(&gguf.file(), raw_buf, g_bytes, off_g, false);
-            (void)pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes, u_bytes, off_u, false);
-            (void)pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes + u_bytes, d_bytes, off_d, false);
+            if (g_bytes > 0 && !pal::file_pread_sync(&gguf.file(), raw_buf, g_bytes, off_g, false)) {
+                io_ok = false;
+                break;
+            }
+            if (!pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes, u_bytes, off_u, false) ||
+                !pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes + u_bytes, d_bytes, off_d, false)) {
+                io_ok = false;
+                break;
+            }
 
             std::memset(slot_buf, 0, slot_bytes);
             if (can_bitplane) {
@@ -204,13 +230,17 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
             } else {
                 std::memcpy(slot_buf, raw_buf, raw_sum);
             }
-            std::fwrite(slot_buf, 1, slot_bytes, fp);
+            io_ok = write_exact(slot_buf, 1, slot_bytes, fp);
         }
     }
 
-    pal::vm_free(scratch, slot_bytes + align_up(raw_sum, kSectorSize) +
-                              align_up(n_entries * sizeof(BitplaneEntryDesc), kSectorSize));
-    std::fclose(fp);
+    pal::vm_free(scratch, scratch_bytes);
+    if (io_ok && std::fflush(fp) != 0) io_ok = false;
+    if (std::fclose(fp) != 0) io_ok = false;
+    if (!io_ok) {
+        std::remove(out_bp_path);
+        return false;
+    }
     return true;
 }
 

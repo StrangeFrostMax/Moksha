@@ -35,7 +35,9 @@ enum class ArchFamily : uint8_t {
     GPT_OSS         = 14, // GPT-OSS 20B / 120B (SWA + Clamped SwiGLU MoE)
     NEMOTRON_H      = 15, // Nemotron-H Hybrid SSM/GDN + ReLU2 MoE
     GEMMA3_4        = 16, // Gemma 2 / 3 / 4 (Interleaved SWA + Global RoPE + GeGLU)
-    INTELLIGENT_MOE = 17  // Step-3.5-Flash, Dots.llm1, Hunyuan-MoE, Ernie-4.5-MoE, MiMo-MoE, OLMoE, Granite-MoE
+    INTELLIGENT_MOE = 17, // Step-3.5-Flash, Dots.llm1, Hunyuan-MoE, Ernie-4.5-MoE, MiMo-MoE, OLMoE, Granite-MoE
+    QWEN35          = 18, // Qwen 3.5 Dense Hybrid (3:1 Gated DeltaNet + Full Attention + Bonsai Hadamard + NextN MTP)
+    QWEN35_MOE      = 19  // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
 };
 
 enum class LayerAttnKind : uint8_t {
@@ -50,6 +52,31 @@ struct LayerSpec {
     bool          is_moe         = false;
     bool          use_rope       = true; // False on GDN layers and Llama-4 iRoPE global NoPE layers
     uint32_t      sliding_window = 0;    // 0 = full causal attention
+};
+
+// PrismML Bonsai online Sylvester Walsh-Hadamard rotation metadata (v1 / v2)
+struct PrismHadamardSpec {
+    static constexpr uint32_t kMaxSignWidths = 16;
+
+    bool               enabled                 = false;
+    uint32_t           version                 = 0;     // 1 or 2
+    bool               tied_output             = false; // true iff version == 2
+    uint32_t           block_size              = 0;     // Power-of-2 Sylvester block width (e.g. 128, 256, 512)
+    bool               explicit_signs          = false; // false = "identity", true = "explicit"
+    bool               gdn_v_grouped           = false; // Permute tiled -> grouped V heads before ssm_out FWHT
+    uint32_t           n_sign_widths           = 0;
+    uint32_t           sign_widths[kMaxSignWidths]{};
+    const int32_t*     sign_ptrs[kMaxSignWidths]{};     // Points into immutable GGUF header sign_values array
+    const GgufKvEntry* weight_names_kv         = nullptr;
+    const GgufKvEntry* inverse_weight_names_kv = nullptr;
+
+    const int32_t* find_signs(uint32_t width) const noexcept {
+        if (!enabled || !explicit_signs) return nullptr;
+        for (uint32_t i = 0; i < n_sign_widths; ++i) {
+            if (sign_widths[i] == width) return sign_ptrs[i];
+        }
+        return nullptr;
+    }
 };
 
 struct ModelHParams {
@@ -76,9 +103,15 @@ struct ModelHParams {
     uint32_t   qk_nope_head_dim    = 0; // e.g. 128
     uint32_t   qk_rope_head_dim    = 0; // e.g. 64
 
-    // Gated DeltaNet (Qwen 3.8 Flash / Qwen3-Next / Qwen3.5-MoE / MiniMax)
+    // Gated DeltaNet (Qwen 3.8 Flash / Qwen 3.5 / Qwen3-Next / MiniMax)
     uint32_t   gdn_layer_stride    = 0; // e.g. 4 => 3 GDN layers + 1 Full Attention layer (0 = none)
     uint32_t   gdn_conv_kernel     = 4; // Causal short conv1d width (default 4)
+    uint32_t   ssm_d_inner         = 0; // <arch>.ssm.inner_size
+    uint32_t   ssm_d_state         = 0; // <arch>.ssm.state_size
+    uint32_t   ssm_dt_rank         = 0; // <arch>.ssm.time_step_rank (V-head count in Qwen 3.5 / Qwen3-Next)
+    uint32_t   ssm_n_group         = 0; // <arch>.ssm.group_count (QK-head count in Qwen 3.5 / Qwen3-Next)
+    bool       gdn_tiled_kv_heads  = false; // true on Qwen 3.5 / Qwen 3.5 MoE: kv_h = v_h % n_k
+    uint32_t   nextn_predict_layers = 0;    // Native Qwen 3.5 / DeepSeek NextN MTP block count
 
     // MoE geometry & next-gen intelligent routing
     uint32_t   n_experts           = 0; // Real routed experts per MoE layer (0 for dense)
@@ -98,6 +131,7 @@ struct ModelHParams {
     uint32_t   no_rope_stride      = 0; // Llama-4 iRoPE: every Nth layer skips RoPE (NoPE)
     float      rms_eps             = 1e-5f;
     float      rope_freq_base      = 10000.0f;
+    float      rope_freq_scale     = 1.0f;
     float      router_weight_scale = 1.0f;
     float      swiglu_limit        = 7.0f;
     bool       router_norm_topk    = true;
@@ -108,6 +142,7 @@ struct ModelHParams {
     bool       has_mtp_head        = false;
     ActKind    act_kind            = ActKind::SWIGLU;
     RouterFunc router_func         = RouterFunc::SOFTMAX;
+    PrismHadamardSpec hadamard{};
 
     LayerSpec  layers[kMaxLayers]{};
 
@@ -122,6 +157,13 @@ struct ModelHParams {
         return (l < n_layers) && (layers[l].attn_kind == LayerAttnKind::MLA_ATTENTION);
     }
     uint32_t eff_v_head_dim() const noexcept { return v_head_dim ? v_head_dim : head_dim; }
+    uint32_t gdn_n_k_heads() const noexcept { return ssm_n_group ? ssm_n_group : n_kv_heads; }
+    uint32_t gdn_n_v_heads() const noexcept { return ssm_dt_rank ? ssm_dt_rank : n_heads; }
+    uint32_t gdn_k_head_dim() const noexcept { return ssm_d_state ? ssm_d_state : head_dim; }
+    uint32_t gdn_v_head_dim() const noexcept {
+        if (ssm_d_inner && ssm_dt_rank) return ssm_d_inner / ssm_dt_rank;
+        return ssm_d_state ? ssm_d_state : eff_v_head_dim();
+    }
 };
 
 bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept;

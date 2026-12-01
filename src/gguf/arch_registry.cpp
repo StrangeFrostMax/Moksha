@@ -76,8 +76,21 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->has_qk_norm      = true;
         out_hp->gdn_layer_stride = 4; // 3 Gated DeltaNet layers : 1 Full Attention layer
         out_hp->rope_freq_base   = 1000000.0f;
-    } else if (str_eq(arch, "qwen3next") || str_eq(arch, "qwen3_5_moe") || str_eq(arch, "qwen35moe") ||
-               str_eq(arch, "qwen3_5")) {
+    } else if (str_eq(arch, "qwen35") || str_eq(arch, "qwen3_5")) {
+        out_hp->family             = ArchFamily::QWEN35;
+        out_hp->rope_neox          = true;
+        out_hp->has_qk_norm        = true;
+        out_hp->gdn_layer_stride   = 4;
+        out_hp->gdn_tiled_kv_heads = true;
+        out_hp->rope_freq_base     = 1000000.0f;
+    } else if (str_eq(arch, "qwen35moe") || str_eq(arch, "qwen3_5_moe")) {
+        out_hp->family             = ArchFamily::QWEN35_MOE;
+        out_hp->rope_neox          = true;
+        out_hp->has_qk_norm        = true;
+        out_hp->gdn_layer_stride   = 4;
+        out_hp->gdn_tiled_kv_heads = true;
+        out_hp->rope_freq_base     = 1000000.0f;
+    } else if (str_eq(arch, "qwen3next")) {
         out_hp->family           = ArchFamily::QWEN3_NEXT;
         out_hp->rope_neox        = true;
         out_hp->has_qk_norm      = true;
@@ -221,10 +234,25 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     make_key(key, sizeof(key), arch, "feed_forward_length");
     out_hp->n_ff = get_u32_or(gguf, key, out_hp->d_model * 4);
 
-    // Gated DeltaNet parameters
+    // Gated DeltaNet / SSM parameters
     make_key(key, sizeof(key), arch, "ssm.conv_kernel");
     out_hp->gdn_conv_kernel = get_u32_or(gguf, key, 4);
     if (out_hp->gdn_conv_kernel < 2 || out_hp->gdn_conv_kernel > 8) out_hp->gdn_conv_kernel = 4;
+
+    make_key(key, sizeof(key), arch, "ssm.inner_size");
+    out_hp->ssm_d_inner = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "ssm.state_size");
+    out_hp->ssm_d_state = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "ssm.time_step_rank");
+    out_hp->ssm_dt_rank = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "ssm.group_count");
+    out_hp->ssm_n_group = get_u32_or(gguf, key, 0);
+
+    make_key(key, sizeof(key), arch, "nextn_predict_layers");
+    out_hp->nextn_predict_layers = get_u32_or(gguf, key, 0);
 
     make_key(key, sizeof(key), arch, "full_attention_interval");
     out_hp->gdn_layer_stride = get_u32_or(gguf, key, out_hp->gdn_layer_stride);
@@ -316,6 +344,17 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     make_key(key, sizeof(key), arch, "rope.freq_base");
     out_hp->rope_freq_base = get_f32_or(gguf, key, out_hp->rope_freq_base);
 
+    make_key(key, sizeof(key), arch, "rope.scaling.factor");
+    float rope_factor = 0.0f;
+    if (gguf.get_f32(key, &rope_factor) && rope_factor > 0.0f) {
+        out_hp->rope_freq_scale = 1.0f / rope_factor;
+    }
+    make_key(key, sizeof(key), arch, "rope.freq_scale");
+    float rope_fscale = 0.0f;
+    if (gguf.get_f32(key, &rope_fscale) && rope_fscale > 0.0f) {
+        out_hp->rope_freq_scale = rope_fscale;
+    }
+
     make_key(key, sizeof(key), arch, "attention.sliding_window");
     out_hp->swa_window = get_u32_or(gguf, key, out_hp->swa_window);
 
@@ -355,9 +394,93 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     if (out_hp->n_vocab == 0) return false;
 
     out_hp->tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
-    out_hp->has_mtp_head        = (gguf.find_tensor("mtp.proj.weight") != nullptr ||
-                                   gguf.find_tensor("mtp_proj.weight") != nullptr ||
-                                   gguf.find_tensor("mtp.0.eh_proj.weight") != nullptr);
+
+    char nextn_name[96];
+    std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.eh_proj.weight", out_hp->n_layers);
+    if (gguf.find_tensor(nextn_name) != nullptr && out_hp->nextn_predict_layers == 0) {
+        out_hp->nextn_predict_layers = 1;
+    }
+    out_hp->has_mtp_head = (out_hp->nextn_predict_layers > 0 ||
+                            gguf.find_tensor("mtp.proj.weight") != nullptr ||
+                            gguf.find_tensor("mtp_proj.weight") != nullptr ||
+                            gguf.find_tensor("mtp.0.eh_proj.weight") != nullptr);
+
+    // ------------------------------------------------------------------------
+    // PrismML Bonsai Walsh-Hadamard Metadata (v1 / v2)
+    // ------------------------------------------------------------------------
+    uint32_t had_ver = 0;
+    if (gguf.get_u32("prism.hadamard.version", &had_ver)) {
+        if (had_ver != 1 && had_ver != 2) return false;
+        PrismHadamardSpec& hs = out_hp->hadamard;
+        hs.enabled     = true;
+        hs.version     = had_ver;
+        hs.tied_output = get_bool_or(gguf, "prism.hadamard.tied_output", false);
+        if ((hs.version == 2) != hs.tied_output) return false;
+        if (hs.tied_output) {
+            out_hp->tie_word_embeddings = true;
+        }
+
+        if (!gguf.get_u32("prism.hadamard.block_size", &hs.block_size) ||
+            hs.block_size == 0 || (hs.block_size & (hs.block_size - 1)) != 0) {
+            return false;
+        }
+
+        GgufStrView tr_sv{}, ax_sv{}, sm_sv{};
+        if (!gguf.get_str("prism.hadamard.transform", &tr_sv) || !tr_sv.ptr ||
+            tr_sv.len != 35 || std::memcmp(tr_sv.ptr, "normalized-sylvester-walsh-hadamard", 35) != 0) {
+            return false;
+        }
+        if (!gguf.get_str("prism.hadamard.axis", &ax_sv) || !ax_sv.ptr ||
+            ax_sv.len != 20 || std::memcmp(ax_sv.ptr, "input-last-dimension", 20) != 0) {
+            return false;
+        }
+        if (!gguf.get_str("prism.hadamard.sign_mode", &sm_sv) || !sm_sv.ptr) {
+            return false;
+        }
+        if (sm_sv.len == 8 && std::memcmp(sm_sv.ptr, "identity", 8) == 0) {
+            hs.explicit_signs = false;
+        } else if (sm_sv.len == 8 && std::memcmp(sm_sv.ptr, "explicit", 8) == 0) {
+            hs.explicit_signs = true;
+            const int32_t* widths = nullptr;
+            const int32_t* vals   = nullptr;
+            uint64_t n_w = 0, n_v = 0;
+            if (!gguf.get_arr_i32("prism.hadamard.sign_widths", &widths, &n_w) ||
+                !gguf.get_arr_i32("prism.hadamard.sign_values", &vals, &n_v) ||
+                n_w == 0 || n_w > PrismHadamardSpec::kMaxSignWidths) {
+                return false;
+            }
+            uint64_t off = 0;
+            for (uint64_t i = 0; i < n_w; ++i) {
+                if (widths[i] <= 0) return false;
+                const uint32_t w = static_cast<uint32_t>(widths[i]);
+                if ((w % hs.block_size) != 0 || off + w > n_v) return false;
+                for (uint32_t j = 0; j < w; ++j) {
+                    const int32_t sv = vals[off + j];
+                    if (sv != 1 && sv != -1) return false;
+                }
+                hs.sign_widths[i] = w;
+                hs.sign_ptrs[i]   = vals + off;
+                off += w;
+            }
+            if (off != n_v) return false;
+            hs.n_sign_widths = static_cast<uint32_t>(n_w);
+        } else {
+            return false;
+        }
+
+        hs.gdn_v_grouped = get_bool_or(gguf, "prism.hadamard.gdn_v_grouped", false);
+        hs.weight_names_kv = gguf.find_kv("prism.hadamard.weight_names");
+        if (!hs.weight_names_kv || hs.weight_names_kv->type != GgufValType::ARRAY ||
+            hs.weight_names_kv->arr_elem_type != GgufValType::STRING) {
+            return false;
+        }
+        hs.inverse_weight_names_kv = gguf.find_kv("prism.hadamard.inverse_weight_names");
+        if (hs.inverse_weight_names_kv &&
+            (hs.inverse_weight_names_kv->type != GgufValType::ARRAY ||
+             hs.inverse_weight_names_kv->arr_elem_type != GgufValType::STRING)) {
+            return false;
+        }
+    }
 
     // Build exact per-layer schedule (GDN, MLA, iRoPE, SWA, Leading Dense + MoE)
     for (uint32_t l = 0; l < out_hp->n_layers; ++l) {

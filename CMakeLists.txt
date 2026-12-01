@@ -122,6 +122,7 @@ foreach(t
     test_gateB_determinism
     test_gateC_modern_moes
     test_gateD_phase2_tasks
+    test_gateE_prism_qwen35
     test_kv_mrr
 )
     add_executable(${t} tests/${t}.cpp)

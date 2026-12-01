@@ -25,7 +25,7 @@ jobs:
           echo "Detected AVX-512 / AMX instructions: ${ZMM_CNT}"
           test "${ZMM_CNT}" -eq 0
 
-      - name: Run Gate 0, Gate A, Gate B, Gate C, Gate D & KV MRR Suites
+      - name: Run Gate 0, Gate A, Gate B, Gate C, Gate D, Gate E & KV MRR Suites
         run: make check
 
       - name: Run Roofline & Dual-Regime MoE Benchmark Smoke Test
