@@ -269,7 +269,7 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                     const __m256i w4 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), low_mask),
                                                        _mm256_and_si256(_mm256_srli_epi16(qhv, 2), mask_hi2));
 
-                    auto dot_16x2 = [&](__m256i wu6, const int8_t* xp, int s_lo, int s_hi, int b_lo, int b_hi) __attribute__((target("avx2,fma,f16c"))) -> int32_t {
+                    auto dot_16x2 = [&](__m256i wu6, const int8_t* xp, int s_lo, int s_hi, int b_lo, int b_hi) MOKSHA_TARGET_AVX2 -> int32_t {
                         const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp));
                         const __m256i p32 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), wu6, xv);
                         const __m128i plo = _mm256_castsi256_si128(p32);

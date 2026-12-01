@@ -5,14 +5,17 @@ namespace moksha {
 
 bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const ExpertIndex& index,
                          moksha_io_regime_t regime, float slot_fraction, uint32_t io_threads,
-                         StaticArena& arena) noexcept {
+                         StaticArena& arena, float bitplane_tail_threshold) noexcept {
     shutdown();
     if (!hp.is_moe()) return true;
 
-    gguf_           = &gguf;
-    index_          = &index;
-    n_layers_       = hp.n_layers;
-    n_experts_      = hp.n_experts;
+    gguf_            = &gguf;
+    index_           = &index;
+    n_layers_        = hp.n_layers;
+    n_experts_       = hp.n_experts;
+    bp_tail_thresh_  = bitplane_tail_threshold;
+    plane0_reads_    = 0;
+    plane1_upgrades_ = 0;
     slot_bytes_     = index.slot_bytes();
     if (index.has_sidecar() && index.sidecar_slot_bytes() > slot_bytes_) {
         slot_bytes_ = index.sidecar_slot_bytes();
@@ -125,8 +128,9 @@ void PhysicalStore::shutdown() noexcept {
 }
 
 void PhysicalStore::unpack_sidecar_slot_if_needed(uint16_t s) noexcept {
-    if (!index_ || !index_->has_sidecar() || (slots_[s].flags & 4u) == 0) return;
-    slots_[s].flags &= ~4u;
+    if (!index_ || !index_->has_sidecar() || (slots_[s].flags & (4u | 8u)) == 0) return;
+    const bool p0_only = (slots_[s].flags & 8u) != 0;
+    slots_[s].flags &= ~(4u | 8u);
 
     uint8_t* slot = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
     const ExpertEntry& ent = index_->entry(slots_[s].layer, slots_[s].expert_id);
@@ -136,16 +140,59 @@ void PhysicalStore::unpack_sidecar_slot_if_needed(uint16_t s) noexcept {
     const size_t raw_sum = g_bytes + u_bytes + d_bytes;
 
     if (index_->sidecar_is_two_plane()) {
-        // Reconstruct bit-exact Q4_0 blocks from Plane0 + Plane1 into bp_scratch_, then place into canonical regions!
-        reconstruct_q4_0_from_bitplanes(slot, slot + index_->sidecar_plane0_bytes(),
-                                        reinterpret_cast<block_q4_0*>(bp_scratch_), raw_sum / 18);
+        const uint8_t* p1 = p0_only ? nullptr : (slot + index_->sidecar_plane0_bytes());
+        reconstruct_q4_0_from_bitplanes(slot, p1, reinterpret_cast<block_q4_0*>(bp_scratch_),
+                                        raw_sum / 18);
+        if (p0_only) slots_[s].flags |= 16u;
+        else slots_[s].flags &= ~16u;
     } else {
         std::memcpy(bp_scratch_, slot, raw_sum);
+        slots_[s].flags &= ~16u;
     }
 
     if (g_bytes > 0) std::memcpy(slot + index_->region_offset(0), bp_scratch_, g_bytes);
     std::memcpy(slot + index_->region_offset(1), bp_scratch_ + g_bytes, u_bytes);
     std::memcpy(slot + index_->region_offset(2), bp_scratch_ + g_bytes + u_bytes, d_bytes);
+}
+
+void PhysicalStore::upgrade_slot_plane1_sync(uint16_t s, uint64_t* io_cold_bytes,
+                                             double* io_stall_ms) noexcept {
+    if (!index_ || !index_->has_sidecar() || !index_->sidecar_is_two_plane() ||
+        (slots_[s].flags & 16u) == 0) {
+        return;
+    }
+
+    const ExpertEntry& ent = index_->entry(slots_[s].layer, slots_[s].expert_id);
+    const size_t p0_bytes  = index_->sidecar_plane0_bytes();
+    const size_t p1_bytes  = index_->sidecar_slot_bytes() - p0_bytes;
+    if (p1_bytes == 0) {
+        slots_[s].flags &= ~16u;
+        return;
+    }
+
+    const uint64_t t0 = pal::monotonic_ns();
+    (void)pal::file_pread_sync(&index_->sidecar_file(), bp_scratch_, p1_bytes,
+                               ent.bp_offset + p0_bytes, false);
+    const uint64_t t1 = pal::monotonic_ns();
+    if (io_stall_ms) (*io_stall_ms) += static_cast<double>(t1 - t0) * 1e-6;
+    if (io_cold_bytes) (*io_cold_bytes) += p1_bytes;
+
+    uint8_t* slot        = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
+    const size_t g_blks  = ent.slices[0].byte_len / 18;
+    const size_t u_blks  = ent.slices[1].byte_len / 18;
+    const size_t d_blks  = ent.slices[2].byte_len / 18;
+
+    const uint8_t* p1_cur = bp_scratch_;
+    if (g_blks > 0) {
+        upgrade_q4_0_with_plane1(p1_cur, reinterpret_cast<block_q4_0*>(slot + index_->region_offset(0)), g_blks);
+        p1_cur += g_blks * 8;
+    }
+    upgrade_q4_0_with_plane1(p1_cur, reinterpret_cast<block_q4_0*>(slot + index_->region_offset(1)), u_blks);
+    p1_cur += u_blks * 8;
+    upgrade_q4_0_with_plane1(p1_cur, reinterpret_cast<block_q4_0*>(slot + index_->region_offset(2)), d_blks);
+
+    slots_[s].flags &= ~16u;
+    plane1_upgrades_++;
 }
 
 void PhysicalStore::evict_slot(uint16_t s) noexcept {
@@ -159,7 +206,7 @@ void PhysicalStore::evict_slot(uint16_t s) noexcept {
     m.layer      = 0xFFFFu;
     m.expert_id  = 0xFFFFu;
     m.freq_count = 0;
-    m.flags &= ~(1u | 4u);
+    m.flags &= ~(1u | 4u | 8u | 16u);
     if (m.state != SlotState::DISCARDED) {
         m.state = SlotState::FREE;
     }
@@ -303,7 +350,8 @@ void PhysicalStore::prefetch_experts_async(uint32_t layer, const uint32_t* exper
 void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t count,
                                           bool policy_votes, ExpertPtrs* out_ptrs,
                                           uint64_t* io_hits, uint64_t* io_misses,
-                                          uint64_t* io_cold_bytes, double* io_stall_ms) noexcept {
+                                          uint64_t* io_cold_bytes, double* io_stall_ms,
+                                          const float* expert_weights) noexcept {
     if (count == 0) return;
 
     if (zero_copy_) {
@@ -388,10 +436,15 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         need_wait             = true;
 
         if (index_->has_sidecar()) {
-            const size_t sb = index_->sidecar_slot_bytes();
+            const bool allow_p0_only =
+                index_->sidecar_is_two_plane() && (bp_tail_thresh_ > 0.0f) &&
+                expert_weights != nullptr && (expert_weights[i] < bp_tail_thresh_);
+            const size_t sb = allow_p0_only ? index_->sidecar_plane0_bytes()
+                                            : index_->sidecar_slot_bytes();
+            if (allow_p0_only) plane0_reads_++;
             if (io_cold_bytes) (*io_cold_bytes) += sb;
             slots_[s].pending_reads = 1;
-            slots_[s].flags |= 4u;
+            slots_[s].flags |= allow_p0_only ? 8u : 4u;
             if (n_miss_reqs < 96) {
                 miss_reqs[n_miss_reqs++] = {dst, ent.bp_offset, sb, static_cast<uint64_t>(s)};
             } else {
@@ -448,6 +501,14 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
 
     for (uint32_t i = 0; i < count; ++i) {
         const uint16_t s = assigned_slots[i];
+        // Demand Plane-1 LSB upgrade if a Plane-0-only cached slot is now used as a primary expert!
+        if ((slots_[s].flags & 16u) != 0) {
+            const bool need_full = (bp_tail_thresh_ <= 0.0f) || (expert_weights == nullptr) ||
+                                   (expert_weights[i] >= bp_tail_thresh_);
+            if (need_full) {
+                upgrade_slot_plane1_sync(s, io_cold_bytes, io_stall_ms);
+            }
+        }
         const uint8_t* base = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
         const ExpertEntry& ent        = index_->entry(layer, expert_ids[i]);
         out_ptrs[i].gate              = ent.slices[0].byte_len ? (base + index_->region_offset(0)) : nullptr;

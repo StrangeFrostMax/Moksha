@@ -5,7 +5,9 @@
 
 namespace moksha {
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+#define MOKSHA_TARGET_I8MM __attribute__((target("+dotprod+i8mm")))
+#elif defined(__GNUC__)
 #define MOKSHA_TARGET_I8MM __attribute__((target("arch=armv8.2-a+dotprod+i8mm")))
 #else
 #define MOKSHA_TARGET_I8MM

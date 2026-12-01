@@ -15,7 +15,6 @@ namespace {
 
 using PFN_vkVoidFunction = void (*)();
 using VkInstance         = void*;
-using VkPhysicalDevice   = void*;
 using VkResult           = int32_t;
 
 struct VkApplicationInfo {
@@ -107,6 +106,7 @@ bool init_vulkan_uma(VulkanUmaContext* ctx, void* host_arena_base, size_t host_a
 
 void shutdown_vulkan_uma(VulkanUmaContext* ctx) noexcept {
     if (!ctx) return;
+    destroy_vulkan_uma_pipeline(ctx);
     if (ctx->instance && ctx->destroy_inst_fn) {
         auto destroy_fn = reinterpret_cast<PFN_vkDestroyInstance>(ctx->destroy_inst_fn);
         destroy_fn(ctx->instance, nullptr);
@@ -125,6 +125,7 @@ void shutdown_vulkan_uma(VulkanUmaContext* ctx) noexcept {
     ctx->available              = false;
     ctx->unified_memory         = false;
     ctx->external_host_mem      = false;
+    ctx->pipeline_ready         = false;
     ctx->compute_queue_family   = 0xFFFFFFFFu;
     ctx->crossover_batch_n_star = 0xFFFFFFFFu;
 }

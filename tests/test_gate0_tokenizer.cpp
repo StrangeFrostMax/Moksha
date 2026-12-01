@@ -5,7 +5,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <unistd.h>
 
 #define CHECK(cond, msg)                                                                           \
     do {                                                                                           \
@@ -18,9 +17,12 @@
 int main() {
     std::printf("=== [Gate F0 / Gate 0 / Gate M0] Hardware Floor, Tokenizer, Sampler & Sidecar ===\n");
 
-    const char* gguf_path = "/tmp/moksha_gate0_test.gguf";
-    const char* bad_path  = "/tmp/moksha_corrupt_test.gguf";
-    const char* bp_path   = "/tmp/moksha_gate0_test.moksha.bp";
+    const std::string gguf_s = moksha::test::temp_file_path("moksha_gate0_test.gguf");
+    const std::string bad_s  = moksha::test::temp_file_path("moksha_corrupt_test.gguf");
+    const std::string bp_s   = moksha::test::temp_file_path("moksha_gate0_test.moksha.bp");
+    const char* gguf_path = gguf_s.c_str();
+    const char* bad_path  = bad_s.c_str();
+    const char* bp_path   = bp_s.c_str();
 
     moksha::test::SynthModelSpec spec{};
     spec.n_layers    = 2;
@@ -39,7 +41,7 @@ int main() {
         moksha_context_t* bad_ctx = nullptr;
         moksha_status_t st = moksha_open(bad_path, nullptr, &bad_ctx);
         CHECK(st == MOKSHA_ERR_BAD_GGUF && bad_ctx == nullptr, "Corrupt GGUF must return MOKSHA_ERR_BAD_GGUF");
-        ::unlink(bad_path);
+        (void)std::remove(bad_path);
         std::printf("  [PASS] Gate M0: Corrupt/truncated GGUF rejected cleanly (%s)\n",
                     moksha_status_string(st));
     }
@@ -156,11 +158,11 @@ int main() {
         CHECK(std::memcmp(orig, recon_full, sizeof(orig)) == 0,
               "Plane0 + Plane1 must reconstruct Q4_0 bit-identically!");
         CHECK(recon_msb[0].d == orig[0].d, "Plane0 MSB-only reconstruction scale mismatch");
-        ::unlink(bp_path);
+        (void)std::remove(bp_path);
         std::printf("  [PASS] Gate M0: .moksha.bp sidecar transcode + Plane0/Plane1 Q4_0 reconstruction exact\n");
     }
 
-    ::unlink(gguf_path);
+    (void)std::remove(gguf_path);
     std::printf("=== ALL GATE F0 / GATE 0 / GATE M0 TESTS PASSED ===\n");
     return 0;
 }

@@ -73,6 +73,8 @@ Moksha/
     ├── test_gate0_tokenizer.cpp     # Tokenizer round-trip & edge-case suite
     ├── test_gateA_kernels.cpp       # Scalar vs AVX-VNNI / AVX2-LUT / NEON numerical parity
     ├── test_gateB_determinism.cpp   # Paged (25% / 50% slots, async I/O) vs Resident bit-exact logit test
+    ├── test_gateC_modern_moes.cpp   # Modern MoE families (Qwen 3.8 Flash GDN, DeepSeek V4 MLA, FLINT, Llama-4)
+    ├── test_gateD_phase2_tasks.cpp  # SPIR-V 1.3 UMA, Adaptive Bitplane P0/P1, Sub-Linear KVFetch & CI Gates
     └── test_kv_mrr.cpp              # SWA ring + MRR INT4 demotion + KVFetch verbatim recall test
 ```
 
@@ -108,6 +110,7 @@ Moksha/
   - **Token-Pipeline Async Overlap** for batch=1 decode + canonical ascending-`expert_id` reduction (`INV-7`).
 - Implement `src/tokenizer/` (GGUF BPE / SentencePiece / byte-fallback + deterministic sampler) and `tools/moksha_cli.cpp` + `tools/moksha_bench.cpp`.
 
-### Phase 5 — UMA Zero-Copy Vulkan 1.3 Backend & Prefix-Bitplane Transcoder
-- Implement `src/kernels/vulkan/` dynamic loader (`dlopen`/`LoadLibrary`, zero build-time Vulkan SDK requirement) + `VK_EXT_external_memory_host` zero-copy binding over `P`-arena + empirical `COPE` CPU-vs-iGPU crossover calibration.
-- Implement `tools/moksha_pack.cpp` optional `.moksha.bp` 2-bit MSB + 2-bit LSB sidecar transcoder for emergency low-bandwidth cold-miss streaming.
+### Phase 5 — UMA Zero-Copy Vulkan 1.3 Backend, Adaptive Prefix-Bitplane Streaming & CI Matrix
+- Implement `src/kernels/vulkan/` dynamic loader (`dlopen`/`LoadLibrary`, zero build-time Vulkan SDK requirement) + pre-assembled SPIR-V 1.3 subgroup compute GEMM (`vk_spirv_gemm.h`) + `VK_EXT_external_memory_host` zero-copy binding over `StaticArena` + empirical `COPE` CPU-vs-iGPU crossover calibration.
+- Implement `tools/moksha_pack.cpp` `.moksha.bp` 2-bit MSB + 2-bit LSB sidecar transcoder (supporting both 3-matrix SwiGLU and 2-matrix gate-less `ReLU²` MoEs) + adaptive cold-tail Plane-0 streaming and on-demand Plane-1 LSB upgrade (`bitplane_tail_threshold`).
+- Implement sub-linear 64-bit POPCNT `KVFetch` sparse long-context recall (`kv_sparse_top_m`), multi-platform GitHub Actions CI matrix (`.github/workflows/ci.yml`), and `scripts/run_real_gguf_gates.sh`.

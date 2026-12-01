@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <unistd.h>
 #include <vector>
 
 #define CHECK(cond, msg)                                                                           \
@@ -149,7 +148,8 @@ int main() {
 
     // Verify ARD v0.2 Track A (Lossless Exact-Zero Superblock Skip) & Track B (Frobenius Certificate)!
     {
-        const char* relu_gguf = "/tmp/moksha_ard_test.gguf";
+        const std::string relu_s = moksha::test::temp_file_path("moksha_ard_test.gguf");
+        const char* relu_gguf = relu_s.c_str();
         moksha::test::SynthModelSpec spec{};
         spec.arch        = "llama";
         spec.n_layers    = 2;
@@ -197,7 +197,7 @@ int main() {
         CHECK(run_mode(MOKSHA_ARD_STATEFUL_UCB, 0.05f, logits_ucb.data(), &st_ucb), "ARD_STATEFUL_UCB failed");
         CHECK(sizeof(moksha::ArdRegionEntry) == 8, "ArdRegionEntry size != 8B");
 
-        ::unlink(relu_gguf);
+        (void)std::remove(relu_gguf);
         std::printf("  [PASS] Gate A + ARD v0.2: Track A skipped %llu/%llu panels with 0-BYTE DIFF; "
                     "Track B cosine=%.6f\n",
                     static_cast<unsigned long long>(st_exact.ard_panels_omitted),

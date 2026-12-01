@@ -12,6 +12,9 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 
 namespace moksha {
@@ -34,10 +37,19 @@ bool ThreadPool::init(uint32_t num_threads, const int32_t* cpu_affinity_ids) noe
         args_[i].pool       = this;
         args_[i].thread_idx = i;
         args_[i].cpu_id     = cpu_affinity_ids ? cpu_affinity_ids[i] : -1;
+#if defined(_WIN32)
+        HANDLE h = CreateThread(nullptr, 0, &ThreadPool::worker_entry_win, &args_[i], 0, nullptr);
+        if (!h) {
+            num_threads_ = i;
+            break;
+        }
+        threads_[i] = reinterpret_cast<void*>(h);
+#else
         if (pthread_create(&threads_[i], nullptr, &ThreadPool::worker_entry, &args_[i]) != 0) {
             num_threads_ = i;
             break;
         }
+#endif
     }
     running_ = true;
     return true;
@@ -50,13 +62,31 @@ void ThreadPool::shutdown() noexcept {
         generation_.fetch_add(1, std::memory_order_acq_rel);
         pal::futex_wake_all(reinterpret_cast<volatile uint32_t*>(&generation_));
         for (uint32_t i = 1; i < num_threads_; ++i) {
+#if defined(_WIN32)
+            if (threads_[i]) {
+                WaitForSingleObject(reinterpret_cast<HANDLE>(threads_[i]), INFINITE);
+                CloseHandle(reinterpret_cast<HANDLE>(threads_[i]));
+                threads_[i] = nullptr;
+            }
+#else
             pthread_join(threads_[i], nullptr);
+#endif
         }
     }
     running_     = false;
     num_threads_ = 1;
 }
 
+#if defined(_WIN32)
+unsigned long __stdcall ThreadPool::worker_entry_win(void* raw) noexcept {
+    auto* arg = static_cast<WorkerArg*>(raw);
+    if (arg->cpu_id >= 0 && arg->cpu_id < 64) {
+        (void)SetThreadAffinityMask(GetCurrentThread(), 1ULL << arg->cpu_id);
+    }
+    arg->pool->worker_loop(arg->thread_idx);
+    return 0;
+}
+#else
 void* ThreadPool::worker_entry(void* raw) noexcept {
     auto* arg = static_cast<WorkerArg*>(raw);
 #if defined(__linux__) || defined(__ANDROID__)
@@ -74,6 +104,7 @@ void* ThreadPool::worker_entry(void* raw) noexcept {
     arg->pool->worker_loop(arg->thread_idx);
     return nullptr;
 }
+#endif
 
 void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
     uint32_t seen_gen = 0;

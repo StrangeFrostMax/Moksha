@@ -23,10 +23,11 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
     if (!fp_) return;
     std::fprintf(
         fp_,
-        "{\"event\":\"moksha_open\",\"arch\":\"%s\",\"avx2\":%s,\"avx_vnni\":%s,"
+        "{\"schema_version\":\"1.2\",\"event\":\"moksha_open\",\"arch\":\"%s\",\"avx2\":%s,\"avx_vnni\":%s,"
         "\"arm_dotprod\":%s,\"arm_i8mm\":%s,\"phys_cores\":%u,\"ram_budget\":%llu,"
         "\"arena_cap\":%llu,\"slot_frac\":%.4f,\"n_logical\":%u,\"beta\":%.4f,"
-        "\"kv_mode\":%d,\"ard_mode\":%d,\"kernel_io_ring\":%s,\"model\":\"%s\"}\n",
+        "\"kv_mode\":%d,\"kv_sparse_top_m\":%u,\"bp_tail_thresh\":%.4f,"
+        "\"ard_mode\":%d,\"kernel_io_ring\":%s,\"model\":\"%s\"}\n",
         cpu.arch_name,
         cpu.has_avx2 ? "true" : "false",
         cpu.has_avx_vnni ? "true" : "false",
@@ -39,6 +40,8 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
         cfg.n_logical_experts,
         static_cast<double>(cfg.routing_beta),
         static_cast<int>(cfg.kv_mode),
+        cfg.kv_sparse_top_m,
+        static_cast<double>(cfg.bitplane_tail_threshold),
         static_cast<int>(cfg.ard_mode),
         kernel_uring_active ? "true" : "false",
         model_path ? model_path : "");
@@ -55,9 +58,10 @@ void TelemetryLogger::log_summary_event(const moksha_stats_t& s) noexcept {
 
     std::fprintf(
         fp_,
-        "{\"event\":\"moksha_summary\",\"prefill_tok\":%llu,\"decode_tok\":%llu,"
+        "{\"schema_version\":\"1.2\",\"event\":\"moksha_summary\",\"prefill_tok\":%llu,\"decode_tok\":%llu,"
         "\"prefill_ms\":%.3f,\"decode_ms\":%.3f,\"logical_agree\":%.4f,\"physical_hit\":%.4f,"
         "\"cold_bytes_per_tok\":%.1f,\"io_stall_ms\":%.3f,\"ard_omitted\":%llu,"
+        "\"bp_plane0_reads\":%llu,\"bp_plane1_upgrades\":%llu,"
         "\"spec_steps\":%llu,\"spec_accepted\":%llu}\n",
         static_cast<unsigned long long>(s.prefill_tokens),
         static_cast<unsigned long long>(s.decode_tokens),
@@ -68,6 +72,8 @@ void TelemetryLogger::log_summary_event(const moksha_stats_t& s) noexcept {
         bpt,
         s.io_stall_ms,
         static_cast<unsigned long long>(s.ard_panels_omitted),
+        static_cast<unsigned long long>(s.bitplane_plane0_reads),
+        static_cast<unsigned long long>(s.bitplane_plane1_upgrades),
         static_cast<unsigned long long>(s.spec_verify_steps),
         static_cast<unsigned long long>(s.spec_accepted_tokens));
     std::fflush(fp_);

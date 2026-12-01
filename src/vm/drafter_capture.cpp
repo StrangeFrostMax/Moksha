@@ -5,11 +5,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/mman.h>
+#endif
 #endif
 
 namespace moksha {
@@ -68,12 +74,14 @@ void chacha20_xor_inplace(const uint32_t key[8], uint64_t nonce, uint32_t counte
 }
 
 void generate_ephemeral_dek(uint32_t out_key[8]) noexcept {
+#if !defined(_WIN32)
     int fd = ::open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
         ssize_t got = ::read(fd, out_key, 32);
         ::close(fd);
         if (got == 32) return;
     }
+#endif
     SplitMix64 fallback(pal::monotonic_ns() ^ reinterpret_cast<uintptr_t>(out_key));
     for (int i = 0; i < 4; ++i) {
         const uint64_t r = fallback.next_u64();
@@ -94,7 +102,11 @@ bool DrafterCapture::init(const char* log_dir, uint32_t d_model, uint64_t model_
     }
 
     std::snprintf(log_dir_, sizeof(log_dir_), "%.240s", log_dir);
+#if defined(_WIN32)
+    (void)_mkdir(log_dir_);
+#else
     (void)::mkdir(log_dir_, 0700);
+#endif
 
     d_model_       = d_model;
     model_hash_    = model_hash;
@@ -114,12 +126,23 @@ bool DrafterCapture::init(const char* log_dir, uint32_t d_model, uint64_t model_
     segs_logged_.store(0, std::memory_order_relaxed);
     segs_dropped_.store(0, std::memory_order_relaxed);
 
+#if defined(_WIN32)
+    HANDLE th = CreateThread(nullptr, 0, &DrafterCapture::writer_thread_entry_win, this, 0, nullptr);
+    if (!th) {
+        pal::vm_free(mem, alloc_sz);
+        staging_ = nullptr;
+        ring_    = nullptr;
+        return false;
+    }
+    writer_tid_ = reinterpret_cast<void*>(th);
+#else
     if (pthread_create(&writer_tid_, nullptr, &DrafterCapture::writer_thread_entry, this) != 0) {
         pal::vm_free(mem, alloc_sz);
         staging_ = nullptr;
         ring_    = nullptr;
         return false;
     }
+#endif
     writer_running_ = true;
     enabled_        = true;
     return true;
@@ -132,7 +155,15 @@ void DrafterCapture::shutdown() noexcept {
     if (writer_running_) {
         stop_.store(true, std::memory_order_release);
         pal::futex_wake_all(reinterpret_cast<volatile uint32_t*>(&tail_));
+#if defined(_WIN32)
+        if (writer_tid_) {
+            WaitForSingleObject(reinterpret_cast<HANDLE>(writer_tid_), INFINITE);
+            CloseHandle(reinterpret_cast<HANDLE>(writer_tid_));
+            writer_tid_ = nullptr;
+        }
+#else
         pthread_join(writer_tid_, nullptr);
+#endif
         writer_running_ = false;
     }
     if (staging_) {
@@ -246,10 +277,17 @@ void DrafterCapture::record_verified_step(uint64_t seq_id, uint32_t seq_pos, int
     }
 }
 
+#if defined(_WIN32)
+unsigned long __stdcall DrafterCapture::writer_thread_entry_win(void* raw) noexcept {
+    static_cast<DrafterCapture*>(raw)->writer_loop();
+    return 0;
+}
+#else
 void* DrafterCapture::writer_thread_entry(void* raw) noexcept {
     static_cast<DrafterCapture*>(raw)->writer_loop();
     return nullptr;
 }
+#endif
 
 void DrafterCapture::writer_loop() noexcept {
     alignas(64) uint32_t dek[8]{};
@@ -257,13 +295,13 @@ void DrafterCapture::writer_loop() noexcept {
     (void)::mlock(dek, sizeof(dek)); // Prevent OS swap leakage of ephemeral DEK (§9.5)!
 #endif
 
-    int      sfd       = -1;
-    int      ifd       = -1;
-    uint64_t shard_off = 0;
+    std::FILE* sfp       = nullptr;
+    std::FILE* ifp       = nullptr;
+    uint64_t   shard_off = 0;
 
     auto open_shard = [&](uint32_t sidx) {
-        if (sfd >= 0) { ::close(sfd); sfd = -1; }
-        if (ifd >= 0) { ::close(ifd); ifd = -1; }
+        if (sfp) { std::fclose(sfp); sfp = nullptr; }
+        if (ifp) { std::fclose(ifp); ifp = nullptr; }
         shard_off = 0;
         generate_ephemeral_dek(dek);
 
@@ -272,13 +310,25 @@ void DrafterCapture::writer_loop() noexcept {
         std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir_, sidx);
         std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir_, sidx);
 
+#if !defined(_WIN32)
         int kfd = ::open(dek_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (kfd >= 0) {
-            (void)::write(kfd, dek, sizeof(dek));
+            const ssize_t kw = ::write(kfd, dek, sizeof(dek));
+            (void)kw;
             ::close(kfd);
         }
-        sfd = ::open(shard_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        ifd = ::open(idx_path,   O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int sfd = ::open(shard_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (sfd >= 0) sfp = ::fdopen(sfd, "wb");
+        int ifd = ::open(idx_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (ifd >= 0) ifp = ::fdopen(ifd, "wb");
+#else
+        if (std::FILE* kfp = std::fopen(dek_path, "wb")) {
+            (void)std::fwrite(dek, 1, sizeof(dek), kfp);
+            std::fclose(kfp);
+        }
+        sfp = std::fopen(shard_path, "wb");
+        ifp = std::fopen(idx_path,   "wb");
+#endif
     };
 
     open_shard(cur_shard_idx_);
@@ -293,7 +343,7 @@ void DrafterCapture::writer_loop() noexcept {
             continue;
         }
 
-        if (enc_buf && sfd >= 0) {
+        if (enc_buf && sfp) {
             // Rotate shard automatically at 256 MiB boundary (§3.3)
             if (shard_off + sizeof(StagedSegment) > kMaxShardBytes) {
                 open_shard(++cur_shard_idx_);
@@ -308,8 +358,12 @@ void DrafterCapture::writer_loop() noexcept {
             };
             const uint64_t nonce = enc_buf->seg_id;
             chacha20_xor_inplace(dek, nonce, 0, reinterpret_cast<uint8_t*>(enc_buf), sizeof(StagedSegment));
-            if (::write(sfd, enc_buf, sizeof(StagedSegment)) == static_cast<ssize_t>(sizeof(StagedSegment))) {
-                if (ifd >= 0) (void)::write(ifd, &irec, sizeof(irec));
+            if (std::fwrite(enc_buf, 1, sizeof(StagedSegment), sfp) == sizeof(StagedSegment)) {
+                std::fflush(sfp);
+                if (ifp) {
+                    (void)std::fwrite(&irec, 1, sizeof(irec), ifp);
+                    std::fflush(ifp);
+                }
                 shard_off += sizeof(StagedSegment);
                 segs_logged_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -318,8 +372,8 @@ void DrafterCapture::writer_loop() noexcept {
     }
 
     if (enc_buf) pal::vm_free(enc_buf, sizeof(StagedSegment));
-    if (sfd >= 0) ::close(sfd);
-    if (ifd >= 0) ::close(ifd);
+    if (sfp) std::fclose(sfp);
+    if (ifp) std::fclose(ifp);
 
     volatile uint32_t* vdek = dek;
     for (int i = 0; i < 8; ++i) vdek[i] = 0;
@@ -338,31 +392,39 @@ bool DrafterCapture::read_and_decrypt_segment(const char* log_dir, uint32_t shar
     std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir, shard_idx);
 
     uint32_t dek[8]{};
-    int kfd = ::open(dek_path, O_RDONLY);
-    if (kfd < 0) return false;
-    const ssize_t kgot = ::read(kfd, dek, sizeof(dek));
-    ::close(kfd);
-    if (kgot != static_cast<ssize_t>(sizeof(dek))) return false;
+    std::FILE* kfp = std::fopen(dek_path, "rb");
+    if (!kfp) return false;
+    const size_t kgot = std::fread(dek, 1, sizeof(dek), kfp);
+    std::fclose(kfp);
+    if (kgot != sizeof(dek)) return false;
 
     ShardIndexRecord irec{};
-    int ifd = ::open(idx_path, O_RDONLY);
-    if (ifd < 0) return false;
-    const ssize_t igot = ::pread(ifd, &irec, sizeof(irec),
-                                 static_cast<off_t>(seg_ordinal) * static_cast<off_t>(sizeof(irec)));
-    ::close(ifd);
-    if (igot != static_cast<ssize_t>(sizeof(irec))) return false;
+    std::FILE* ifp = std::fopen(idx_path, "rb");
+    if (!ifp) return false;
+    if (std::fseek(ifp, static_cast<long>(seg_ordinal * sizeof(irec)), SEEK_SET) != 0) {
+        std::fclose(ifp);
+        return false;
+    }
+    const size_t igot = std::fread(&irec, 1, sizeof(irec), ifp);
+    std::fclose(ifp);
+    if (igot != sizeof(irec)) return false;
 
     StagedSegment* buf = static_cast<StagedSegment*>(pal::vm_alloc(sizeof(StagedSegment)));
     if (!buf) return false;
 
-    int sfd = ::open(shard_path, O_RDONLY);
-    if (sfd < 0) {
+    std::FILE* sfp = std::fopen(shard_path, "rb");
+    if (!sfp) {
         pal::vm_free(buf, sizeof(StagedSegment));
         return false;
     }
-    const ssize_t sgot = ::pread(sfd, buf, sizeof(StagedSegment), static_cast<off_t>(irec.byte_offset));
-    ::close(sfd);
-    if (sgot != static_cast<ssize_t>(sizeof(StagedSegment))) {
+    if (std::fseek(sfp, static_cast<long>(irec.byte_offset), SEEK_SET) != 0) {
+        std::fclose(sfp);
+        pal::vm_free(buf, sizeof(StagedSegment));
+        return false;
+    }
+    const size_t sgot = std::fread(buf, 1, sizeof(StagedSegment), sfp);
+    std::fclose(sfp);
+    if (sgot != sizeof(StagedSegment)) {
         pal::vm_free(buf, sizeof(StagedSegment));
         return false;
     }
@@ -395,16 +457,15 @@ bool DrafterCapture::crypto_shred_shard(const char* log_dir, uint32_t shard_idx)
     std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir, shard_idx);
     std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir, shard_idx);
 
-    int kfd = ::open(dek_path, O_WRONLY);
-    if (kfd >= 0) {
+    if (std::FILE* kfp = std::fopen(dek_path, "r+b")) {
         uint8_t zeros[32] = {};
-        (void)::write(kfd, zeros, sizeof(zeros));
-        ::fsync(kfd);
-        ::close(kfd);
+        (void)std::fwrite(zeros, 1, sizeof(zeros), kfp);
+        std::fflush(kfp);
+        std::fclose(kfp);
     }
-    const bool ok_dek   = (::unlink(dek_path) == 0);
-    const bool ok_shard = (::unlink(shard_path) == 0);
-    (void)::unlink(idx_path);
+    const bool ok_dek   = (std::remove(dek_path) == 0);
+    const bool ok_shard = (std::remove(shard_path) == 0);
+    (void)std::remove(idx_path);
     return ok_dek || ok_shard;
 }
 

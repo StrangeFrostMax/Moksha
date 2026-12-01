@@ -43,6 +43,10 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
 void reconstruct_q4_0_from_bitplanes(const uint8_t* plane0, const uint8_t* plane1,
                                      block_q4_0* out_blocks, size_t n_blocks) noexcept;
 
+// Upgrade an existing Plane0-only Q4_0 block array in place using Plane1 (2-bit LSB refinement)
+// Achieves 100% bit-identical Q4_0 reconstruction without re-reading Plane0!
+void upgrade_q4_0_with_plane1(const uint8_t* plane1, block_q4_0* inout_blocks, size_t n_blocks) noexcept;
+
 } // namespace moksha
 
 #endif // MOKSHA_GGUF_BITPLANE_PACK_H

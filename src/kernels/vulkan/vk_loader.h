@@ -6,22 +6,43 @@
 
 namespace moksha {
 
+class ThreadPool;
+
 // ============================================================================
-// Zero-SDK Dynamic Vulkan 1.3 UMA Loader & COPE Crossover Calibrator
+// Zero-SDK Dynamic Vulkan 1.3 UMA Loader, SPIR-V Compute Pipeline & COPE
 // Dynamically probes libvulkan.so.1 / vulkan-1.dll at runtime without requiring
-// Vulkan headers or SDK at build time. Verifies compute queue family +
-// VK_EXT_external_memory_host zero-copy capability, and falls back cleanly to
-// CPU SIMD when no UMA Vulkan 1.3 ICD is installed.
+// Vulkan headers or SDK at build time. Compiles the pre-assembled SPIR-V 1.3
+// compute pipeline, imports StaticArena zero-copy via VK_EXT_external_memory_host,
+// and dispatches prefill GEMM above COPE crossover N* (with seamless CPU fallback).
 // ============================================================================
 struct VulkanUmaContext {
     void*    lib_handle             = nullptr;
     void*    instance               = nullptr;
     void*    phys_device            = nullptr;
+    void*    device                 = nullptr;
+    void*    compute_queue          = nullptr;
+    void*    get_dev_proc_fn        = nullptr;
     void*    destroy_inst_fn        = nullptr;
+
+    // Zero-copy imported StaticArena + SPIR-V compute pipeline handles (64-bit non-dispatchable)
+    void*    host_arena_base        = nullptr;
+    size_t   host_arena_bytes       = 0;
+    uint64_t arena_dev_mem          = 0;
+    uint64_t arena_vk_buf           = 0;
+    uint64_t shader_module          = 0;
+    uint64_t desc_set_layout        = 0;
+    uint64_t pipeline_layout        = 0;
+    uint64_t compute_pipeline       = 0;
+    uint64_t desc_pool              = 0;
+    uint64_t desc_set               = 0;
+    uint64_t cmd_pool               = 0;
+    void*    cmd_buf                = nullptr;
+
     uint32_t compute_queue_family   = 0xFFFFFFFFu;
     bool     available              = false;
     bool     unified_memory         = false;
     bool     external_host_mem      = false;
+    bool     pipeline_ready         = false;
     uint32_t crossover_batch_n_star = 0xFFFFFFFFu; // COPE min batch size N* where iGPU beats CPU
     char     device_name[128]{};
 };
@@ -29,11 +50,18 @@ struct VulkanUmaContext {
 bool init_vulkan_uma(VulkanUmaContext* ctx, void* host_arena_base, size_t host_arena_bytes) noexcept;
 void shutdown_vulkan_uma(VulkanUmaContext* ctx) noexcept;
 
-// Implemented in vk_uma_ctx.cpp: probes VK_EXT_external_memory_host + compute queue family
-// and calibrates COPE batch crossover N* against host CPU SIMD throughput.
 bool probe_vulkan_uma_capabilities(VulkanUmaContext* ctx, void* get_proc_fn,
                                    void* host_arena_base, size_t host_arena_bytes) noexcept;
+void destroy_vulkan_uma_pipeline(VulkanUmaContext* ctx) noexcept;
 bool should_offload_batch_to_uma(const VulkanUmaContext& ctx, uint32_t batch_tokens) noexcept;
+
+// Dispatches Y[N, M] = X[N, K] * W[M, K]^T via zero-copy Vulkan 1.3 UMA compute if
+// pipeline_ready && N >= crossover_batch_n_star && pointers lie in StaticArena;
+// otherwise executes deterministic multi-threaded CPU SIMD fallback!
+bool dispatch_uma_prefill_f32_gemm(VulkanUmaContext* ctx, const float* w_ptr,
+                                   const float* x_ptr, float* y_ptr,
+                                   uint32_t M, uint32_t N, uint32_t K,
+                                   ThreadPool* cpu_pool = nullptr) noexcept;
 
 } // namespace moksha
 

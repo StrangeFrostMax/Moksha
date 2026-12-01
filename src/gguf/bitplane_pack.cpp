@@ -51,6 +51,26 @@ void reconstruct_q4_0_from_bitplanes(const uint8_t* plane0, const uint8_t* plane
     }
 }
 
+void upgrade_q4_0_with_plane1(const uint8_t* plane1, block_q4_0* inout_blocks, size_t n_blocks) noexcept {
+    if (!plane1 || !inout_blocks) return;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* lsb_in = plane1 + b * 8;
+        for (size_t j = 0; j < 8; ++j) {
+            const uint8_t b0 = inout_blocks[b].qs[2 * j + 0];
+            const uint8_t b1 = inout_blocks[b].qs[2 * j + 1];
+            const uint8_t l  = lsb_in[j];
+
+            const uint8_t w0 = static_cast<uint8_t>((b0 & 0x0Cu) | (l & 0x03u));
+            const uint8_t w1 = static_cast<uint8_t>(((b0 >> 4) & 0x0Cu) | ((l >> 2) & 0x03u));
+            const uint8_t w2 = static_cast<uint8_t>((b1 & 0x0Cu) | ((l >> 4) & 0x03u));
+            const uint8_t w3 = static_cast<uint8_t>(((b1 >> 4) & 0x0Cu) | ((l >> 6) & 0x03u));
+
+            inout_blocks[b].qs[2 * j + 0] = static_cast<uint8_t>(w0 | (w1 << 4));
+            inout_blocks[b].qs[2 * j + 1] = static_cast<uint8_t>(w2 | (w3 << 4));
+        }
+    }
+}
+
 bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool split_two_planes) noexcept {
     GgufReader gguf;
     if (!gguf.open(gguf_path, true, false)) return false;
@@ -59,34 +79,36 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     if (!parse_model_hparams(gguf, &hp) || !hp.is_moe()) return false;
 
     // Inspect first MoE layer to determine per-expert slice sizes
+    const bool     has_gate  = (hp.act_kind != ActKind::RELU2);
     const uint32_t first_moe = hp.n_dense_lead_layers;
     char name_g[96], name_u[96], name_d[96];
     std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate_exps.weight", first_moe);
     std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up_exps.weight", first_moe);
     std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down_exps.weight", first_moe);
 
-    const GgufTensorInfo* tg = gguf.find_tensor(name_g);
+    const GgufTensorInfo* tg = has_gate ? gguf.find_tensor(name_g) : nullptr;
     const GgufTensorInfo* tu = gguf.find_tensor(name_u);
     const GgufTensorInfo* td = gguf.find_tensor(name_d);
-    bool packed_3d = (tg && tu && td);
+    bool packed_3d = (tu && td && (!has_gate || tg));
     if (!packed_3d) {
         std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate.0.weight", first_moe);
         std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up.0.weight", first_moe);
         std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down.0.weight", first_moe);
-        tg = gguf.find_tensor(name_g);
+        tg = has_gate ? gguf.find_tensor(name_g) : nullptr;
         tu = gguf.find_tensor(name_u);
         td = gguf.find_tensor(name_d);
-        if (!tg || !tu || !td) return false;
+        if (!tu || !td || (has_gate && !tg)) return false;
     }
 
-    const size_t g_bytes = packed_3d ? static_cast<size_t>(tg->byte_size / hp.n_experts)
-                                     : static_cast<size_t>(tg->byte_size);
+    const size_t g_bytes = !has_gate ? 0
+                           : (packed_3d ? static_cast<size_t>(tg->byte_size / hp.n_experts)
+                                        : static_cast<size_t>(tg->byte_size));
     const size_t u_bytes = packed_3d ? static_cast<size_t>(tu->byte_size / hp.n_experts)
                                      : static_cast<size_t>(tu->byte_size);
     const size_t d_bytes = packed_3d ? static_cast<size_t>(td->byte_size / hp.n_experts)
                                      : static_cast<size_t>(td->byte_size);
 
-    const bool can_bitplane = split_two_planes && (tg->type == GgmlType::Q4_0) &&
+    const bool can_bitplane = split_two_planes && (!has_gate || tg->type == GgmlType::Q4_0) &&
                               (tu->type == GgmlType::Q4_0) && (td->type == GgmlType::Q4_0);
     const size_t raw_sum = g_bytes + u_bytes + d_bytes;
     const size_t p0_bytes = can_bitplane ? align_up((raw_sum / 18) * 10, kSectorSize)
@@ -152,22 +174,26 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
         for (uint32_t e = 0; e < hp.n_experts; ++e) {
             uint64_t off_g = 0, off_u = 0, off_d = 0;
             if (packed_3d) {
-                std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate_exps.weight", l);
+                if (has_gate) {
+                    std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate_exps.weight", l);
+                    off_g = gguf.find_tensor(name_g)->abs_offset + static_cast<uint64_t>(e) * g_bytes;
+                }
                 std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up_exps.weight", l);
                 std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down_exps.weight", l);
-                off_g = gguf.find_tensor(name_g)->abs_offset + static_cast<uint64_t>(e) * g_bytes;
                 off_u = gguf.find_tensor(name_u)->abs_offset + static_cast<uint64_t>(e) * u_bytes;
                 off_d = gguf.find_tensor(name_d)->abs_offset + static_cast<uint64_t>(e) * d_bytes;
             } else {
-                std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate.%u.weight", l, e);
+                if (has_gate) {
+                    std::snprintf(name_g, sizeof(name_g), "blk.%u.ffn_gate.%u.weight", l, e);
+                    off_g = gguf.find_tensor(name_g)->abs_offset;
+                }
                 std::snprintf(name_u, sizeof(name_u), "blk.%u.ffn_up.%u.weight", l, e);
                 std::snprintf(name_d, sizeof(name_d), "blk.%u.ffn_down.%u.weight", l, e);
-                off_g = gguf.find_tensor(name_g)->abs_offset;
                 off_u = gguf.find_tensor(name_u)->abs_offset;
                 off_d = gguf.find_tensor(name_d)->abs_offset;
             }
 
-            (void)pal::file_pread_sync(&gguf.file(), raw_buf, g_bytes, off_g, false);
+            if (g_bytes > 0) (void)pal::file_pread_sync(&gguf.file(), raw_buf, g_bytes, off_g, false);
             (void)pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes, u_bytes, off_u, false);
             (void)pal::file_pread_sync(&gguf.file(), raw_buf + g_bytes + u_bytes, d_bytes, off_d, false);
 

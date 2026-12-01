@@ -1,14 +1,23 @@
 cmake_minimum_required(VERSION 3.20)
-project(moksha VERSION 1.1.0 LANGUAGES CXX)
+project(moksha VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
+endif()
 
 if(MSVC)
-    add_compile_options(/O2 /GR- /EHs-c- /W4)
+    string(REGEX REPLACE "/EH[a-zA-Z-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    add_compile_options($<$<CONFIG:Release>:/O2> /GR- /W3 /wd4100 /wd4244 /wd4267 /wd4324 /wd4530)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        add_compile_options(/arch:AVX2)
+    endif()
 else()
-    add_compile_options(-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+    add_compile_options(-O3 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 set(MOKSHA_SRCS
@@ -62,30 +71,63 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
         src/kernels/arm_neon/gemv_i8mm.cpp
         src/kernels/arm_neon/attn_neon.cpp
     )
+    if(NOT MSVC)
+        set_source_files_properties(src/kernels/arm_neon/gemv_dotprod.cpp
+            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
+        set_source_files_properties(src/kernels/arm_neon/gemv_i8mm.cpp
+            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
+    endif()
 endif()
 
-add_library(moksha STATIC ${MOKSHA_SRCS})
-target_include_directories(moksha PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(moksha_lib STATIC ${MOKSHA_SRCS})
+target_include_directories(moksha_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(MSVC)
+    target_compile_options(moksha_lib PRIVATE /EHs-c-)
+else()
+    target_compile_options(moksha_lib PRIVATE -fno-exceptions -fno-rtti)
+endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(moksha PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(moksha_lib PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
-    target_link_libraries(moksha PUBLIC synchronization)
+    target_link_libraries(moksha_lib PUBLIC synchronization)
 endif()
 
-add_executable(moksha-cli tools/moksha_cli.cpp)
-set_target_properties(moksha-cli PROPERTIES OUTPUT_NAME moksha)
-target_link_libraries(moksha-cli PRIVATE moksha)
+add_executable(moksha tools/moksha_cli.cpp)
+target_link_libraries(moksha PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha PRIVATE /EHs-c-)
+else()
+    target_compile_options(moksha PRIVATE -fno-exceptions -fno-rtti)
+endif()
 
 add_executable(moksha-bench tools/moksha_bench.cpp)
-target_link_libraries(moksha-bench PRIVATE moksha)
+target_link_libraries(moksha-bench PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-bench PRIVATE /EHsc)
+endif()
 
 add_executable(moksha-pack tools/moksha_pack.cpp)
-target_link_libraries(moksha-pack PRIVATE moksha)
+target_link_libraries(moksha-pack PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-pack PRIVATE /EHs-c-)
+else()
+    target_compile_options(moksha-pack PRIVATE -fno-exceptions -fno-rtti)
+endif()
 
 enable_testing()
-foreach(t test_gate0_tokenizer test_gateA_kernels test_gateB_determinism test_gateC_modern_moes test_kv_mrr)
+foreach(t
+    test_gate0_tokenizer
+    test_gateA_kernels
+    test_gateB_determinism
+    test_gateC_modern_moes
+    test_gateD_phase2_tasks
+    test_kv_mrr
+)
     add_executable(${t} tests/${t}.cpp)
-    target_link_libraries(${t} PRIVATE moksha)
-    add_test(NAME ${t} COMMAND ${t})
+    target_link_libraries(${t} PRIVATE moksha_lib)
+    if(MSVC)
+        target_compile_options(${t} PRIVATE /EHsc)
+    endif()
+    add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()

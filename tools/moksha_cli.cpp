@@ -27,6 +27,8 @@ void print_usage(const char* prog) {
         "  --drafter-log <dir>   Enable Discard-Driven Drafter Refresh v3.1 capture\n"
         "  --no-log              Privacy override: never capture drafter segments\n"
         "  --sidecar <file.bp>   Stream coalesced/bitplane experts from .moksha.bp sidecar\n"
+        "  --bp-tail-thresh <f>  Plane-0 2-bit MSB cold-tail routing threshold (default: 0 = full 4-bit)\n"
+        "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall (default: 0 = dense)\n"
         "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
         "  --telemetry <file>    Write self-describing JSONL telemetry\n",
         MOKSHA_VERSION_MAJOR, MOKSHA_VERSION_MINOR, MOKSHA_VERSION_PATCH, prog);
@@ -95,6 +97,14 @@ int main(int argc, char** argv) {
             cfg.drafter_log_dir = argv[++i];
         } else if (!std::strcmp(a, "--no-log")) {
             cfg.session_no_log = true;
+        } else if (!std::strcmp(a, "--sidecar") && i + 1 < argc) {
+            cfg.bitplane_sidecar_path = argv[++i];
+        } else if (!std::strcmp(a, "--bp-tail-thresh") && i + 1 < argc) {
+            cfg.bitplane_tail_threshold = std::strtof(argv[++i], nullptr);
+        } else if (!std::strcmp(a, "--kv-top-m") && i + 1 < argc) {
+            cfg.kv_sparse_top_m = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--vulkan-uma")) {
+            cfg.enable_vulkan_uma = true;
         } else if (!std::strcmp(a, "--telemetry") && i + 1 < argc) {
             cfg.telemetry_jsonl_path = argv[++i];
         }

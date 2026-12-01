@@ -69,6 +69,8 @@ typedef struct moksha_config {
     bool               session_no_log;         // Privacy flag: never log this session's segments
     const char*        telemetry_jsonl_path;   // Optional self-describing JSONL telemetry path
     const char*        bitplane_sidecar_path;  // Optional .moksha.bp sidecar path
+    float              bitplane_tail_threshold;// >0: stream Plane-0 MSB only when routing weight < threshold
+    uint32_t           kv_sparse_top_m;        // >0: KVFetch sub-linear long-context recall budget (0 = full)
 } moksha_config_t;
 
 typedef struct moksha_sample_params {
@@ -99,6 +101,8 @@ typedef struct moksha_stats {
     uint64_t spec_accepted_tokens;
     uint64_t drafter_segments_logged;
     uint64_t drafter_segments_dropped;
+    uint64_t bitplane_plane0_reads;
+    uint64_t bitplane_plane1_upgrades;
     uint64_t arena_bytes_used;
     uint64_t arena_bytes_capacity;
 } moksha_stats_t;

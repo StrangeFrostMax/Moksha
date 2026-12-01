@@ -4,9 +4,10 @@
 namespace moksha {
 
 bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
-                   StaticArena& arena) noexcept {
-    hp_          = hp;
-    max_seq_len_ = max_seq_len ? max_seq_len : 4096;
+                   StaticArena& arena, uint32_t sparse_top_m) noexcept {
+    hp_           = hp;
+    max_seq_len_  = max_seq_len ? max_seq_len : 4096;
+    sparse_top_m_ = sparse_top_m;
     const uint32_t kd = hp.head_dim;
     const uint32_t vd = hp.eff_v_head_dim();
     if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
@@ -34,9 +35,10 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     if (!k_pool_ || !v_pool_) return false;
     kv_bytes_total_ = k_pool_bytes + v_pool_bytes;
 
-    if (!fetch_idx_.init(hp.n_layers, hp.n_kv_heads, max_seq_len_, arena)) {
+    if (!fetch_idx_.init(hp.n_layers, hp.n_kv_heads, ring_cap_, arena)) {
         return false;
     }
+    kv_bytes_total_ += fetch_idx_.footprint_bytes();
 
     bool any_gdn = (hp.gdn_layer_stride > 0);
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
@@ -108,10 +110,15 @@ void KvCache::store_kv(uint32_t layer, uint32_t seq_pos, const float* k_heads,
 
         if (k_mode_ == MOKSHA_KV_FP16) {
             encode_rotated_kv(MOKSHA_KV_FP16, k_src, kd, key_slot_ptr(layer, ring_pos, kh), false);
-            fetch_idx_.record_key_sketch(layer, kh, seq_pos, k_src);
+            if (sparse_top_m_ > 0 && (kd % 16 == 0)) {
+                turbo_rotate(k_src, r_buf, kd, seed);
+                fetch_idx_.record_key_sketch(layer, kh, ring_pos, r_buf, kd);
+            } else {
+                fetch_idx_.record_key_sketch(layer, kh, ring_pos, k_src, kd);
+            }
         } else {
             turbo_rotate(k_src, r_buf, kd, seed);
-            fetch_idx_.record_key_sketch(layer, kh, seq_pos, r_buf);
+            fetch_idx_.record_key_sketch(layer, kh, ring_pos, r_buf, kd);
             encode_rotated_kv(k_mode_, r_buf, kd, key_slot_ptr(layer, ring_pos, kh),
                               k_mode_ == MOKSHA_KV_TURBO3);
         }
@@ -167,27 +174,61 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
                                  ? self->hp_.layers[c->layer].sliding_window
                                  : self->hp_.swa_window;
         const uint32_t start_t = (win > 0 && c->seq_pos >= win) ? (c->seq_pos + 1 - win) : 0u;
+        const uint32_t span    = c->seq_pos - start_t + 1;
 
         float m_prev = -1e30f;
         float l_prev = 0.0f;
 
-        for (uint32_t t = start_t; t <= c->seq_pos; ++t) {
-            const uint32_t rpos  = t % self->ring_cap_;
-            const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
-            const void*    v_ptr = self->val_slot_ptr(c->layer, rpos, kh);
-            const float    score = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
-
-            const float m_new = (score > m_prev) ? score : m_prev;
-            const float alpha = std::exp(m_prev - m_new);
-            const float p_t   = std::exp(score - m_new);
-
-            if (t > start_t) {
-                for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+        if (self->sparse_top_m_ > 0 && span > self->sparse_top_m_) {
+            MOKSHA_ALIGN64 float q_sketch_vec[kMaxHeadDim];
+            const float* q_for_sketch = q_rot;
+            if (self->k_mode_ == MOKSHA_KV_FP16 && (kd % 16 == 0)) {
+                turbo_rotate(q_src, q_sketch_vec, kd, seed);
+                q_for_sketch = q_sketch_vec;
             }
-            madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
+            uint32_t sparse_pos[KvFetchIndex::kMaxRecallM];
+            const uint32_t n_sel = self->fetch_idx_.select_sparse_positions(
+                c->layer, kh, start_t, c->seq_pos, q_for_sketch, kd,
+                self->sparse_top_m_, sparse_pos);
 
-            l_prev = l_prev * alpha + p_t;
-            m_prev = m_new;
+            for (uint32_t idx = 0; idx < n_sel; ++idx) {
+                const uint32_t t     = sparse_pos[idx];
+                const uint32_t rpos  = t % self->ring_cap_;
+                const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
+                const void*    v_ptr = self->val_slot_ptr(c->layer, rpos, kh);
+                const float    score = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
+
+                const float m_new = (score > m_prev) ? score : m_prev;
+                const float alpha = std::exp(m_prev - m_new);
+                const float p_t   = std::exp(score - m_new);
+
+                if (idx > 0) {
+                    for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+                }
+                madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
+
+                l_prev = l_prev * alpha + p_t;
+                m_prev = m_new;
+            }
+        } else {
+            for (uint32_t t = start_t; t <= c->seq_pos; ++t) {
+                const uint32_t rpos  = t % self->ring_cap_;
+                const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
+                const void*    v_ptr = self->val_slot_ptr(c->layer, rpos, kh);
+                const float    score = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
+
+                const float m_new = (score > m_prev) ? score : m_prev;
+                const float alpha = std::exp(m_prev - m_new);
+                const float p_t   = std::exp(score - m_new);
+
+                if (t > start_t) {
+                    for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+                }
+                madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
+
+                l_prev = l_prev * alpha + p_t;
+                m_prev = m_new;
+            }
         }
 
         const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;

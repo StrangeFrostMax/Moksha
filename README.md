@@ -6,7 +6,7 @@
 
 - **Laptop x86-64 Floor:** Intel Core Ultra 5 **235U** (Arrow Lake-U) and **135H** (Meteor Lake-H) — `AVX2`, `FMA3`, `F16C`, `BMI2`, and **256-bit VEX `AVX-VNNI` (`VPDPBUSD`)** with runtime CPUID fallback to pure `AVX2 + FMA3` (**strictly zero `AVX-512` and zero `AMX` assumptions**).
 - **Mobile ARM64 Floor:** `ARMv8.2-A` / `ARMv9` (`NEON`, `DotProd`, `I8MM`) + Android NDK / `mzCache` memory-pressure elasticity.
-- **Zero-Copy UMA iGPU Path:** Dynamic runtime Vulkan 1.3 loader (`VK_EXT_external_memory_host`, zero build-time SDK dependency) + COPE crossover scheduler.
+- **Zero-Copy UMA iGPU Path:** Dynamic runtime Vulkan 1.3 loader (`VK_EXT_external_memory_host`, zero build-time SDK dependency) + pre-assembled SPIR-V 1.3 subgroup compute shader (`vk_spirv_gemm.h`, zero `glslang`/`shaderc` dependency) + COPE crossover scheduler.
 
 ## Core Subsystems Implemented
 
@@ -17,9 +17,9 @@
 5. **Quantized SIMD Microkernels (`src/kernels/`):** Full support for `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, fused `quantize_q8_K` + `exact_zero_mask`, native 256-bit VEX `AVX-VNNI` (`Q4_0`..`Q6_K`) & ARMv8.6-A `+i8mm` (`SMMLA`/`USMMLA`) INT8 dot products, `VPSHUFB` in-register non-linear LUT decode, L1D-resident 16-row `fused_gate_up` tile, `RMSNorm`, full/partial `RoPE` (normal & NeoX up to `head_dim=1024`), `SwiGLU` / `SwiGLU-OAI` / `ReLU²` / `GELU`, and `fp64` reference oracle.
 6. **Dual-Regime `L`+`P` MoE Engine (`src/moe/`):**
    - **Logical Cache `L` (`INV-1`):** Pure deterministic Prefetch-Steered Routing (`PSR`) state with `SafeStart` warmup and `Fate` adjacent-layer (`l+1, l+2`) lookahead.
-   - **Physical Store `P` (`INV-2`, `INV-3`):** Auto-switches between zero-copy `RESIDENT` and `PAGED_ASYNC` (`HOT + STAGE` 1-expert-per-slot arena, LFU-with-aging, prefill vote-freeze, `QD=32` async DMA, and `mzCache` page discard) while preserving **0-byte logit & route diff (`Gate B`)** via canonical ascending `expert_id` reduction (`INV-7`).
+   - **Physical Store `P` (`INV-2`, `INV-3`):** Auto-switches between zero-copy `RESIDENT` and `PAGED_ASYNC` (`HOT + STAGE` 1-expert-per-slot arena, LFU-with-aging, prefill vote-freeze, `QD=32` async DMA, adaptive two-phase `.moksha.bp` Plane-0 MSB cold-tail streaming + on-demand Plane-1 LSB upgrade via `--bp-tail-thresh`, and `mzCache` page discard) while preserving **0-byte logit & route diff (`Gate B`)** via canonical ascending `expert_id` reduction (`INV-7`).
    - **Layer-Major Prefill Sweep:** Loads each active expert at most once per layer across prompt chunks.
-7. **SIMD `TurboQuant` (`turbo3`) + `Roto4` / `Roto3` Context Memory (`src/kv/`):** Seeded diagonal sign-flip + orthogonal block-FWHT ($R = \frac{1}{\sqrt{c}} H S$, exact non-commuting inverse $R^{-1} = S \frac{1}{\sqrt{c}} H$), Gaussian $N(0,1)$ Lloyd-Max codebooks (`vpshufb` rotated-domain Flash-Decode), 1-bit `QJL` inner-product residual correction, SWA circular ring, Gated DeltaNet (`GDN`) linear recurrent state with speculative checkpoint/rollback, and `KVFetch` 16-bit positional recall sketch.
+7. **SIMD `TurboQuant` (`turbo3`) + `Roto4` / `Roto3` Context Memory (`src/kv/`):** Seeded diagonal sign-flip + orthogonal block-FWHT ($R = \frac{1}{\sqrt{c}} H S$, exact non-commuting inverse $R^{-1} = S \frac{1}{\sqrt{c}} H$), Gaussian $N(0,1)$ Lloyd-Max codebooks (`vpshufb` rotated-domain Flash-Decode), 1-bit `QJL` inner-product residual correction, SWA circular ring, Gated DeltaNet (`GDN`) linear recurrent state with speculative checkpoint/rollback, and sub-linear 64-bit POPCNT `KVFetch` sparse long-context recall (`--kv-top-m`).
 8. **Activation Relevance Directory `ARD v0.2` (`src/ard/`):**
    - **Track A (`MOKSHA_ARD_EXACT_ZERO`, default):** Lossless 256-dim superblock skip (`0.0f` error).
    - **Track B (`MOKSHA_ARD_CERT_FROBENIUS` / `STATELESS_GATE`):** Shared cumulative Frobenius upper-bound certificate ($\sum_{i \in D} \|W_i\|_F \|a_i\|_2 \le \epsilon_\ell$) and stateless gate screening.
@@ -33,6 +33,7 @@
 make -j$(nproc)
 make check
 ./build/bin/moksha-bench --synthetic
+./scripts/run_real_gguf_gates.sh --selftest
 ```
 
 ### CMake (Linux / Windows MSVC / Android NDK)

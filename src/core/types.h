@@ -8,7 +8,7 @@
 #include <cstring>
 
 #if defined(_MSC_VER)
-#define MOKSHA_ALIGN64 __declspec(align(64))
+#define MOKSHA_ALIGN64 alignas(64)
 #define MOKSHA_RESTRICT __restrict
 #define MOKSHA_FORCE_INLINE __forceinline
 #else

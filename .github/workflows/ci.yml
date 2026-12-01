@@ -1,0 +1,123 @@
+name: Moksha Multi-Platform CI & Hardware Purity Gates
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86-64-avx2:
+    name: Linux x86-64 (AVX2 + Zero-AVX512/AMX Purity Gate)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Orthodox C++20 Engine, Tools & Gate Suites (Make)
+        run: make clean && make -j$(nproc)
+
+      - name: Verify Zero AVX-512 (zmm) & Zero AMX Instructions
+        run: |
+          ZMM_CNT=$(objdump -d build/libmoksha.a build/bin/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd|tilestored' || true)
+          echo "Detected AVX-512 / AMX instructions: ${ZMM_CNT}"
+          test "${ZMM_CNT}" -eq 0
+
+      - name: Run Gate 0, Gate A, Gate B, Gate C, Gate D & KV MRR Suites
+        run: make check
+
+      - name: Run Roofline & Dual-Regime MoE Benchmark Smoke Test
+        run: ./build/bin/moksha-bench --synthetic --pp 16 --tg 16
+
+      - name: Run Real-GGUF Regression Harness Self-Test
+        run: ./scripts/run_real_gguf_gates.sh --selftest
+
+  linux-x86-64-avx-vnni-cmake:
+    name: Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI Dispatch)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build via CMake + Ninja
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+          cmake -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j$(nproc)
+
+      - name: Execute CTest Gate Matrix & Verify Zero EVEX Drift
+        run: |
+          ctest --test-dir build-cmake --output-on-failure
+          ZMM_CNT=$(objdump -d build-cmake/libmoksha_lib.a build-cmake/bin/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd' || true)
+          test "${ZMM_CNT}" -eq 0
+
+  linux-arm64-neon-i8mm:
+    name: Linux ARM64 (NEON + SDOT + ARMv8.6 I8MM SMMLA/USMMLA)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Native ARM64 Engine & Microkernels
+        run: |
+          cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-arm64 -j$(nproc)
+
+      - name: Run Native ARM64 Gate 0..Gate D & Synthetic Roofline Bench
+        run: |
+          ctest --test-dir build-arm64 --output-on-failure
+          ./build-arm64/bin/moksha-bench --synthetic --pp 16 --tg 16
+
+  windows-x64-msvc:
+    name: Windows x64 (MSVC C++20 + Overlapped IOCP + WaitOnAddress)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build with MSVC (Zero Exceptions, Zero RTTI, AVX2)
+        shell: pwsh
+        run: |
+          cmake -B build-win64 -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = cmake --build build-win64 --config Release -j 4 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            if ($line -match ': error ' -or $line -match 'CMake Error' -or $line -match 'fatal error') {
+              Write-Output "::error::$line"
+            }
+          }
+          if ($rc -ne 0) { exit $rc }
+
+      - name: Run Win32 IOCP & Determinism Gate Suite
+        shell: pwsh
+        run: |
+          $out = ctest --test-dir build-win64 -C Release --output-on-failure 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            if ($line -match '\[FAIL\]' -or $line -match 'Failed') {
+              Write-Output "::error::$line"
+            }
+          }
+          if ($rc -ne 0) { exit $rc }
+
+  android-arm64-ndk:
+    name: Android NDK Cross-Compile (arm64-v8a Bionic + NEON/I8MM)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-Compile arm64-v8a Static Engine & Tools via Android NDK
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}"
+          test -n "${NDK_ROOT}"
+          cmake -B build-android \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-android -j$(nproc)
+          file build-android/bin/moksha | grep -E "ARM aarch64"

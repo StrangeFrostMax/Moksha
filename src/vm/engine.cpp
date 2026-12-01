@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 
 namespace moksha {
@@ -143,7 +144,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     const size_t   k_vbyte  = kv_vec_bytes(cfg_.kv_mode, hp_.head_dim);
     const size_t   v_vbyte  = kv_vec_bytes(cfg_.kv_mode, hp_.eff_v_head_dim());
     const uint32_t ring_cap = max_seq;
-    const size_t   kv_est   = static_cast<size_t>(hp_.n_layers) * ring_cap * hp_.n_kv_heads * (k_vbyte + v_vbyte);
+    const size_t   kv_est   = static_cast<size_t>(hp_.n_layers) * ring_cap * hp_.n_kv_heads *
+                              (k_vbyte + v_vbyte + sizeof(uint64_t));
 
     bool any_gdn = (hp_.gdn_layer_stride > 0);
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
@@ -207,7 +209,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         return MOKSHA_ERR_BAD_GGUF;
     }
 
-    if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_)) {
+    if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_, cfg_.kv_sparse_top_m)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
     if (!ard_.init(hp_.n_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
@@ -232,7 +234,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         }
         const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
         if (!physical_store_.init(gguf_, hp_, expert_idx_, cfg_.io_regime,
-                                  cfg_.expert_slot_fraction, io_t, arena_)) {
+                                  cfg_.expert_slot_fraction, io_t, arena_,
+                                  cfg_.bitplane_tail_threshold)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
 
@@ -275,7 +278,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     ffn_gate_     = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
     ffn_up_       = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
     ffn_out_      = arena_.alloc_array<float>(hp_.d_model);
-    router_lgt_   = arena_.alloc_array<float>((hp_.n_experts + hp_.n_null_experts) ? (hp_.n_experts + hp_.n_null_experts) : 16);
+    router_lgt_   = arena_.alloc_array<float>(
+        static_cast<size_t>(kPrefillChunk) *
+        ((hp_.n_experts + hp_.n_null_experts) ? (hp_.n_experts + hp_.n_null_experts) : 16));
     logits_buf_   = arena_.alloc_array<float>(hp_.n_vocab);
     act_q8k_      = arena_.alloc_array<block_q8_K>((max_act + QK_K - 1) / QK_K + 2);
     act_q80_      = arena_.alloc_array<block_q8_0>((max_act + QK8_0 - 1) / QK8_0 + 2);
@@ -944,24 +949,41 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                         for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
                     }
                 } else {
+                    float pf_h_l2[kPrefillChunk];
                     for (uint32_t b = 0; b < B; ++b) {
-                        float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
-                        float* x_in      = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
-                        const float h_l2 = vec_l2_norm(hb, hp_.d_model);
+                        float* hb  = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+                        float* x_in = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
+                        pf_h_l2[b]  = vec_l2_norm(hb, hp_.d_model);
                         kernels_.rmsnorm(x_in, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-                        if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(x_in, act_q8k_, hp_.d_model, nullptr, nullptr);
-                        if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_in, act_q80_, hp_.d_model, nullptr);
+                    }
 
-                        kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, x_in, act_q8k_, act_q80_,
-                                           router_lgt_, n_router, hp_.d_model, 0ULL, false);
+                    // Offload batched FP32 router GEMM [B x n_router] to zero-copy Vulkan 1.3 UMA if above COPE N*!
+                    const bool uma_routed =
+                        (lb.w_router.type == GgmlType::F32) &&
+                        should_offload_batch_to_uma(vk_ctx_, B) &&
+                        dispatch_uma_prefill_f32_gemm(
+                            &vk_ctx_, static_cast<const float*>(lb.w_router.ptr),
+                            pf_ffn_in_, router_lgt_, n_router, B, hp_.d_model, &pool_);
+
+                    for (uint32_t b = 0; b < B; ++b) {
+                        float* hb    = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+                        float* x_in  = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
+                        float* r_lgt = router_lgt_ + static_cast<size_t>(b) * n_router;
+
+                        if (!uma_routed) {
+                            if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(x_in, act_q8k_, hp_.d_model, nullptr, nullptr);
+                            if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_in, act_q80_, hp_.d_model, nullptr);
+                            kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, x_in, act_q8k_, act_q80_,
+                                               r_lgt, n_router, hp_.d_model, 0ULL, false);
+                        }
 
                         SelectedExpert* sel = pf_routes_ + static_cast<size_t>(b) * hp_.n_experts_used;
                         (void)logical_cache_.route_and_update(l, base_pos + b, 0,
-                                                              router_lgt_, lb.router_bias_f32, sel,
+                                                              r_lgt, lb.router_bias_f32, sel,
                                                               /*freeze_state=*/true, nullptr, nullptr);
                         record_route_trace(sel, hp_.n_experts_used);
 
-                        execute_shared_expert(l, base_pos + b, /*is_prefill=*/true, lb, x_in, h_l2, hb);
+                        execute_shared_expert(l, base_pos + b, /*is_prefill=*/true, lb, x_in, pf_h_l2[b], hb);
                     }
 
                     execute_moe_prefill_layer_major(
@@ -1320,11 +1342,13 @@ void MokshaEngine::reset_kv() noexcept {
 
 void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     if (!out_stats) return;
-    *out_stats                          = stats_;
-    out_stats->drafter_segments_logged  = drafter_cap_.segments_logged();
-    out_stats->drafter_segments_dropped = drafter_cap_.segments_dropped();
-    out_stats->arena_bytes_used         = arena_.used();
-    out_stats->arena_bytes_capacity     = arena_.capacity();
+    *out_stats                           = stats_;
+    out_stats->drafter_segments_logged   = drafter_cap_.segments_logged();
+    out_stats->drafter_segments_dropped  = drafter_cap_.segments_dropped();
+    out_stats->bitplane_plane0_reads     = physical_store_.plane0_reads();
+    out_stats->bitplane_plane1_upgrades  = physical_store_.plane1_upgrades();
+    out_stats->arena_bytes_used          = arena_.used();
+    out_stats->arena_bytes_capacity      = arena_.capacity();
 }
 
 } // namespace moksha
@@ -1353,8 +1377,10 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->enable_vulkan_uma     = false;
     cfg->drafter_log_dir       = nullptr;
     cfg->session_no_log        = false;
-    cfg->telemetry_jsonl_path  = nullptr;
-    cfg->bitplane_sidecar_path = nullptr;
+    cfg->telemetry_jsonl_path    = nullptr;
+    cfg->bitplane_sidecar_path   = nullptr;
+    cfg->bitplane_tail_threshold = 0.0f;
+    cfg->kv_sparse_top_m         = 0;
 }
 
 void moksha_default_sample_params(moksha_sample_params_t* sp) {

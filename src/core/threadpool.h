@@ -3,7 +3,9 @@
 
 #include "src/core/types.h"
 #include <atomic>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 
 namespace moksha {
 
@@ -39,12 +41,17 @@ private:
         int32_t     cpu_id;
     };
 
-    static void* worker_entry(void* raw) noexcept;
-    void         worker_loop(uint32_t thread_idx) noexcept;
+#if defined(_WIN32)
+    static unsigned long __stdcall worker_entry_win(void* raw) noexcept;
+    void*                    threads_[kMaxThreads]{};
+#else
+    static void*             worker_entry(void* raw) noexcept;
+    pthread_t                threads_[kMaxThreads]{};
+#endif
+    void                     worker_loop(uint32_t thread_idx) noexcept;
 
     uint32_t                 num_threads_ = 1;
     bool                     running_     = false;
-    pthread_t                threads_[kMaxThreads]{};
     WorkerArg                args_[kMaxThreads]{};
 
     MOKSHA_ALIGN64 std::atomic<uint32_t> work_cursor_{0};
