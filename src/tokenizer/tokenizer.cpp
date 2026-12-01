@@ -85,11 +85,14 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
     GgufStrView model_sv{};
     if (gguf.get_str("tokenizer.ggml.model", &model_sv)) {
         if (model_sv.len == 5 && std::memcmp(model_sv.ptr, "llama", 5) == 0) {
-            kind_ = TokModelKind::SPM_BPE;
+            kind_             = TokModelKind::SPM_BPE;
+            add_space_prefix_ = true;
         } else {
-            kind_ = TokModelKind::GPT2_BPE;
+            kind_             = TokModelKind::GPT2_BPE;
+            add_space_prefix_ = false;
         }
     }
+    (void)gguf.get_bool("tokenizer.ggml.add_space_prefix", &add_space_prefix_);
 
     (void)gguf.get_i32("tokenizer.ggml.bos_token_id", &bos_id_);
     (void)gguf.get_i32("tokenizer.ggml.eos_token_id", &eos_id_);
@@ -146,7 +149,7 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
             int lo = hex_nibble(sptr[4]);
             if (hi >= 0 && lo >= 0) {
                 const int bv = (hi << 4) | lo;
-                vocab_[i].byte_val = static_cast<int8_t>(bv);
+                vocab_[i].byte_val = static_cast<int16_t>(bv);
                 byte_ids_[bv]      = static_cast<int32_t>(i);
             }
         } else if (kind_ == TokModelKind::GPT2_BPE && slen <= 2) {
@@ -269,7 +272,7 @@ int32_t Tokenizer::find_merge(int32_t left_id, int32_t right_id, uint32_t* out_r
         }
     }
 
-    // SentencePiece fallback: look up concatenated string and rank by highest score
+    // SentencePiece fallback: look up concatenated string and rank by exact IEEE-754 float score
     const VocabEntry& lv = vocab_[left_id];
     const VocabEntry& rv = vocab_[right_id];
     if (static_cast<size_t>(lv.len) + rv.len >= 512) return -1;
@@ -278,13 +281,16 @@ int32_t Tokenizer::find_merge(int32_t left_id, int32_t right_id, uint32_t* out_r
     std::memcpy(buf + lv.len, rv.str, rv.len);
     const int32_t mid = find_token(buf, static_cast<size_t>(lv.len) + rv.len);
     if (mid < 0) return -1;
-    // Convert float score into ascending rank proxy
     const float sc = vocab_[mid].score;
-    *out_rank = static_cast<uint32_t>(100000000.0f - sc * 1000.0f);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &sc, sizeof(uint32_t));
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    *out_rank = (ordered == 0u) ? 0xFFFFFFFEu : ~ordered;
     return mid;
 }
 
-int32_t Tokenizer::encode_segment(const char* seg, size_t seg_len, int32_t* out, uint32_t cap) const noexcept {
+int32_t Tokenizer::encode_segment(const char* seg, size_t seg_len, bool prepend_space,
+                                  int32_t* out, uint32_t cap) const noexcept {
     if (seg_len == 0) return 0;
 
     // Chunk big segments into 256-byte pieces so BPE linked-list lives 100% on stack
@@ -314,9 +320,14 @@ int32_t Tokenizer::encode_segment(const char* seg, size_t seg_len, int32_t* out,
                 syms[n_syms++] = tid;
             }
         } else {
-            // SentencePiece: map ASCII space ' ' to UTF-8 '▁' (0xE2 0x96 0x81)
-            char escaped[780];
+            // SentencePiece: optional leading '▁' + map ASCII space ' ' to UTF-8 '▁' (0xE2 0x96 0x81)
+            char escaped[788];
             size_t elen = 0;
+            if (pos == 0 && prepend_space && seg[0] != ' ') {
+                escaped[elen++] = static_cast<char>(0xE2);
+                escaped[elen++] = static_cast<char>(0x96);
+                escaped[elen++] = static_cast<char>(0x81);
+            }
             for (size_t i = 0; i < chunk_len && elen + 4 < sizeof(escaped); ++i) {
                 if (seg[pos + i] == ' ') {
                     escaped[elen++] = static_cast<char>(0xE2);
@@ -407,7 +418,8 @@ int32_t Tokenizer::encode(const char* text, size_t text_len, bool add_bos,
 
         if (matched_special >= 0) {
             if (i > seg_start) {
-                const int32_t n = encode_segment(text + seg_start, i - seg_start,
+                const bool prep_sp = (kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
+                const int32_t n = encode_segment(text + seg_start, i - seg_start, prep_sp,
                                                  out_tokens + count, max_tokens - count);
                 if (n > 0) count += static_cast<uint32_t>(n);
             }
@@ -422,7 +434,8 @@ int32_t Tokenizer::encode(const char* text, size_t text_len, bool add_bos,
     }
 
     if (seg_start < text_len && count < max_tokens) {
-        const int32_t n = encode_segment(text + seg_start, text_len - seg_start,
+        const bool prep_sp = (kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
+        const int32_t n = encode_segment(text + seg_start, text_len - seg_start, prep_sp,
                                          out_tokens + count, max_tokens - count);
         if (n > 0) count += static_cast<uint32_t>(n);
     }

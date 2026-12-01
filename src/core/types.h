@@ -61,8 +61,11 @@ enum class GgmlType : uint32_t {
     Q6_K    = 14,
     Q8_K    = 15,
     IQ4_NL  = 20,
+    IQ4_XS  = 23,
     BF16    = 30,
-    COUNT   = 31
+    TQ1_0   = 34,
+    TQ2_0   = 35,
+    COUNT   = 36
 };
 
 // ============================================================================
@@ -141,6 +144,28 @@ struct block_q4_0 {
 };
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 ABI mismatch");
 
+struct block_q4_1 {
+    uint16_t d;             // FP16 delta
+    uint16_t m;             // FP16 min
+    uint8_t  qs[QK4_0 / 2]; // 32 unsigned 4-bit nibbles
+};
+static_assert(sizeof(block_q4_1) == 20, "block_q4_1 ABI mismatch");
+
+struct block_q5_0 {
+    uint16_t d;             // FP16 delta
+    uint8_t  qh[4];         // 32 5th-bits packed in 4 bytes
+    uint8_t  qs[QK4_0 / 2]; // 32 low 4-bit nibbles
+};
+static_assert(sizeof(block_q5_0) == 22, "block_q5_0 ABI mismatch");
+
+struct block_q5_1 {
+    uint16_t d;             // FP16 delta
+    uint16_t m;             // FP16 min
+    uint8_t  qh[4];         // 32 5th-bits packed in 4 bytes
+    uint8_t  qs[QK4_0 / 2]; // 32 low 4-bit nibbles
+};
+static_assert(sizeof(block_q5_1) == 24, "block_q5_1 ABI mismatch");
+
 struct block_q8_0 {
     uint16_t d;        // FP16 delta
     int8_t   qs[QK8_0];
@@ -152,6 +177,27 @@ struct block_iq4_nl {
     uint8_t  qs[QK4_NL / 2]; // 4-bit indices into kvalues_iq4nl[16]
 };
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl ABI mismatch");
+
+struct block_iq4_xs {
+    uint16_t d;                 // FP16 super-block scale
+    uint16_t scales_h;          // High 2 bits of 8 6-bit sub-block scales
+    uint8_t  scales_l[QK_K/64]; // Low 4 bits of 8 6-bit sub-block scales
+    uint8_t  qs[QK_K / 2];      // 256 4-bit indices into kValuesIQ4NL[16]
+};
+static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs ABI mismatch");
+
+struct block_tq1_0 {
+    uint8_t  qs[(QK_K - 4 * QK_K / 64) / 5]; // 48 bytes: 240 base-3 trits (5 per byte)
+    uint8_t  qh[QK_K / 64];                  // 4 bytes: 16 base-3 trits (4 per byte)
+    uint16_t d;                              // FP16 scale
+};
+static_assert(sizeof(block_tq1_0) == 54, "block_tq1_0 ABI mismatch");
+
+struct block_tq2_0 {
+    uint8_t  qs[QK_K / 4]; // 64 bytes: 256 2-bit trits ({0,1,2} -> {-1,0,+1})
+    uint16_t d;            // FP16 scale
+};
+static_assert(sizeof(block_tq2_0) == 66, "block_tq2_0 ABI mismatch");
 
 struct block_q2_K {
     uint8_t  scales[QK_K / 16]; // 16 bytes: scales & mins quantized to 4 bits
@@ -215,6 +261,9 @@ inline constexpr size_t ggml_blck_size(GgmlType t) noexcept {
         case GgmlType::F16:
         case GgmlType::BF16:   return 1;
         case GgmlType::Q4_0:
+        case GgmlType::Q4_1:
+        case GgmlType::Q5_0:
+        case GgmlType::Q5_1:
         case GgmlType::Q8_0:
         case GgmlType::IQ4_NL: return 32;
         case GgmlType::Q2_K:
@@ -222,7 +271,10 @@ inline constexpr size_t ggml_blck_size(GgmlType t) noexcept {
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
-        case GgmlType::Q8_K:   return 256;
+        case GgmlType::Q8_K:
+        case GgmlType::IQ4_XS:
+        case GgmlType::TQ1_0:
+        case GgmlType::TQ2_0:  return 256;
         default:               return 0;
     }
 }
@@ -233,14 +285,20 @@ inline constexpr size_t ggml_type_size(GgmlType t) noexcept {
         case GgmlType::F16:
         case GgmlType::BF16:   return 2;
         case GgmlType::Q4_0:   return sizeof(block_q4_0);
+        case GgmlType::Q4_1:   return sizeof(block_q4_1);
+        case GgmlType::Q5_0:   return sizeof(block_q5_0);
+        case GgmlType::Q5_1:   return sizeof(block_q5_1);
         case GgmlType::Q8_0:   return sizeof(block_q8_0);
         case GgmlType::IQ4_NL: return sizeof(block_iq4_nl);
+        case GgmlType::IQ4_XS: return sizeof(block_iq4_xs);
         case GgmlType::Q2_K:   return sizeof(block_q2_K);
         case GgmlType::Q3_K:   return sizeof(block_q3_K);
         case GgmlType::Q4_K:   return sizeof(block_q4_K);
         case GgmlType::Q5_K:   return sizeof(block_q5_K);
         case GgmlType::Q6_K:   return sizeof(block_q6_K);
         case GgmlType::Q8_K:   return sizeof(block_q8_K);
+        case GgmlType::TQ1_0:  return sizeof(block_tq1_0);
+        case GgmlType::TQ2_0:  return sizeof(block_tq2_0);
         default:               return 0;
     }
 }

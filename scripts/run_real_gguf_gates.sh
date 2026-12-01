@@ -69,10 +69,11 @@ run_gate_on_model() {
 
     local out1="${work_dir}/${base_name}_res1.txt"
     local out2="${work_dir}/${base_name}_res2.txt"
+    local out_paged="${work_dir}/${base_name}_paged.txt"
     local bp_file="${work_dir}/${base_name}.moksha.bp"
     local telem_file="${work_dir}/${base_name}_telemetry.jsonl"
 
-    # 1. Deterministic Greedy RESIDENT Gate (Run 1 == Run 2 bit-for-bit!)
+    # 1. Deterministic Greedy RESIDENT + PAGED_ASYNC Parity Gate (Run 1 == Run 2 == Paged!)
     "${MOKSHA_CLI}" --model "${gguf_file}" \
         --prompt "Moksha inference engine verification:" \
         --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
@@ -83,16 +84,21 @@ run_gate_on_model() {
         --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
         --regime resident --kv roto4 > "${out2}" 2>/dev/null
 
-    if ! cmp -s "${out1}" "${out2}"; then
-        echo "[FAIL] Non-deterministic greedy output on ${gguf_file}!" >&2
-        diff -u "${out1}" "${out2}" || true
+    "${MOKSHA_CLI}" --model "${gguf_file}" \
+        --prompt "Moksha inference engine verification:" \
+        --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
+        --regime paged --slot-frac 0.50 --kv roto4 > "${out_paged}" 2>/dev/null
+
+    if ! cmp -s "${out1}" "${out2}" || ! cmp -s "${out1}" "${out_paged}"; then
+        echo "[FAIL] Non-deterministic or RESIDENT vs PAGED_ASYNC mismatch on ${gguf_file}!" >&2
+        diff -u "${out1}" "${out_paged}" || true
         return 1
     fi
     if [[ ! -s "${telem_file}" ]] || ! grep -q '"schema_version"' "${telem_file}"; then
         echo "[FAIL] Missing or malformed JSONL telemetry for ${gguf_file}!" >&2
         return 1
     fi
-    echo "  [PASS] Gate 1: RESIDENT greedy determinism + JSONL schema verified"
+    echo "  [PASS] Gate 1: RESIDENT == PAGED_ASYNC greedy parity + JSONL schema verified"
 
     # 2. Sub-linear KVFetch POPCNT Top-M + Turbo3 KV Gate
     "${MOKSHA_CLI}" --model "${gguf_file}" \

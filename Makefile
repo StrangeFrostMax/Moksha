@@ -64,6 +64,7 @@ ifeq ($(UNAME_M),aarch64)
 endif
 
 CORE_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+CORE_DEPS := $(CORE_OBJS:.o=.d)
 
 TOOLS := \
 	$(BIN_DIR)/moksha \
@@ -88,7 +89,9 @@ tests: $(TESTS)
 
 $(BUILD_DIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(CORE_DEPS)
 
 $(LIB_MOKSHA): $(CORE_OBJS)
 	@mkdir -p $(dir $@)
