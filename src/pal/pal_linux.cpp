@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <new>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -22,8 +23,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#if !defined(SYS_futex) && defined(__NR_futex)
+#define SYS_futex __NR_futex
+#endif
+
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
 #define MOKSHA_HAS_LINUX_URING_HDR 1
 #else
 #define MOKSHA_HAS_LINUX_URING_HDR 0
