@@ -211,24 +211,33 @@ MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_
         if (w_type == GgmlType::PTQ1_0) {
             const auto* wb = reinterpret_cast<const block_ptq1_0*>(wr);
             static constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+            const uint8x8_t v3  = vdup_n_u8(3);
+            const int8x16_t one = vdupq_n_s8(1);
             float sum = 0.0f;
             for (size_t b = 0; b < k / 128; ++b) {
                 const size_t q8_base = b * 4;
                 if ((q8_base / 8) < 64 && ((exact_zero_mask >> (q8_base / 8)) & 1ULL)) continue;
                 const float dw = fp16_to_fp32(wb[b].d);
                 alignas(16) int8_t w128[128];
+                const uint8x16_t qs0 = vld1q_u8(wb[b].qs);
                 for (int n = 0; n < 5; ++n) {
-                    const uint8_t p = pow3[n];
-                    int8_t* dst = w128 + n * 24;
-                    for (int j = 0; j < 24; ++j) {
-                        const uint8_t q = static_cast<uint8_t>(wb[b].qs[j] * p);
-                        const int xi    = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8);
-                        dst[j]          = static_cast<int8_t>(xi - 1);
-                    }
+                    const uint8x16_t q8 = vmulq_u8(qs0, vdupq_n_u8(pow3[n]));
+                    const uint8x8_t  lo = vshrn_n_u16(vmull_u8(vget_low_u8(q8),  v3), 8);
+                    const uint8x8_t  hi = vshrn_n_u16(vmull_u8(vget_high_u8(q8), v3), 8);
+                    vst1q_s8(w128 + n * 16, vsubq_s8(vreinterpretq_s8_u8(vcombine_u8(lo, hi)), one));
                 }
-                for (int j = 0; j < 8; ++j) {
-                    const int xi = (wb[b].qh[j >> 2] >> ((j & 3) * 2)) & 0x03;
-                    w128[120 + j] = static_cast<int8_t>(xi - 1);
+                const uint8x8_t qs1 = vld1_u8(wb[b].qs + 16);
+                for (int n = 0; n < 5; ++n) {
+                    const uint8x8_t q8 = vmul_u8(qs1, vdup_n_u8(pow3[n]));
+                    const uint8x8_t xi = vshrn_n_u16(vmull_u8(q8, v3), 8);
+                    vst1_s8(w128 + 80 + n * 8, vsub_s8(vreinterpret_s8_u8(xi), vget_low_s8(one)));
+                }
+                for (int n = 0; n < 4; ++n) {
+                    for (int h = 0; h < 2; ++h) {
+                        const uint8_t q  = static_cast<uint8_t>(wb[b].qh[h] * pow3[n]);
+                        const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                        w128[120 + n * 2 + h] = static_cast<int8_t>(xi - 1);
+                    }
                 }
                 float bsum = 0.0f;
                 for (int sub = 0; sub < 4; ++sub) {
