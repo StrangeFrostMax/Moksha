@@ -4,10 +4,10 @@
 namespace moksha {
 
 // Declarations from quant_act.cpp
-void quantize_row_q8_K_ref(const float* x, block_q8_K* out_q8, size_t k,
-                           uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
-void quantize_row_q8_0_ref(const float* x, block_q8_0* out_q8, size_t k,
-                           uint64_t* out_exact_zero_mask) noexcept;
+void quantize_row_q8_K_ref(const float* MOKSHA_RESTRICT x, block_q8_K* MOKSHA_RESTRICT out_q8,
+                           size_t k, uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
+void quantize_row_q8_0_ref(const float* MOKSHA_RESTRICT x, block_q8_0* MOKSHA_RESTRICT out_q8,
+                           size_t k, uint64_t* out_exact_zero_mask) noexcept;
 
 namespace {
 
