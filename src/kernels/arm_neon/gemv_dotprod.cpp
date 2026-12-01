@@ -80,6 +80,31 @@ MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_
             continue;
         }
 
+        if (w_type == GgmlType::IQ4_XS) {
+            const auto* wb = reinterpret_cast<const block_iq4_xs*>(wr);
+            const int8x16_t lut  = vld1q_s8(kValuesIQ4NL);
+            const uint8x16_t m0f = vdupq_n_u8(0x0F);
+            float sum = 0.0f;
+            for (size_t b = 0; b < k / 256; ++b) {
+                if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                const float d = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                int32_t isum = 0;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((wb[b].scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                                   (((wb[b].scales_h >> (2 * ib)) & 3) << 4);
+                    const uint8x16_t q = vld1q_u8(wb[b].qs + ib * 16);
+                    const int8x16_t w0 = vqtbl1q_s8(lut, vandq_u8(q, m0f));
+                    const int8x16_t w1 = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+                    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(x_q8k[b].qs + ib * 32 + 0));
+                    acc           = vdotq_s32(acc,            w1, vld1q_s8(x_q8k[b].qs + ib * 32 + 16));
+                    isum += (ls - 32) * vaddvq_s32(acc);
+                }
+                sum += d * static_cast<float>(isum);
+            }
+            y_out[r] = sum;
+            continue;
+        }
+
         if (w_type == GgmlType::Q4_K) {
             const auto* wb = reinterpret_cast<const block_q4_K*>(wr);
             const uint8x16_t m0f = vdupq_n_u8(0x0F);

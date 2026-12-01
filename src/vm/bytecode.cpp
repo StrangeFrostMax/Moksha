@@ -178,6 +178,12 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                     if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
                     return false;
                 }
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
+                lb.q_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_heads * hp.head_dim, arena);
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
+                lb.k_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
+                std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
+                lb.v_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
             }
 
             if (lb.is_gdn) {
@@ -212,6 +218,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                     return false;
                 }
             }
+            std::snprintf(name, sizeof(name), "blk.%u.attn_output.bias", l);
+            lb.o_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.d_model, arena);
         }
 
         std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);

@@ -160,6 +160,196 @@ void quantize_f32_to_ggml_row(GgmlType dst_type, const float* src, void* dst, si
             }
             return;
         }
+        case GgmlType::Q4_1: {
+            auto* out = static_cast<block_q4_1*>(dst);
+            const size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 32;
+                float mn = xb[0], mx = xb[0];
+                for (size_t i = 1; i < 32; ++i) {
+                    if (xb[i] < mn) mn = xb[i];
+                    if (xb[i] > mx) mx = xb[i];
+                }
+                const float d  = (mx - mn) / 15.0f;
+                const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                out[b].d       = fp32_to_fp16(d);
+                out[b].m       = fp32_to_fp16(mn);
+                for (size_t j = 0; j < 16; ++j) {
+                    int q0 = static_cast<int>(std::nearbyintf((xb[j] - mn) * id));
+                    int q1 = static_cast<int>(std::nearbyintf((xb[j + 16] - mn) * id));
+                    if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                    if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                    out[b].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_0: {
+            auto* out = static_cast<block_q5_0*>(dst);
+            const size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 32;
+                float amax = 0.0f;
+                for (size_t i = 0; i < 32; ++i) {
+                    const float av = std::fabs(xb[i]);
+                    if (av > amax) amax = av;
+                }
+                const float d  = amax / 15.0f;
+                const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                out[b].d       = fp32_to_fp16(d);
+                uint32_t qh    = 0;
+                for (size_t j = 0; j < 16; ++j) {
+                    int q0 = static_cast<int>(std::nearbyintf(xb[j] * id)) + 16;
+                    int q1 = static_cast<int>(std::nearbyintf(xb[j + 16] * id)) + 16;
+                    if (q0 < 0) q0 = 0; else if (q0 > 31) q0 = 31;
+                    if (q1 < 0) q1 = 0; else if (q1 > 31) q1 = 31;
+                    if (q0 & 16) qh |= (1u << j);
+                    if (q1 & 16) qh |= (1u << (j + 16));
+                    out[b].qs[j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+                std::memcpy(out[b].qh, &qh, sizeof(uint32_t));
+            }
+            return;
+        }
+        case GgmlType::Q5_1: {
+            auto* out = static_cast<block_q5_1*>(dst);
+            const size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 32;
+                float mn = xb[0], mx = xb[0];
+                for (size_t i = 1; i < 32; ++i) {
+                    if (xb[i] < mn) mn = xb[i];
+                    if (xb[i] > mx) mx = xb[i];
+                }
+                const float d  = (mx - mn) / 31.0f;
+                const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                out[b].d       = fp32_to_fp16(d);
+                out[b].m       = fp32_to_fp16(mn);
+                uint32_t qh    = 0;
+                for (size_t j = 0; j < 16; ++j) {
+                    int q0 = static_cast<int>(std::nearbyintf((xb[j] - mn) * id));
+                    int q1 = static_cast<int>(std::nearbyintf((xb[j + 16] - mn) * id));
+                    if (q0 < 0) q0 = 0; else if (q0 > 31) q0 = 31;
+                    if (q1 < 0) q1 = 0; else if (q1 > 31) q1 = 31;
+                    if (q0 & 16) qh |= (1u << j);
+                    if (q1 & 16) qh |= (1u << (j + 16));
+                    out[b].qs[j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                }
+                std::memcpy(out[b].qh, &qh, sizeof(uint32_t));
+            }
+            return;
+        }
+        case GgmlType::IQ4_XS: {
+            auto* out = static_cast<block_iq4_xs*>(dst);
+            const size_t nb = k / 256;
+            auto nearest_nl = [](float sv) -> uint8_t {
+                int best_idx = 0;
+                float best_err = std::fabs(sv - static_cast<float>(kValuesIQ4NL[0]));
+                for (int c = 1; c < 16; ++c) {
+                    const float err = std::fabs(sv - static_cast<float>(kValuesIQ4NL[c]));
+                    if (err < best_err) {
+                        best_err = err;
+                        best_idx = c;
+                    }
+                }
+                return static_cast<uint8_t>(best_idx);
+            };
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 256;
+                float sc_f[8], max_sc = 0.0f;
+                for (int ib = 0; ib < 8; ++ib) {
+                    float amx = 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        const float av = std::fabs(xb[ib * 32 + l]);
+                        if (av > amx) amx = av;
+                    }
+                    sc_f[ib] = amx / 127.0f;
+                    if (sc_f[ib] > max_sc) max_sc = sc_f[ib];
+                }
+                out[b].d       = fp32_to_fp16(max_sc / 31.0f);
+                const float rd = fp16_to_fp32(out[b].d);
+                uint16_t sh    = 0;
+                std::memset(out[b].scales_l, 0, sizeof(out[b].scales_l));
+                for (int ib = 0; ib < 8; ++ib) {
+                    int ls = (rd > 0.0f) ? (static_cast<int>(std::nearbyintf(sc_f[ib] / rd)) + 32) : 32;
+                    if (ls < 0) ls = 0; else if (ls > 63) ls = 63;
+                    out[b].scales_l[ib / 2] |= static_cast<uint8_t>((ls & 0x0F) << (4 * (ib % 2)));
+                    sh |= static_cast<uint16_t>(((ls >> 4) & 3) << (2 * ib));
+                    const float dl = rd * static_cast<float>(ls - 32);
+                    const float id = (dl != 0.0f) ? (1.0f / dl) : 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t i0 = nearest_nl(xb[ib * 32 + j] * id);
+                        const uint8_t i1 = nearest_nl(xb[ib * 32 + j + 16] * id);
+                        out[b].qs[ib * 16 + j] = static_cast<uint8_t>(i0 | (i1 << 4));
+                    }
+                }
+                out[b].scales_h = sh;
+            }
+            return;
+        }
+        case GgmlType::TQ1_0: {
+            auto* out = static_cast<block_tq1_0*>(dst);
+            const size_t nb = k / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 256;
+                float amx = 0.0f;
+                for (int i = 0; i < 256; ++i) {
+                    const float av = std::fabs(xb[i]);
+                    if (av > amx) amx = av;
+                }
+                out[b].d       = fp32_to_fp16(amx);
+                const float rd = fp16_to_fp32(out[b].d);
+                const float id = (rd > 0.0f) ? (1.0f / rd) : 0.0f;
+                auto trit = [&](float v) -> uint32_t {
+                    int q = static_cast<int>(std::nearbyintf(v * id)) + 1;
+                    return static_cast<uint32_t>(q < 0 ? 0 : (q > 2 ? 2 : q));
+                };
+                for (int m = 0; m < 32; ++m) {
+                    const uint32_t r5 = trit(xb[0 * 32 + m]) * 81u + trit(xb[1 * 32 + m]) * 27u +
+                                        trit(xb[2 * 32 + m]) * 9u  + trit(xb[3 * 32 + m]) * 3u +
+                                        trit(xb[4 * 32 + m]);
+                    out[b].qs[m] = static_cast<uint8_t>((r5 * 256u + 242u) / 243u);
+                }
+                for (int m = 0; m < 16; ++m) {
+                    const uint32_t r5 = trit(xb[160 + 0 * 16 + m]) * 81u + trit(xb[160 + 1 * 16 + m]) * 27u +
+                                        trit(xb[160 + 2 * 16 + m]) * 9u  + trit(xb[160 + 3 * 16 + m]) * 3u +
+                                        trit(xb[160 + 4 * 16 + m]);
+                    out[b].qs[32 + m] = static_cast<uint8_t>((r5 * 256u + 242u) / 243u);
+                }
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t r4 = trit(xb[240 + 0 * 4 + m]) * 27u + trit(xb[240 + 1 * 4 + m]) * 9u +
+                                        trit(xb[240 + 2 * 4 + m]) * 3u  + trit(xb[240 + 3 * 4 + m]);
+                    out[b].qh[m] = static_cast<uint8_t>((r4 * 256u + 80u) / 81u);
+                }
+            }
+            return;
+        }
+        case GgmlType::TQ2_0: {
+            auto* out = static_cast<block_tq2_0*>(dst);
+            const size_t nb = k / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src + b * 256;
+                float amx = 0.0f;
+                for (int i = 0; i < 256; ++i) {
+                    const float av = std::fabs(xb[i]);
+                    if (av > amx) amx = av;
+                }
+                out[b].d       = fp32_to_fp16(amx);
+                const float rd = fp16_to_fp32(out[b].d);
+                const float id = (rd > 0.0f) ? (1.0f / rd) : 0.0f;
+                std::memset(out[b].qs, 0, sizeof(out[b].qs));
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    for (int shift = 0; shift < 4; ++shift) {
+                        for (int l = 0; l < 32; ++l) {
+                            int q = static_cast<int>(std::nearbyintf(xb[chunk * 128 + shift * 32 + l] * id)) + 1;
+                            if (q < 0) q = 0; else if (q > 2) q = 2;
+                            out[b].qs[chunk * 32 + l] |= static_cast<uint8_t>(q << (2 * shift));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         case GgmlType::IQ4_NL: {
             auto* out = static_cast<block_iq4_nl*>(dst);
             const size_t nb = k / 32;

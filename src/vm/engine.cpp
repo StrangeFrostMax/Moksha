@@ -159,19 +159,36 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                     sizeof(float))
                                  : 0;
 
+    const size_t min_req = kv_est + gdn_est + (4ULL << 20);
+
+    // Resolve MOKSHA_IO_AUTO: if model + KV + scratch comfortably fits in available system RAM
+    // (and neither .moksha.bp sidecar nor partial slot_fraction was requested), select zero-copy RESIDENT!
+    moksha_io_regime_t eff_regime = cfg_.io_regime;
+    if (eff_regime == MOKSHA_IO_AUTO) {
+        const bool has_bp       = (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]);
+        const bool partial_frac = (cfg_.expert_slot_fraction > 0.0f && cfg_.expert_slot_fraction < 0.999f);
+        const uint64_t avail    = pal::system_avail_ram_bytes();
+        const uint64_t res_need = gguf_.file().file_size + min_req + (64ULL << 20);
+        if (!has_bp && !partial_frac && use_mmap &&
+            ((cfg_.ram_budget_bytes == 0 && (avail == 0 || res_need <= (avail * 3) / 4)) ||
+             (cfg_.ram_budget_bytes >= res_need))) {
+            eff_regime = MOKSHA_IO_RESIDENT;
+        }
+    }
+
     // Accurate StaticArena sizing: in zero-copy RESIDENT (without sidecar), P-slots are NOT allocated;
     // in PAGED_ASYNC, size arena to backbone + slot_fraction * expert_bytes + working buffers!
     size_t backbone_est = use_mmap ? (16ULL << 20) : static_cast<size_t>(gguf_.file().file_size);
     size_t moe_est      = 0;
     if (hp_.is_moe()) {
-        if (!use_mmap || cfg_.bitplane_sidecar_path != nullptr || cfg_.io_regime == MOKSHA_IO_PAGED_ASYNC) {
+        if (!use_mmap || (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) ||
+            eff_regime != MOKSHA_IO_RESIDENT) {
             moe_est = static_cast<size_t>(gguf_.file().file_size + (48ULL << 20));
         } else {
             moe_est = (32ULL << 20);
         }
     }
 
-    const size_t min_req   = kv_est + gdn_est + (4ULL << 20);
     const size_t auto_cap  = min_req + (64ULL << 20) + backbone_est + moe_est;
     const size_t arena_cap = (cfg_.ram_budget_bytes > 0) ? static_cast<size_t>(cfg_.ram_budget_bytes) : auto_cap;
 
@@ -233,7 +250,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
         const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
-        if (!physical_store_.init(gguf_, hp_, expert_idx_, cfg_.io_regime,
+        if (!physical_store_.init(gguf_, hp_, expert_idx_, eff_regime,
                                   cfg_.expert_slot_fraction, io_t, arena_,
                                   cfg_.bitplane_tail_threshold)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
@@ -530,6 +547,15 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
         parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
         parallel_gemv(lb.wk, h_norm_, act_q8k_, act_q80_, k_buf_);
         parallel_gemv(lb.wv, h_norm_, act_q8k_, act_q80_, v_buf_);
+        if (lb.q_bias_f32) {
+            for (uint32_t i = 0; i < q_dim; ++i) q_buf_[i] += lb.q_bias_f32[i];
+        }
+        if (lb.k_bias_f32) {
+            for (uint32_t i = 0; i < k_dim; ++i) k_buf_[i] += lb.k_bias_f32[i];
+        }
+        if (lb.v_bias_f32) {
+            for (uint32_t i = 0; i < v_dim; ++i) v_buf_[i] += lb.v_bias_f32[i];
+        }
 
         if (lb.q_norm_f32) {
             for (uint32_t h = 0; h < hp_.n_heads; ++h) {
@@ -557,6 +583,9 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
     if (ao_dim % QK_K == 0) kernels_.quantize_q8_K(attn_out_, act_q8k_, ao_dim, nullptr, nullptr);
     if (ao_dim % QK8_0 == 0) kernels_.quantize_q8_0(attn_out_, act_q80_, ao_dim, nullptr);
     parallel_gemv(lb.wo, attn_out_, act_q8k_, act_q80_, out_proj);
+    if (lb.o_bias_f32) {
+        for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += lb.o_bias_f32[i];
+    }
 }
 
 void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_prefill,

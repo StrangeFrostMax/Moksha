@@ -36,11 +36,15 @@ struct LayerBindings {
     const float*        q_norm_f32       = nullptr; // Per-head Q RMSNorm (Qwen3 / Qwen 3.8 Flash / GLM-5 / FLINT)
     const float*        k_norm_f32       = nullptr; // Per-head K RMSNorm
 
-    // Standard Attention / GDN QKV projections
+    // Standard Attention / GDN QKV projections (+ optional Qwen2/Phi linear biases)
     TensorBinding       wq;
     TensorBinding       wk;
     TensorBinding       wv;
     TensorBinding       wo;
+    const float*        q_bias_f32       = nullptr;
+    const float*        k_bias_f32       = nullptr;
+    const float*        v_bias_f32       = nullptr;
+    const float*        o_bias_f32       = nullptr;
 
     // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention (MLA)
     TensorBinding       wq_a;                       // [q_lora_rank, d_model]

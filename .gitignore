@@ -4,6 +4,7 @@ build-*/
 out/
 dist/
 *.o
+*.d
 *.obj
 *.a
 *.lib
@@ -21,6 +22,7 @@ dist/
 !tests/fixtures/*.bin
 runs/
 traces/
+google_drive/
 
 # IDE & OS files
 .vscode/

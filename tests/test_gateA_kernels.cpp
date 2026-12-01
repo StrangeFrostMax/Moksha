@@ -60,13 +60,16 @@ int main() {
     CHECK(zmask_ref == 0 && zmask_opt == 0, "Non-zero input must produce 0 exact_zero_mask");
 
     const moksha::GgmlType formats[] = {
-        moksha::GgmlType::F32,    moksha::GgmlType::F16,   moksha::GgmlType::BF16,
-        moksha::GgmlType::Q4_0,   moksha::GgmlType::Q8_0,  moksha::GgmlType::IQ4_NL,
-        moksha::GgmlType::Q2_K,   moksha::GgmlType::Q3_K,  moksha::GgmlType::Q4_K,
-        moksha::GgmlType::Q5_K,   moksha::GgmlType::Q6_K
+        moksha::GgmlType::F32,    moksha::GgmlType::F16,    moksha::GgmlType::BF16,
+        moksha::GgmlType::Q4_0,   moksha::GgmlType::Q4_1,   moksha::GgmlType::Q5_0,
+        moksha::GgmlType::Q5_1,   moksha::GgmlType::Q8_0,   moksha::GgmlType::IQ4_NL,
+        moksha::GgmlType::IQ4_XS, moksha::GgmlType::Q2_K,   moksha::GgmlType::Q3_K,
+        moksha::GgmlType::Q4_K,   moksha::GgmlType::Q5_K,   moksha::GgmlType::Q6_K,
+        moksha::GgmlType::TQ1_0,  moksha::GgmlType::TQ2_0
     };
     const char* fmt_names[] = {
-        "F32", "F16", "BF16", "Q4_0", "Q8_0", "IQ4_NL", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"
+        "F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL",
+        "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "TQ1_0", "TQ2_0"
     };
 
     for (size_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]); ++fi) {
