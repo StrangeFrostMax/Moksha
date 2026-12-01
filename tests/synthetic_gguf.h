@@ -1,0 +1,501 @@
+#ifndef MOKSHA_TESTS_SYNTHETIC_GGUF_H
+#define MOKSHA_TESTS_SYNTHETIC_GGUF_H
+
+#include "src/core/types.h"
+#include "src/kernels/dispatch.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace moksha::test {
+
+// ============================================================================
+// Pure C++20 Zero-Dependency GGUF v3 Binary Synthesizer
+// Generates valid, spec-compliant GGUF v3 files (dense, hybrid GDN/SWA, MoE,
+// MTP-equipped) in any quantization format for deterministic gate verification.
+// ============================================================================
+class GgufBuilder {
+public:
+    void add_kv_str(const char* key, const char* val) {
+        KvItem it{};
+        it.key = key;
+        it.type = 8; // STRING
+        append_str(it.raw, val);
+        kvs_.push_back(it);
+    }
+
+    void add_kv_u32(const char* key, uint32_t val) {
+        KvItem it{};
+        it.key = key;
+        it.type = 4; // UINT32
+        append_pod(it.raw, val);
+        kvs_.push_back(it);
+    }
+
+    void add_kv_f32(const char* key, float val) {
+        KvItem it{};
+        it.key = key;
+        it.type = 6; // FLOAT32
+        append_pod(it.raw, val);
+        kvs_.push_back(it);
+    }
+
+    void add_kv_bool(const char* key, bool val) {
+        KvItem it{};
+        it.key = key;
+        it.type = 7; // BOOL
+        const uint8_t b = val ? 1u : 0u;
+        append_pod(it.raw, b);
+        kvs_.push_back(it);
+    }
+
+    void add_kv_str_array(const char* key, const std::vector<std::string>& arr) {
+        KvItem it{};
+        it.key = key;
+        it.type = 9; // ARRAY
+        const uint32_t elem_t = 8; // STRING
+        const uint64_t count  = arr.size();
+        append_pod(it.raw, elem_t);
+        append_pod(it.raw, count);
+        for (const auto& s : arr) append_str(it.raw, s.c_str());
+        kvs_.push_back(it);
+    }
+
+    void add_kv_f32_array(const char* key, const std::vector<float>& arr) {
+        KvItem it{};
+        it.key = key;
+        it.type = 9;
+        const uint32_t elem_t = 6; // FLOAT32
+        const uint64_t count  = arr.size();
+        append_pod(it.raw, elem_t);
+        append_pod(it.raw, count);
+        for (float v : arr) append_pod(it.raw, v);
+        kvs_.push_back(it);
+    }
+
+    void add_kv_i32_array(const char* key, const std::vector<int32_t>& arr) {
+        KvItem it{};
+        it.key = key;
+        it.type = 9;
+        const uint32_t elem_t = 5; // INT32
+        const uint64_t count  = arr.size();
+        append_pod(it.raw, elem_t);
+        append_pod(it.raw, count);
+        for (int32_t v : arr) append_pod(it.raw, v);
+        kvs_.push_back(it);
+    }
+
+    void add_tensor_1d_f32(const char* name, uint64_t ne0, const float* vals) {
+        TensorItem t{};
+        t.name   = name;
+        t.n_dims = 1;
+        t.ne[0]  = ne0;
+        t.type   = GgmlType::F32;
+        t.bytes.resize(ne0 * sizeof(float));
+        std::memcpy(t.bytes.data(), vals, t.bytes.size());
+        tensors_.push_back(std::move(t));
+    }
+
+    void add_tensor_2d(const char* name, uint64_t cols_ne0, uint64_t rows_ne1,
+                       GgmlType qtype, const float* f32_rows) {
+        TensorItem t{};
+        t.name   = name;
+        t.n_dims = 2;
+        t.ne[0]  = cols_ne0;
+        t.ne[1]  = rows_ne1;
+        t.type   = qtype;
+        const size_t rb = ggml_row_bytes(qtype, static_cast<size_t>(cols_ne0));
+        t.bytes.resize(static_cast<size_t>(rows_ne1) * rb);
+        for (uint64_t r = 0; r < rows_ne1; ++r) {
+            quantize_f32_to_ggml_row(qtype, f32_rows + r * cols_ne0,
+                                     t.bytes.data() + r * rb, static_cast<size_t>(cols_ne0));
+        }
+        tensors_.push_back(std::move(t));
+    }
+
+    void add_tensor_3d_experts(const char* name, uint64_t cols_ne0, uint64_t rows_ne1,
+                               uint64_t n_exp_ne2, GgmlType qtype, const float* f32_all) {
+        TensorItem t{};
+        t.name   = name;
+        t.n_dims = 3;
+        t.ne[0]  = cols_ne0;
+        t.ne[1]  = rows_ne1;
+        t.ne[2]  = n_exp_ne2;
+        t.type   = qtype;
+        const size_t rb         = ggml_row_bytes(qtype, static_cast<size_t>(cols_ne0));
+        const size_t total_rows = static_cast<size_t>(rows_ne1 * n_exp_ne2);
+        t.bytes.resize(total_rows * rb);
+        for (size_t r = 0; r < total_rows; ++r) {
+            quantize_f32_to_ggml_row(qtype, f32_all + r * cols_ne0,
+                                     t.bytes.data() + r * rb, static_cast<size_t>(cols_ne0));
+        }
+        tensors_.push_back(std::move(t));
+    }
+
+    bool write_to_file(const char* path, uint64_t alignment = 4096) const {
+        std::vector<uint8_t> hdr;
+        hdr.reserve(65536);
+
+        // Magic "GGUF", version 3, tensor_count, kv_count
+        hdr.push_back('G'); hdr.push_back('G'); hdr.push_back('U'); hdr.push_back('F');
+        const uint32_t ver   = 3;
+        const uint64_t n_ten = tensors_.size();
+        const uint64_t n_kv  = kvs_.size() + 1; // + general.alignment
+        append_pod(hdr, ver);
+        append_pod(hdr, n_ten);
+        append_pod(hdr, n_kv);
+
+        // Emit general.alignment first
+        append_str(hdr, "general.alignment");
+        const uint32_t u32_type = 4;
+        const uint32_t align32  = static_cast<uint32_t>(alignment);
+        append_pod(hdr, u32_type);
+        append_pod(hdr, align32);
+
+        for (const auto& kv : kvs_) {
+            append_str(hdr, kv.key.c_str());
+            append_pod(hdr, kv.type);
+            hdr.insert(hdr.end(), kv.raw.begin(), kv.raw.end());
+        }
+
+        // Compute aligned relative offsets for all tensors
+        std::vector<uint64_t> rel_offs(tensors_.size(), 0);
+        uint64_t cur_rel = 0;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            cur_rel     = align_up_u64(cur_rel, alignment);
+            rel_offs[i] = cur_rel;
+            cur_rel    += tensors_[i].bytes.size();
+        }
+
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const auto& t = tensors_[i];
+            append_str(hdr, t.name.c_str());
+            append_pod(hdr, t.n_dims);
+            for (uint32_t d = 0; d < t.n_dims; ++d) append_pod(hdr, t.ne[d]);
+            const uint32_t qt = static_cast<uint32_t>(t.type);
+            append_pod(hdr, qt);
+            append_pod(hdr, rel_offs[i]);
+        }
+
+        const uint64_t data_off = align_up_u64(hdr.size(), alignment);
+        hdr.resize(static_cast<size_t>(data_off), 0);
+
+        FILE* fp = std::fopen(path, "wb");
+        if (!fp) return false;
+        if (std::fwrite(hdr.data(), 1, hdr.size(), fp) != hdr.size()) {
+            std::fclose(fp);
+            return false;
+        }
+
+        uint64_t written_rel = 0;
+        std::vector<uint8_t> pad(static_cast<size_t>(alignment), 0);
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            if (rel_offs[i] > written_rel) {
+                const size_t gap = static_cast<size_t>(rel_offs[i] - written_rel);
+                if (std::fwrite(pad.data(), 1, gap, fp) != gap) {
+                    std::fclose(fp);
+                    return false;
+                }
+                written_rel += gap;
+            }
+            const auto& b = tensors_[i].bytes;
+            if (std::fwrite(b.data(), 1, b.size(), fp) != b.size()) {
+                std::fclose(fp);
+                return false;
+            }
+            written_rel += b.size();
+        }
+        // Pad final file size to 4096B sector boundary for O_DIRECT compatibility!
+        const uint64_t end_aligned = align_up_u64(data_off + written_rel, 4096);
+        const size_t tail_gap      = static_cast<size_t>(end_aligned - (data_off + written_rel));
+        if (tail_gap > 0) {
+            (void)std::fwrite(pad.data(), 1, tail_gap, fp);
+        }
+        std::fclose(fp);
+        return true;
+    }
+
+private:
+    struct KvItem {
+        std::string          key;
+        uint32_t             type;
+        std::vector<uint8_t> raw;
+    };
+    struct TensorItem {
+        std::string          name;
+        uint32_t             n_dims;
+        uint64_t             ne[4]{1, 1, 1, 1};
+        GgmlType             type;
+        std::vector<uint8_t> bytes;
+    };
+
+    template <typename T>
+    static void append_pod(std::vector<uint8_t>& buf, const T& val) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&val);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+
+    static void append_str(std::vector<uint8_t>& buf, const char* s) {
+        const uint64_t len = std::strlen(s);
+        append_pod(buf, len);
+        buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(s),
+                   reinterpret_cast<const uint8_t*>(s) + len);
+    }
+
+    std::vector<KvItem>     kvs_;
+    std::vector<TensorItem> tensors_;
+};
+
+// Populate a realistic synthetic BPE vocabulary (256 byte tokens + common merges)
+inline void add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
+    // Build GPT-2 byte->unicode table identically so every byte 0..255 is representable!
+    uint16_t byte_to_cp[256];
+    bool direct[256] = {};
+    for (int c = 33; c <= 126; ++c) direct[c] = true;
+    for (int c = 161; c <= 172; ++c) direct[c] = true;
+    for (int c = 174; c <= 255; ++c) direct[c] = true;
+    uint16_t extra = 256;
+    for (int i = 0; i < 256; ++i) {
+        byte_to_cp[i] = direct[i] ? static_cast<uint16_t>(i) : extra++;
+    }
+    auto encode_cp = [](uint16_t cp) -> std::string {
+        std::string s;
+        if (cp < 0x80) {
+            s.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        return s;
+    };
+    auto gpt2_str = [&](const char* raw) -> std::string {
+        std::string out;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+            out += encode_cp(byte_to_cp[*p]);
+        }
+        return out;
+    };
+
+    std::vector<std::string> tokens;
+    std::vector<int32_t>     ttypes;
+    std::vector<float>       scores;
+    tokens.reserve(n_vocab);
+    ttypes.reserve(n_vocab);
+    scores.reserve(n_vocab);
+
+    tokens.push_back("<unk>"); ttypes.push_back(2); scores.push_back(0.0f);
+    tokens.push_back("<s>");   ttypes.push_back(3); scores.push_back(0.0f);
+    tokens.push_back("</s>");  ttypes.push_back(3); scores.push_back(0.0f);
+
+    for (int i = 0; i < 256; ++i) {
+        tokens.push_back(encode_cp(byte_to_cp[i]));
+        ttypes.push_back(1);
+        scores.push_back(0.0f);
+    }
+
+    // Add merged BPE tokens and corresponding merge rules
+    std::vector<std::string> merges;
+    auto add_merge = [&](const char* left, const char* right) {
+        if (tokens.size() >= n_vocab) return;
+        std::string ls = gpt2_str(left);
+        std::string rs = gpt2_str(right);
+        tokens.push_back(ls + rs);
+        ttypes.push_back(1);
+        scores.push_back(0.0f);
+        merges.push_back(ls + " " + rs);
+    };
+
+    add_merge("M", "o");
+    add_merge("Mo", "k");
+    add_merge("Mok", "s");
+    add_merge("Moks", "h");
+    add_merge("Moksh", "a");
+    add_merge(" ", "i");
+    add_merge(" i", "s");
+    add_merge(" ", "f");
+    add_merge(" f", "a");
+    add_merge(" fa", "s");
+    add_merge(" fas", "t");
+
+    while (tokens.size() < n_vocab) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "tok_%zu", tokens.size());
+        tokens.push_back(buf);
+        ttypes.push_back(1);
+        scores.push_back(0.0f);
+    }
+
+    b.add_kv_str("tokenizer.ggml.model", "gpt2");
+    b.add_kv_str_array("tokenizer.ggml.tokens", tokens);
+    b.add_kv_i32_array("tokenizer.ggml.token_type", ttypes);
+    b.add_kv_f32_array("tokenizer.ggml.scores", scores);
+    b.add_kv_str_array("tokenizer.ggml.merges", merges);
+    b.add_kv_u32("tokenizer.ggml.bos_token_id", 1);
+    b.add_kv_u32("tokenizer.ggml.eos_token_id", 2);
+}
+
+inline void fill_deterministic_weights(std::vector<float>& buf, size_t n, uint64_t seed,
+                                       float scale = 0.08f) {
+    buf.resize(n);
+    SplitMix64 rng(seed);
+    for (size_t i = 0; i < n; ++i) {
+        buf[i] = (rng.next_f32_01() * 2.0f - 1.0f) * scale;
+    }
+}
+
+struct SynthModelSpec {
+    const char* arch             = "qwen3moe";
+    uint32_t    n_vocab          = 320;
+    uint32_t    n_layers         = 3;
+    uint32_t    d_model          = 256;
+    uint32_t    n_heads          = 4;
+    uint32_t    n_kv_heads       = 2;
+    uint32_t    n_ff             = 512;
+    uint32_t    n_ff_exp         = 256;
+    uint32_t    n_experts        = 8;     // 0 for dense
+    uint32_t    n_experts_used   = 2;
+    uint32_t    n_shared_experts = 1;
+    uint32_t    gdn_stride       = 0;
+    uint32_t    swa_window       = 0;
+    bool        relu2_ffn        = false;
+    bool        include_mtp      = false;
+    GgmlType    weight_type      = GgmlType::Q4_K;
+    GgmlType    expert_type      = GgmlType::Q4_0;
+};
+
+inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s) {
+    GgufBuilder b;
+    b.add_kv_str("general.architecture", s.arch);
+    add_standard_bpe_vocab(b, s.n_vocab);
+
+    char key[128];
+    auto k = [&](const char* suffix) -> const char* {
+        std::snprintf(key, sizeof(key), "%s.%s", s.arch, suffix);
+        return key;
+    };
+
+    b.add_kv_u32(k("context_length"), 2048);
+    b.add_kv_u32(k("embedding_length"), s.d_model);
+    b.add_kv_u32(k("block_count"), s.n_layers);
+    b.add_kv_u32(k("attention.head_count"), s.n_heads);
+    b.add_kv_u32(k("attention.head_count_kv"), s.n_kv_heads);
+    b.add_kv_u32(k("feed_forward_length"), s.n_ff);
+    b.add_kv_f32(k("attention.layer_norm_rms_epsilon"), 1e-5f);
+    b.add_kv_f32(k("rope.freq_base"), 10000.0f);
+    if (s.swa_window > 0) b.add_kv_u32(k("attention.sliding_window"), s.swa_window);
+    if (s.gdn_stride > 0) b.add_kv_u32("moksha.gdn_layer_stride", s.gdn_stride);
+    if (s.relu2_ffn) b.add_kv_str("moksha.activation", "relu2");
+
+    if (s.n_experts > 1) {
+        b.add_kv_u32(k("expert_count"), s.n_experts);
+        b.add_kv_u32(k("expert_used_count"), s.n_experts_used);
+        b.add_kv_u32(k("expert_feed_forward_length"), s.n_ff_exp);
+        if (s.n_shared_experts > 0) b.add_kv_u32(k("expert_shared_count"), s.n_shared_experts);
+    }
+
+    std::vector<float> w;
+    std::vector<float> ones(s.d_model, 1.0f);
+
+    fill_deterministic_weights(w, static_cast<size_t>(s.n_vocab) * s.d_model, 0x1001ULL, 0.12f);
+    b.add_tensor_2d("token_embd.weight", s.d_model, s.n_vocab, GgmlType::Q8_0, w.data());
+    b.add_tensor_1d_f32("output_norm.weight", s.d_model, ones.data());
+    fill_deterministic_weights(w, static_cast<size_t>(s.n_vocab) * s.d_model, 0x1002ULL, 0.10f);
+    b.add_tensor_2d("output.weight", s.d_model, s.n_vocab, s.weight_type, w.data());
+
+    if (s.include_mtp) {
+        fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.d_model, 0x1003ULL, 0.09f);
+        b.add_tensor_2d("mtp.proj.weight", s.d_model, s.d_model, s.weight_type, w.data());
+        b.add_tensor_1d_f32("mtp.norm.weight", s.d_model, ones.data());
+    }
+
+    const uint32_t hd     = s.d_model / s.n_heads;
+    const uint32_t q_dim  = s.n_heads * hd;
+    const uint32_t kv_dim = s.n_kv_heads * hd;
+
+    for (uint32_t l = 0; l < s.n_layers; ++l) {
+        char tname[128];
+        std::snprintf(tname, sizeof(tname), "blk.%u.attn_norm.weight", l);
+        b.add_tensor_1d_f32(tname, s.d_model, ones.data());
+
+        std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
+        fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+        b.add_tensor_2d(tname, s.d_model, q_dim, s.weight_type, w.data());
+
+        std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.weight", l);
+        fill_deterministic_weights(w, static_cast<size_t>(kv_dim) * s.d_model, 0x3000ULL + l * 31, 0.08f);
+        b.add_tensor_2d(tname, s.d_model, kv_dim, s.weight_type, w.data());
+
+        std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
+        fill_deterministic_weights(w, static_cast<size_t>(kv_dim) * s.d_model, 0x4000ULL + l * 31, 0.08f);
+        b.add_tensor_2d(tname, s.d_model, kv_dim, s.weight_type, w.data());
+
+        std::snprintf(tname, sizeof(tname), "blk.%u.attn_output.weight", l);
+        fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * q_dim, 0x5000ULL + l * 31, 0.08f);
+        b.add_tensor_2d(tname, q_dim, s.d_model, s.weight_type, w.data());
+
+        std::snprintf(tname, sizeof(tname), "blk.%u.ffn_norm.weight", l);
+        b.add_tensor_1d_f32(tname, s.d_model, ones.data());
+
+        if (s.n_experts > 1) {
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_inp.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.d_model, 0x6000ULL + l * 31, 0.25f);
+            b.add_tensor_2d(tname, s.d_model, s.n_experts, GgmlType::F32, w.data());
+
+            if (s.n_shared_experts > 0) {
+                if (!s.relu2_ffn) {
+                    std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_shexp.weight", l);
+                    fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x6100ULL + l, 0.06f);
+                    b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
+                }
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up_shexp.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x6200ULL + l, 0.06f);
+                b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down_shexp.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.n_ff, 0x6300ULL + l, 0.06f);
+                b.add_tensor_2d(tname, s.n_ff, s.d_model, s.weight_type, w.data());
+            }
+
+            if (!s.relu2_ffn) {
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_exps.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.n_ff_exp * s.d_model, 0x7000ULL + l, 0.08f);
+                b.add_tensor_3d_experts(tname, s.d_model, s.n_ff_exp, s.n_experts, s.expert_type, w.data());
+            }
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.n_ff_exp * s.d_model, 0x8000ULL + l, 0.08f);
+            b.add_tensor_3d_experts(tname, s.d_model, s.n_ff_exp, s.n_experts, s.expert_type, w.data());
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down_exps.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.d_model * s.n_ff_exp, 0x9000ULL + l, 0.08f);
+            b.add_tensor_3d_experts(tname, s.n_ff_exp, s.d_model, s.n_experts, s.expert_type, w.data());
+        } else {
+            if (!s.relu2_ffn) {
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x7100ULL + l, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
+            }
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x8100ULL + l, 0.08f);
+            // If relu2_ffn, bias an entire 256-row panel negative so ReLU^2 produces exact 0.0f superblocks!
+            if (s.relu2_ffn && s.n_ff >= 512) {
+                for (size_t r = 0; r < 256; ++r) {
+                    for (size_t c = 0; c < s.d_model; ++c) w[r * s.d_model + c] = -0.25f;
+                }
+            }
+            b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.n_ff, 0x9100ULL + l, 0.08f);
+            b.add_tensor_2d(tname, s.n_ff, s.d_model, s.weight_type, w.data());
+        }
+    }
+
+    return b.write_to_file(path, 4096);
+}
+
+} // namespace moksha::test
+
+#endif // MOKSHA_TESTS_SYNTHETIC_GGUF_H

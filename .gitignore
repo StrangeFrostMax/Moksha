@@ -16,6 +16,7 @@ dist/
 # Model artifacts, traces, and gate dumps
 *.gguf
 *.moksha
+*.bp
 *.bin
 !tests/fixtures/*.bin
 runs/

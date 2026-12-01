@@ -1,0 +1,531 @@
+#include "src/kernels/dispatch.h"
+#include <cmath>
+
+namespace moksha {
+
+// Declarations from quant_act.cpp
+void quantize_row_q8_K_ref(const float* x, block_q8_K* out_q8, size_t k,
+                           uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
+void quantize_row_q8_0_ref(const float* x, block_q8_0* out_q8, size_t k,
+                           uint64_t* out_exact_zero_mask) noexcept;
+
+namespace {
+
+MOKSHA_FORCE_INLINE void unpack_k4_scale_min(int j, const uint8_t* q, uint8_t* d, uint8_t* m) noexcept {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = static_cast<uint8_t>((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+MOKSHA_FORCE_INLINE void unpack_q3_scales(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t lo0 = scales[j] & 0x0F;
+        const uint8_t lo1 = scales[j] >> 4;
+        const uint8_t hi0 = (scales[8 + (j % 4)] >> (2 * (j / 4))) & 3;
+        const uint8_t hi1 = (scales[8 + (j % 4)] >> (2 * (j / 4 + 2))) & 3;
+        out_sc[j]     = static_cast<int8_t>((lo0 | (hi0 << 4)) - 32);
+        out_sc[j + 8] = static_cast<int8_t>((lo1 | (hi1 << 4)) - 32);
+    }
+}
+
+void scalar_dequant_row(GgmlType w_type, const void* MOKSHA_RESTRICT src_row,
+                        float* MOKSHA_RESTRICT dst, size_t k) noexcept {
+    switch (w_type) {
+        case GgmlType::F32:
+            std::memcpy(dst, src_row, k * sizeof(float));
+            return;
+        case GgmlType::F16: {
+            const auto* s = static_cast<const uint16_t*>(src_row);
+            for (size_t i = 0; i < k; ++i) dst[i] = fp16_to_fp32(s[i]);
+            return;
+        }
+        case GgmlType::BF16: {
+            const auto* s = static_cast<const uint16_t*>(src_row);
+            for (size_t i = 0; i < k; ++i) dst[i] = bf16_to_fp32(s[i]);
+            return;
+        }
+        case GgmlType::Q8_0: {
+            const auto* b = static_cast<const block_q8_0*>(src_row);
+            for (size_t bi = 0; bi < k / 32; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (size_t j = 0; j < 32; ++j) dst[bi * 32 + j] = d * b[bi].qs[j];
+            }
+            return;
+        }
+        case GgmlType::Q4_0: {
+            const auto* b = static_cast<const block_q4_0*>(src_row);
+            for (size_t bi = 0; bi < k / 32; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (size_t j = 0; j < 16; ++j) {
+                    dst[bi * 32 + j]      = d * (static_cast<int>(b[bi].qs[j] & 0x0F) - 8);
+                    dst[bi * 32 + j + 16] = d * (static_cast<int>(b[bi].qs[j] >> 4) - 8);
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ4_NL: {
+            const auto* b = static_cast<const block_iq4_nl*>(src_row);
+            for (size_t bi = 0; bi < k / 32; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (size_t j = 0; j < 16; ++j) {
+                    dst[bi * 32 + j]      = d * kValuesIQ4NL[b[bi].qs[j] & 0x0F];
+                    dst[bi * 32 + j + 16] = d * kValuesIQ4NL[b[bi].qs[j] >> 4];
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_K: {
+            const auto* b = static_cast<const block_q4_K*>(src_row);
+            for (size_t bi = 0; bi < k / 256; ++bi) {
+                const float d    = fp16_to_fp32(b[bi].d);
+                const float dmin = fp16_to_fp32(b[bi].dmin);
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                    uint8_t sc0, m0, sc1, m1;
+                    unpack_k4_scale_min(2 * chunk + 0, b[bi].scales, &sc0, &m0);
+                    unpack_k4_scale_min(2 * chunk + 1, b[bi].scales, &sc1, &m1);
+                    const float d0 = d * sc0, min0 = dmin * m0;
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const uint8_t* q = b[bi].qs + chunk * 32;
+                    float* y = dst + bi * 256 + chunk * 64;
+                    for (int l = 0; l < 32; ++l) {
+                        y[l]      = d0 * (q[l] & 0x0F) - min0;
+                        y[l + 32] = d1 * (q[l] >> 4) - min1;
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_K: {
+            const auto* b = static_cast<const block_q5_K*>(src_row);
+            for (size_t bi = 0; bi < k / 256; ++bi) {
+                const float d    = fp16_to_fp32(b[bi].d);
+                const float dmin = fp16_to_fp32(b[bi].dmin);
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                    uint8_t sc0, m0, sc1, m1;
+                    unpack_k4_scale_min(2 * chunk + 0, b[bi].scales, &sc0, &m0);
+                    unpack_k4_scale_min(2 * chunk + 1, b[bi].scales, &sc1, &m1);
+                    const float d0 = d * sc0, min0 = dmin * m0;
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const uint8_t* q  = b[bi].qs + chunk * 32;
+                    const uint8_t u0  = static_cast<uint8_t>(1u << (2 * chunk));
+                    const uint8_t u1  = static_cast<uint8_t>(1u << (2 * chunk + 1));
+                    float* y = dst + bi * 256 + chunk * 64;
+                    for (int l = 0; l < 32; ++l) {
+                        y[l]      = d0 * ((q[l] & 0x0F) + ((b[bi].qh[l] & u0) ? 16 : 0)) - min0;
+                        y[l + 32] = d1 * ((q[l] >> 4) + ((b[bi].qh[l] & u1) ? 16 : 0)) - min1;
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q6_K: {
+            const auto* b = static_cast<const block_q6_K*>(src_row);
+            for (size_t bi = 0; bi < k / 256; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* ql = b[bi].ql + half * 64;
+                    const uint8_t* qh = b[bi].qh + half * 32;
+                    const int8_t*  sc = b[bi].scales + half * 8;
+                    float* y = dst + bi * 256 + half * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 = static_cast<int>((ql[l + 0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const int q2 = static_cast<int>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[l + 0]  = d * sc[is + 0] * q1;
+                        y[l + 32] = d * sc[is + 2] * q2;
+                        y[l + 64] = d * sc[is + 4] * q3;
+                        y[l + 96] = d * sc[is + 6] * q4;
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q2_K: {
+            const auto* b = static_cast<const block_q2_K*>(src_row);
+            for (size_t bi = 0; bi < k / 256; ++bi) {
+                const float d    = fp16_to_fp32(b[bi].d);
+                const float dmin = fp16_to_fp32(b[bi].dmin);
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    const uint8_t* q = b[bi].qs + chunk * 32;
+                    for (int shift = 0; shift < 4; ++shift) {
+                        for (int g = 0; g < 2; ++g) {
+                            const int sb = chunk * 8 + shift * 2 + g;
+                            const float dl = d * (b[bi].scales[sb] & 0x0F);
+                            const float ml = dmin * (b[bi].scales[sb] >> 4);
+                            float* y = dst + bi * 256 + sb * 16;
+                            for (int l = 0; l < 16; ++l) {
+                                y[l] = dl * ((q[g * 16 + l] >> (2 * shift)) & 3) - ml;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q3_K: {
+            const auto* b = static_cast<const block_q3_K*>(src_row);
+            for (size_t bi = 0; bi < k / 256; ++bi) {
+                const float d = fp16_to_fp32(b[bi].d);
+                int8_t sc[16];
+                unpack_q3_scales(b[bi].scales, sc);
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    const uint8_t* q = b[bi].qs + chunk * 32;
+                    for (int shift = 0; shift < 4; ++shift) {
+                        const uint8_t hm_bit = static_cast<uint8_t>(1u << (chunk * 4 + shift));
+                        for (int g = 0; g < 2; ++g) {
+                            const int sb = chunk * 8 + shift * 2 + g;
+                            const float dl = d * sc[sb];
+                            float* y = dst + bi * 256 + sb * 16;
+                            for (int l = 0; l < 16; ++l) {
+                                const int qv = ((q[g * 16 + l] >> (2 * shift)) & 3) -
+                                               ((b[bi].hmask[g * 16 + l] & hm_bit) ? 0 : 4);
+                                y[l] = dl * qv;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        default:
+            MOKSHA_ASSERT(false, "Unsupported GgmlType in scalar_dequant_row");
+    }
+}
+
+void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
+                      const float* MOKSHA_RESTRICT x_f32,
+                      const block_q8_K* MOKSHA_RESTRICT x_q8k,
+                      const block_q8_0* MOKSHA_RESTRICT x_q80,
+                      float* MOKSHA_RESTRICT y_out,
+                      size_t n_rows, size_t k,
+                      uint64_t exact_zero_mask, bool /*is_cold_stream*/) noexcept {
+    const size_t row_bytes = ggml_row_bytes(w_type, k);
+    const auto* w_base     = static_cast<const uint8_t*>(w_rows);
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const uint8_t* wr = w_base + r * row_bytes;
+        double sum = 0.0;
+
+        switch (w_type) {
+            case GgmlType::F32: {
+                const auto* wf = reinterpret_cast<const float*>(wr);
+                const size_t n_sb = k / 256;
+                if (n_sb > 0 && k % 256 == 0) {
+                    for (size_t sb = 0; sb < n_sb; ++sb) {
+                        if (sb < 64 && ((exact_zero_mask >> sb) & 1ULL)) continue;
+                        for (size_t i = 0; i < 256; ++i) {
+                            sum += static_cast<double>(wf[sb * 256 + i]) * x_f32[sb * 256 + i];
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < k; ++i) sum += static_cast<double>(wf[i]) * x_f32[i];
+                }
+                break;
+            }
+            case GgmlType::F16: {
+                const auto* wh = reinterpret_cast<const uint16_t*>(wr);
+                for (size_t i = 0; i < k; ++i) {
+                    if ((i / 256) < 64 && ((exact_zero_mask >> (i / 256)) & 1ULL)) {
+                        i += 255;
+                        continue;
+                    }
+                    sum += static_cast<double>(fp16_to_fp32(wh[i])) * x_f32[i];
+                }
+                break;
+            }
+            case GgmlType::BF16: {
+                const auto* wb = reinterpret_cast<const uint16_t*>(wr);
+                for (size_t i = 0; i < k; ++i) {
+                    if ((i / 256) < 64 && ((exact_zero_mask >> (i / 256)) & 1ULL)) {
+                        i += 255;
+                        continue;
+                    }
+                    sum += static_cast<double>(bf16_to_fp32(wb[i])) * x_f32[i];
+                }
+                break;
+            }
+            case GgmlType::Q8_0: {
+                const auto* wb = reinterpret_cast<const block_q8_0*>(wr);
+                const size_t nb = k / 32;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    const float dx = fp16_to_fp32(x_q80[b].d);
+                    int32_t isum = 0;
+                    for (size_t j = 0; j < 32; ++j) isum += wb[b].qs[j] * x_q80[b].qs[j];
+                    sum += static_cast<double>(dw * dx) * isum;
+                }
+                break;
+            }
+            case GgmlType::Q4_0: {
+                const auto* wb = reinterpret_cast<const block_q4_0*>(wr);
+                const size_t nb = k / 32;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    const float dx = fp16_to_fp32(x_q80[b].d);
+                    int32_t isum = 0;
+                    for (size_t j = 0; j < 16; ++j) {
+                        isum += (static_cast<int>(wb[b].qs[j] & 0x0F) - 8) * x_q80[b].qs[j];
+                        isum += (static_cast<int>(wb[b].qs[j] >> 4) - 8) * x_q80[b].qs[j + 16];
+                    }
+                    sum += static_cast<double>(dw * dx) * isum;
+                }
+                break;
+            }
+            case GgmlType::IQ4_NL: {
+                const auto* wb = reinterpret_cast<const block_iq4_nl*>(wr);
+                const size_t nb = k / 32;
+                for (size_t b = 0; b < nb; ++b) {
+                    if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                    const float dw = fp16_to_fp32(wb[b].d);
+                    const float dx = fp16_to_fp32(x_q80[b].d);
+                    int32_t isum = 0;
+                    for (size_t j = 0; j < 16; ++j) {
+                        isum += kValuesIQ4NL[wb[b].qs[j] & 0x0F] * x_q80[b].qs[j];
+                        isum += kValuesIQ4NL[wb[b].qs[j] >> 4] * x_q80[b].qs[j + 16];
+                    }
+                    sum += static_cast<double>(dw * dx) * isum;
+                }
+                break;
+            }
+            case GgmlType::Q4_K: {
+                const auto* wb = reinterpret_cast<const block_q4_K*>(wr);
+                const size_t nb = k / 256;
+                for (size_t b = 0; b < nb; ++b) {
+                    if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                    const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                    const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
+                    int32_t sum_sc = 0, sum_min = 0;
+                    for (int chunk = 0; chunk < 4; ++chunk) {
+                        uint8_t sc0, m0, sc1, m1;
+                        unpack_k4_scale_min(2 * chunk + 0, wb[b].scales, &sc0, &m0);
+                        unpack_k4_scale_min(2 * chunk + 1, wb[b].scales, &sc1, &m1);
+                        const uint8_t* q  = wb[b].qs + chunk * 32;
+                        const int8_t*  xq = x_q8k[b].qs + chunk * 64;
+                        int32_t dot0 = 0, dot1 = 0;
+                        for (int l = 0; l < 32; ++l) {
+                            dot0 += (q[l] & 0x0F) * xq[l];
+                            dot1 += (q[l] >> 4) * xq[l + 32];
+                        }
+                        sum_sc  += sc0 * dot0 + sc1 * dot1;
+                        sum_min += m0 * (x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1]) +
+                                   m1 * (x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3]);
+                    }
+                    sum += static_cast<double>(d) * sum_sc - static_cast<double>(dmin) * sum_min;
+                }
+                break;
+            }
+            case GgmlType::Q5_K: {
+                const auto* wb = reinterpret_cast<const block_q5_K*>(wr);
+                const size_t nb = k / 256;
+                for (size_t b = 0; b < nb; ++b) {
+                    if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                    const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                    const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
+                    int32_t sum_sc = 0, sum_min = 0;
+                    for (int chunk = 0; chunk < 4; ++chunk) {
+                        uint8_t sc0, m0, sc1, m1;
+                        unpack_k4_scale_min(2 * chunk + 0, wb[b].scales, &sc0, &m0);
+                        unpack_k4_scale_min(2 * chunk + 1, wb[b].scales, &sc1, &m1);
+                        const uint8_t* q  = wb[b].qs + chunk * 32;
+                        const int8_t*  xq = x_q8k[b].qs + chunk * 64;
+                        const uint8_t u0  = static_cast<uint8_t>(1u << (2 * chunk));
+                        const uint8_t u1  = static_cast<uint8_t>(1u << (2 * chunk + 1));
+                        int32_t dot0 = 0, dot1 = 0;
+                        for (int l = 0; l < 32; ++l) {
+                            dot0 += ((q[l] & 0x0F) + ((wb[b].qh[l] & u0) ? 16 : 0)) * xq[l];
+                            dot1 += ((q[l] >> 4) + ((wb[b].qh[l] & u1) ? 16 : 0)) * xq[l + 32];
+                        }
+                        sum_sc  += sc0 * dot0 + sc1 * dot1;
+                        sum_min += m0 * (x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1]) +
+                                   m1 * (x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3]);
+                    }
+                    sum += static_cast<double>(d) * sum_sc - static_cast<double>(dmin) * sum_min;
+                }
+                break;
+            }
+            case GgmlType::Q6_K: {
+                const auto* wb = reinterpret_cast<const block_q6_K*>(wr);
+                const size_t nb = k / 256;
+                for (size_t b = 0; b < nb; ++b) {
+                    if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                    const float d = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                    int32_t isum = 0;
+                    for (int half = 0; half < 2; ++half) {
+                        const uint8_t* ql = wb[b].ql + half * 64;
+                        const uint8_t* qh = wb[b].qh + half * 32;
+                        const int8_t*  sc = wb[b].scales + half * 8;
+                        const int8_t*  xq = x_q8k[b].qs + half * 128;
+                        for (int l = 0; l < 32; ++l) {
+                            const int is = l / 16;
+                            const int q1 = static_cast<int>((ql[l + 0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                            const int q2 = static_cast<int>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                            const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            isum += sc[is + 0] * q1 * xq[l + 0] +
+                                    sc[is + 2] * q2 * xq[l + 32] +
+                                    sc[is + 4] * q3 * xq[l + 64] +
+                                    sc[is + 6] * q4 * xq[l + 96];
+                        }
+                    }
+                    sum += static_cast<double>(d) * isum;
+                }
+                break;
+            }
+            case GgmlType::Q2_K: {
+                const auto* wb = reinterpret_cast<const block_q2_K*>(wr);
+                const size_t nb = k / 256;
+                for (size_t b = 0; b < nb; ++b) {
+                    if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                    const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                    const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
+                    int32_t sum_sc = 0, sum_min = 0;
+                    for (int chunk = 0; chunk < 2; ++chunk) {
+                        const uint8_t* q = wb[b].qs + chunk * 32;
+                        for (int shift = 0; shift < 4; ++shift) {
+                            for (int g = 0; g < 2; ++g) {
+                                const int sb = chunk * 8 + shift * 2 + g;
+                                const int sc = wb[b].scales[sb] & 0x0F;
+                                const int mn = wb[b].scales[sb] >> 4;
+                                const int8_t* xq = x_q8k[b].qs + sb * 16;
+                                int32_t dot = 0;
+                                for (int l = 0; l < 16; ++l) {
+                                    dot += ((q[g * 16 + l] >> (2 * shift)) & 3) * xq[l];
+                                }
+                                sum_sc  += sc * dot;
+                                sum_min += mn * x_q8k[b].bsums[sb];
+                            }
+                        }
+                    }
+                    sum += static_cast<double>(d) * sum_sc - static_cast<double>(dmin) * sum_min;
+                }
+                break;
+            }
+            case GgmlType::Q3_K: {
+                const auto* wb = reinterpret_cast<const block_q3_K*>(wr);
+                const size_t nb = k / 256;
+                for (size_t b = 0; b < nb; ++b) {
+                    if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                    const float d = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                    int8_t sc[16];
+                    unpack_q3_scales(wb[b].scales, sc);
+                    int32_t isum = 0;
+                    for (int chunk = 0; chunk < 2; ++chunk) {
+                        const uint8_t* q = wb[b].qs + chunk * 32;
+                        for (int shift = 0; shift < 4; ++shift) {
+                            const uint8_t hm_bit = static_cast<uint8_t>(1u << (chunk * 4 + shift));
+                            for (int g = 0; g < 2; ++g) {
+                                const int sb = chunk * 8 + shift * 2 + g;
+                                const int8_t* xq = x_q8k[b].qs + sb * 16;
+                                int32_t dot = 0;
+                                for (int l = 0; l < 16; ++l) {
+                                    const int qv = ((q[g * 16 + l] >> (2 * shift)) & 3) -
+                                                   ((wb[b].hmask[g * 16 + l] & hm_bit) ? 0 : 4);
+                                    dot += qv * xq[l];
+                                }
+                                isum += sc[sb] * dot;
+                            }
+                        }
+                    }
+                    sum += static_cast<double>(d) * isum;
+                }
+                break;
+            }
+            default:
+                MOKSHA_ASSERT(false, "Unsupported GgmlType in scalar_gemv_rows");
+        }
+
+        y_out[r] = static_cast<float>(sum);
+    }
+}
+
+void scalar_rmsnorm(float* MOKSHA_RESTRICT dst, const float* MOKSHA_RESTRICT x,
+                    const float* MOKSHA_RESTRICT weight, size_t d, float eps) noexcept {
+    double ss = 0.0;
+    for (size_t i = 0; i < d; ++i) {
+        ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(d)) + eps);
+    if (weight) {
+        for (size_t i = 0; i < d; ++i) dst[i] = x[i] * inv_rms * weight[i];
+    } else {
+        for (size_t i = 0; i < d; ++i) dst[i] = x[i] * inv_rms;
+    }
+}
+
+void scalar_rope_inplace(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint32_t head_dim,
+                         uint32_t pos, float freq_base, bool neox_style) noexcept {
+    const uint32_t half = head_dim / 2;
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        float* v = qk + static_cast<size_t>(h) * head_dim;
+        for (uint32_t i = 0; i < half; ++i) {
+            const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+            const float angle = static_cast<float>(pos) * freq;
+            const float c     = std::cos(angle);
+            const float s     = std::sin(angle);
+            if (neox_style) {
+                const float v0 = v[i];
+                const float v1 = v[i + half];
+                v[i]           = v0 * c - v1 * s;
+                v[i + half]    = v0 * s + v1 * c;
+            } else {
+                const float v0 = v[2 * i + 0];
+                const float v1 = v[2 * i + 1];
+                v[2 * i + 0]   = v0 * c - v1 * s;
+                v[2 * i + 1]   = v0 * s + v1 * c;
+            }
+        }
+    }
+}
+
+void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
+                      const float* MOKSHA_RESTRICT up, float* MOKSHA_RESTRICT out,
+                      size_t n) noexcept {
+    if (kind == ActKind::RELU2) {
+        for (size_t i = 0; i < n; ++i) {
+            const float u = up ? up[i] : gate[i];
+            const float r = (u > 0.0f) ? u : 0.0f;
+            out[i] = r * r;
+        }
+        return;
+    }
+    if (kind == ActKind::GELU) {
+        for (size_t i = 0; i < n; ++i) {
+            const float g = gate[i];
+            const float gelu = 0.5f * g * (1.0f + std::tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+            out[i] = gelu * up[i];
+        }
+        return;
+    }
+    // Default: SwiGLU = SiLU(gate) * up
+    for (size_t i = 0; i < n; ++i) {
+        const float g = gate[i];
+        const float silu = g / (1.0f + std::exp(-g));
+        out[i] = silu * up[i];
+    }
+}
+
+} // namespace
+
+const KernelTable& get_scalar_kernels() noexcept {
+    static const KernelTable kScalar = {
+        "scalar_ref_fp64acc",
+        &quantize_row_q8_K_ref,
+        &quantize_row_q8_0_ref,
+        &scalar_gemv_rows,
+        &scalar_dequant_row,
+        &scalar_rmsnorm,
+        &scalar_rope_inplace,
+        &scalar_act_fused
+    };
+    return kScalar;
+}
+
+} // namespace moksha

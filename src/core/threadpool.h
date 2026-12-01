@@ -1,0 +1,62 @@
+#ifndef MOKSHA_CORE_THREADPOOL_H
+#define MOKSHA_CORE_THREADPOOL_H
+
+#include "src/core/types.h"
+#include <atomic>
+#include <pthread.h>
+
+namespace moksha {
+
+using TileTaskFn = void (*)(uint32_t tile_idx, uint32_t thread_idx, void* ctx);
+
+// ============================================================================
+// Asymmetric Spin-Then-Futex Persistent Worker Pool + Atomic Tile Dispenser
+// Zero heap allocations per dispatch. Fast P-cores naturally pull more 64-row
+// micro-tiles than E-cores via relaxed fetch_add, eliminating stragglers.
+// ============================================================================
+class ThreadPool {
+public:
+    static constexpr uint32_t kMaxThreads = 64;
+
+    ThreadPool() noexcept = default;
+    ~ThreadPool() noexcept { shutdown(); }
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    bool init(uint32_t num_threads, const int32_t* cpu_affinity_ids = nullptr) noexcept;
+    void shutdown() noexcept;
+
+    uint32_t num_threads() const noexcept { return num_threads_; }
+
+    // Execute total_tiles [0 .. total_tiles) across persistent worker pool + calling thread 0
+    void parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* ctx) noexcept;
+
+private:
+    struct WorkerArg {
+        ThreadPool* pool;
+        uint32_t    thread_idx;
+        int32_t     cpu_id;
+    };
+
+    static void* worker_entry(void* raw) noexcept;
+    void         worker_loop(uint32_t thread_idx) noexcept;
+
+    uint32_t                 num_threads_ = 1;
+    bool                     running_     = false;
+    pthread_t                threads_[kMaxThreads]{};
+    WorkerArg                args_[kMaxThreads]{};
+
+    MOKSHA_ALIGN64 std::atomic<uint32_t> work_cursor_{0};
+    uint32_t                             total_tiles_ = 0;
+    TileTaskFn                           task_fn_     = nullptr;
+    void*                                task_ctx_    = nullptr;
+
+    MOKSHA_ALIGN64 std::atomic<uint32_t> generation_{0};
+    MOKSHA_ALIGN64 std::atomic<uint32_t> active_workers_{0};
+    MOKSHA_ALIGN64 std::atomic<bool>     stop_flag_{false};
+};
+
+} // namespace moksha
+
+#endif // MOKSHA_CORE_THREADPOOL_H

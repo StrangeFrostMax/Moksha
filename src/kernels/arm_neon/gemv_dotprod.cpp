@@ -1,0 +1,122 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+#include "src/kernels/dispatch.h"
+#include <arm_neon.h>
+
+namespace moksha {
+
+void neon_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
+void neon_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t pos,
+                       float freq_base, bool neox_style) noexcept;
+
+namespace {
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MOKSHA_TARGET_DOTPROD __attribute__((target("+dotprod")))
+#else
+#define MOKSHA_TARGET_DOTPROD
+#endif
+
+MOKSHA_FORCE_INLINE void unpack_k4_arm(int j, const uint8_t* q, uint8_t* d, uint8_t* m) noexcept {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = static_cast<uint8_t>((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_rows,
+                                                 const float* x_f32, const block_q8_K* x_q8k,
+                                                 const block_q8_0* x_q80, float* y_out,
+                                                 size_t n_rows, size_t k,
+                                                 uint64_t exact_zero_mask, bool is_cold) noexcept {
+    const size_t row_bytes = ggml_row_bytes(w_type, k);
+    const auto* w_base     = static_cast<const uint8_t*>(w_rows);
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const uint8_t* wr = w_base + r * row_bytes;
+
+        if (w_type == GgmlType::Q8_0) {
+            const auto* wb = reinterpret_cast<const block_q8_0*>(wr);
+            float sum = 0.0f;
+            for (size_t b = 0; b < k / 32; ++b) {
+                if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                const float d = fp16_to_fp32(wb[b].d) * fp16_to_fp32(x_q80[b].d);
+                int32x4_t acc0 = vdupq_n_s32(0);
+                int32x4_t acc1 = vdupq_n_s32(0);
+                acc0 = vdotq_s32(acc0, vld1q_s8(wb[b].qs + 0),  vld1q_s8(x_q80[b].qs + 0));
+                acc1 = vdotq_s32(acc1, vld1q_s8(wb[b].qs + 16), vld1q_s8(x_q80[b].qs + 16));
+                sum += d * static_cast<float>(vaddvq_s32(vaddq_s32(acc0, acc1)));
+            }
+            y_out[r] = sum;
+            continue;
+        }
+
+        if (w_type == GgmlType::IQ4_NL) {
+            const auto* wb = reinterpret_cast<const block_iq4_nl*>(wr);
+            const int8x16_t lut = vld1q_s8(kValuesIQ4NL);
+            const uint8x16_t m0f = vdupq_n_u8(0x0F);
+            float sum = 0.0f;
+            for (size_t b = 0; b < k / 32; ++b) {
+                if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                const float d = fp16_to_fp32(wb[b].d) * fp16_to_fp32(x_q80[b].d);
+                const uint8x16_t q = vld1q_u8(wb[b].qs);
+                // 1-cycle NEON vqtbl1q_s8 codebook lookup!
+                const int8x16_t w0 = vqtbl1q_s8(lut, vandq_u8(q, m0f));
+                const int8x16_t w1 = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+                int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(x_q80[b].qs + 0));
+                acc           = vdotq_s32(acc,            w1, vld1q_s8(x_q80[b].qs + 16));
+                sum += d * static_cast<float>(vaddvq_s32(acc));
+            }
+            y_out[r] = sum;
+            continue;
+        }
+
+        if (w_type == GgmlType::Q4_K) {
+            const auto* wb = reinterpret_cast<const block_q4_K*>(wr);
+            const uint8x16_t m0f = vdupq_n_u8(0x0F);
+            float total = 0.0f;
+            for (size_t b = 0; b < k / 256; ++b) {
+                if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
+                int32_t sum_sc = 0, sum_min = 0;
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                    uint8_t sc0, mn0, sc1, mn1;
+                    unpack_k4_arm(2 * chunk + 0, wb[b].scales, &sc0, &mn0);
+                    unpack_k4_arm(2 * chunk + 1, wb[b].scales, &sc1, &mn1);
+                    const uint8x16_t q0 = vld1q_u8(wb[b].qs + chunk * 32 + 0);
+                    const uint8x16_t q1 = vld1q_u8(wb[b].qs + chunk * 32 + 16);
+                    int32x4_t a0 = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(q0, m0f)), vld1q_s8(x_q8k[b].qs + chunk * 64 + 0));
+                    a0           = vdotq_s32(a0,             vreinterpretq_s8_u8(vandq_u8(q1, m0f)), vld1q_s8(x_q8k[b].qs + chunk * 64 + 16));
+                    int32x4_t a1 = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), vld1q_s8(x_q8k[b].qs + chunk * 64 + 32));
+                    a1           = vdotq_s32(a1,             vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(x_q8k[b].qs + chunk * 64 + 48));
+                    sum_sc  += sc0 * vaddvq_s32(a0) + sc1 * vaddvq_s32(a1);
+                    sum_min += mn0 * (x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1]) +
+                               mn1 * (x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3]);
+                }
+                total += d * static_cast<float>(sum_sc) - dmin * static_cast<float>(sum_min);
+            }
+            y_out[r] = total;
+            continue;
+        }
+
+        get_scalar_kernels().gemv_rows(w_type, wr, x_f32, x_q8k, x_q80, &y_out[r], 1, k,
+                                       exact_zero_mask, is_cold);
+    }
+}
+
+} // namespace
+
+void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept {
+    tbl->backend_name = "arm64_neon_dotprod_vtbl";
+    tbl->gemv_rows    = &arm_dotprod_gemv_rows;
+    tbl->rmsnorm      = &neon_rmsnorm;
+    tbl->rope_inplace = &neon_rope_inplace;
+}
+
+} // namespace moksha
+
+#endif // __aarch64__ || _M_ARM64

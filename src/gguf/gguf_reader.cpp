@@ -1,0 +1,387 @@
+#include "src/gguf/gguf_reader.h"
+
+namespace moksha {
+
+namespace {
+
+struct Cursor {
+    const uint8_t* base;
+    size_t         len;
+    size_t         pos;
+
+    bool read_bytes(void* dst, size_t n) noexcept {
+        if (pos + n > len) return false;
+        std::memcpy(dst, base + pos, n);
+        pos += n;
+        return true;
+    }
+
+    template <typename T>
+    bool read_pod(T* out) noexcept {
+        return read_bytes(out, sizeof(T));
+    }
+
+    bool skip(size_t n) noexcept {
+        if (pos + n > len) return false;
+        pos += n;
+        return true;
+    }
+
+    bool read_str(GgufStrView* out) noexcept {
+        uint64_t slen = 0;
+        if (!read_pod(&slen)) return false;
+        if (pos + slen > len) return false;
+        out->ptr = reinterpret_cast<const char*>(base + pos);
+        out->len = slen;
+        pos += static_cast<size_t>(slen);
+        return true;
+    }
+};
+
+size_t scalar_val_size(GgufValType t) noexcept {
+    switch (t) {
+        case GgufValType::UINT8:
+        case GgufValType::INT8:
+        case GgufValType::BOOL:    return 1;
+        case GgufValType::UINT16:
+        case GgufValType::INT16:   return 2;
+        case GgufValType::UINT32:
+        case GgufValType::INT32:
+        case GgufValType::FLOAT32: return 4;
+        case GgufValType::UINT64:
+        case GgufValType::INT64:
+        case GgufValType::FLOAT64: return 8;
+        default:                   return 0;
+    }
+}
+
+bool skip_gguf_value(Cursor& c, GgufValType t, GgufValType* out_arr_type, uint64_t* out_arr_cnt,
+                     const uint8_t** out_val_ptr) noexcept {
+    if (out_arr_type) *out_arr_type = GgufValType::UINT8;
+    if (out_arr_cnt) *out_arr_cnt = 0;
+    if (out_val_ptr) *out_val_ptr = c.base + c.pos;
+
+    if (t == GgufValType::STRING) {
+        GgufStrView sv{};
+        return c.read_str(&sv);
+    }
+    if (t == GgufValType::ARRAY) {
+        uint32_t et_raw = 0;
+        uint64_t cnt    = 0;
+        if (!c.read_pod(&et_raw) || !c.read_pod(&cnt)) return false;
+        const auto et = static_cast<GgufValType>(et_raw);
+        if (out_arr_type) *out_arr_type = et;
+        if (out_arr_cnt) *out_arr_cnt = cnt;
+        if (out_val_ptr) *out_val_ptr = c.base + c.pos;
+
+        const size_t esz = scalar_val_size(et);
+        if (esz > 0) {
+            return c.skip(static_cast<size_t>(cnt) * esz);
+        }
+        for (uint64_t i = 0; i < cnt; ++i) {
+            if (!skip_gguf_value(c, et, nullptr, nullptr, nullptr)) return false;
+        }
+        return true;
+    }
+    const size_t sz = scalar_val_size(t);
+    return (sz > 0) && c.skip(sz);
+}
+
+uint32_t next_pow2(uint32_t v) noexcept {
+    uint32_t p = 16;
+    while (p < v) p <<= 1;
+    return p;
+}
+
+} // namespace
+
+bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) noexcept {
+    close();
+    if (!pal::file_open(path, enable_mmap, try_direct_io, &fh_)) {
+        return false;
+    }
+    if (fh_.file_size < 24) {
+        close();
+        return false;
+    }
+
+    // Read up to 64 MiB prefix for GGUF header + vocabulary + tensor table
+    const size_t max_hdr = (fh_.file_size < (64ULL << 20)) ? static_cast<size_t>(fh_.file_size) : (64ULL << 20);
+    meta_buf_cap_ = align_up(max_hdr, kSectorSize);
+    meta_buf_     = static_cast<uint8_t*>(pal::vm_alloc(meta_buf_cap_));
+    if (!meta_buf_) {
+        close();
+        return false;
+    }
+    if (!pal::file_pread_sync(&fh_, meta_buf_, max_hdr, 0, false)) {
+        close();
+        return false;
+    }
+
+    Cursor c{meta_buf_, max_hdr, 0};
+    uint8_t magic[4];
+    if (!c.read_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
+        close();
+        return false;
+    }
+    if (!c.read_pod(&version_) || (version_ != 2 && version_ != 3)) {
+        close();
+        return false;
+    }
+
+    uint64_t tensor_cnt = 0;
+    uint64_t kv_cnt     = 0;
+    if (!c.read_pod(&tensor_cnt) || !c.read_pod(&kv_cnt)) {
+        close();
+        return false;
+    }
+    if (tensor_cnt > (1ULL << 20) || kv_cnt > (1ULL << 20)) {
+        close();
+        return false;
+    }
+    n_tensors_ = static_cast<uint32_t>(tensor_cnt);
+    n_kv_      = static_cast<uint32_t>(kv_cnt);
+
+    // Allocate descriptor tables in a single VM block appended right after meta_buf_ if needed
+    tensor_ht_cap_ = next_pow2(n_tensors_ * 2 + 16);
+    const size_t tables_bytes = align_up(n_kv_ * sizeof(GgufKvEntry), 64) +
+                                align_up(n_tensors_ * sizeof(GgufTensorInfo), 64) +
+                                align_up(tensor_ht_cap_ * sizeof(uint32_t), 64);
+
+    // Reallocate meta_buf_ with room for descriptor tables at the tail
+    uint8_t* combined = static_cast<uint8_t*>(pal::vm_alloc(meta_buf_cap_ + tables_bytes));
+    if (!combined) {
+        close();
+        return false;
+    }
+    std::memcpy(combined, meta_buf_, max_hdr);
+    pal::vm_free(meta_buf_, meta_buf_cap_);
+    meta_buf_     = combined;
+    meta_buf_cap_ = meta_buf_cap_ + tables_bytes;
+    c.base        = meta_buf_;
+
+    uint8_t* tbl_base = meta_buf_ + align_up(max_hdr, kSectorSize);
+    kvs_ = reinterpret_cast<GgufKvEntry*>(tbl_base);
+    tbl_base += align_up(n_kv_ * sizeof(GgufKvEntry), 64);
+    tensors_ = reinterpret_cast<GgufTensorInfo*>(tbl_base);
+    tbl_base += align_up(n_tensors_ * sizeof(GgufTensorInfo), 64);
+    tensor_ht_ = reinterpret_cast<uint32_t*>(tbl_base);
+    std::memset(tensor_ht_, 0xFF, tensor_ht_cap_ * sizeof(uint32_t));
+
+    alignment_ = 32;
+    uint64_t mhash = 0xCBF29CE484222325ULL;
+    uint64_t qhash = 0xCBF29CE484222325ULL;
+
+    for (uint32_t i = 0; i < n_kv_; ++i) {
+        GgufStrView key{};
+        uint32_t vtype_raw = 0;
+        if (!c.read_str(&key) || !c.read_pod(&vtype_raw)) {
+            close();
+            return false;
+        }
+        const auto vtype = static_cast<GgufValType>(vtype_raw);
+        GgufValType arr_t{};
+        uint64_t    arr_n = 0;
+        const uint8_t* vptr = nullptr;
+        if (!skip_gguf_value(c, vtype, &arr_t, &arr_n, &vptr)) {
+            close();
+            return false;
+        }
+
+        kvs_[i].key_hash      = fnv1a_64(key.ptr, static_cast<size_t>(key.len));
+        kvs_[i].key           = key;
+        kvs_[i].type          = vtype;
+        kvs_[i].arr_elem_type = arr_t;
+        kvs_[i].arr_count     = arr_n;
+        kvs_[i].val_ptr       = vptr;
+
+        if (key.len == 17 && std::memcmp(key.ptr, "general.alignment", 17) == 0 &&
+            vtype == GgufValType::UINT32) {
+            uint32_t al = 32;
+            std::memcpy(&al, vptr, sizeof(uint32_t));
+            if (al >= 1 && (al & (al - 1)) == 0) alignment_ = al;
+        }
+        mhash = fnv1a_64(key.ptr, static_cast<size_t>(key.len), mhash);
+    }
+
+    const uint32_t ht_mask = tensor_ht_cap_ - 1;
+    for (uint32_t i = 0; i < n_tensors_; ++i) {
+        GgufStrView tname{};
+        uint32_t ndims = 0;
+        if (!c.read_str(&tname) || !c.read_pod(&ndims) || ndims == 0 || ndims > 4) {
+            close();
+            return false;
+        }
+        GgufTensorInfo& ti = tensors_[i];
+        const size_t copy_len = (tname.len < sizeof(ti.name) - 1) ? static_cast<size_t>(tname.len)
+                                                                  : (sizeof(ti.name) - 1);
+        std::memcpy(ti.name, tname.ptr, copy_len);
+        ti.name[copy_len] = '\0';
+        ti.name_hash      = fnv1a_64(ti.name, copy_len);
+        ti.n_dims         = ndims;
+        ti.ne[0] = ti.ne[1] = ti.ne[2] = ti.ne[3] = 1;
+
+        uint64_t n_rows = 1;
+        for (uint32_t d = 0; d < ndims; ++d) {
+            if (!c.read_pod(&ti.ne[d])) {
+                close();
+                return false;
+            }
+            if (d >= 1) n_rows *= ti.ne[d];
+        }
+
+        uint32_t ttype_raw = 0;
+        uint64_t rel_off   = 0;
+        if (!c.read_pod(&ttype_raw) || !c.read_pod(&rel_off)) {
+            close();
+            return false;
+        }
+        ti.type       = static_cast<GgmlType>(ttype_raw);
+        ti.rel_offset = rel_off;
+        const size_t row_b = ggml_row_bytes(ti.type, static_cast<size_t>(ti.ne[0]));
+        if (row_b == 0) {
+            close();
+            return false;
+        }
+        ti.byte_size = static_cast<uint64_t>(row_b) * n_rows;
+
+        // Insert into open-addressed hash table
+        uint32_t slot = static_cast<uint32_t>(ti.name_hash) & ht_mask;
+        while (tensor_ht_[slot] != 0xFFFFFFFFu) {
+            slot = (slot + 1) & ht_mask;
+        }
+        tensor_ht_[slot] = i;
+
+        mhash = fnv1a_64(ti.name, copy_len, mhash);
+        mhash = fnv1a_64(&ti.ne[0], sizeof(ti.ne), mhash);
+        qhash = fnv1a_64(ti.name, copy_len, qhash);
+        qhash = fnv1a_64(&ttype_raw, sizeof(ttype_raw), qhash);
+    }
+
+    data_offset_ = align_up_u64(c.pos, alignment_);
+    for (uint32_t i = 0; i < n_tensors_; ++i) {
+        tensors_[i].abs_offset = data_offset_ + tensors_[i].rel_offset;
+        if (tensors_[i].abs_offset + tensors_[i].byte_size > fh_.file_size) {
+            close();
+            return false;
+        }
+    }
+
+    model_hash_ = mhash;
+    quant_hash_ = qhash;
+    return true;
+}
+
+void GgufReader::close() noexcept {
+    if (meta_buf_) {
+        pal::vm_free(meta_buf_, meta_buf_cap_);
+        meta_buf_     = nullptr;
+        meta_buf_cap_ = 0;
+    }
+    kvs_           = nullptr;
+    tensors_       = nullptr;
+    tensor_ht_     = nullptr;
+    tensor_ht_cap_ = 0;
+    pal::file_close(&fh_);
+}
+
+const GgufKvEntry* GgufReader::find_kv(const char* key) const noexcept {
+    if (!key || !kvs_) return nullptr;
+    const size_t klen = std::strlen(key);
+    const uint64_t kh = fnv1a_64(key, klen);
+    for (uint32_t i = 0; i < n_kv_; ++i) {
+        if (kvs_[i].key_hash == kh && kvs_[i].key.len == klen &&
+            std::memcmp(kvs_[i].key.ptr, key, klen) == 0) {
+            return &kvs_[i];
+        }
+    }
+    return nullptr;
+}
+
+const GgufTensorInfo* GgufReader::find_tensor(const char* name) const noexcept {
+    if (!name || !tensor_ht_ || tensor_ht_cap_ == 0) return nullptr;
+    const size_t nlen = std::strlen(name);
+    const uint64_t nh = fnv1a_64(name, nlen);
+    const uint32_t mask = tensor_ht_cap_ - 1;
+    uint32_t slot = static_cast<uint32_t>(nh) & mask;
+    for (;;) {
+        const uint32_t idx = tensor_ht_[slot];
+        if (idx == 0xFFFFFFFFu) return nullptr;
+        if (tensors_[idx].name_hash == nh && std::strcmp(tensors_[idx].name, name) == 0) {
+            return &tensors_[idx];
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+bool GgufReader::get_u32(const char* key, uint32_t* out) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out) return false;
+    if (e->type == GgufValType::UINT32 || e->type == GgufValType::INT32) {
+        std::memcpy(out, e->val_ptr, sizeof(uint32_t));
+        return true;
+    }
+    if (e->type == GgufValType::UINT64) {
+        uint64_t v = 0;
+        std::memcpy(&v, e->val_ptr, sizeof(uint64_t));
+        *out = static_cast<uint32_t>(v);
+        return true;
+    }
+    return false;
+}
+
+bool GgufReader::get_i32(const char* key, int32_t* out) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out) return false;
+    if (e->type == GgufValType::INT32 || e->type == GgufValType::UINT32) {
+        std::memcpy(out, e->val_ptr, sizeof(int32_t));
+        return true;
+    }
+    return false;
+}
+
+bool GgufReader::get_f32(const char* key, float* out) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out) return false;
+    if (e->type == GgufValType::FLOAT32) {
+        std::memcpy(out, e->val_ptr, sizeof(float));
+        return true;
+    }
+    if (e->type == GgufValType::FLOAT64) {
+        double d = 0.0;
+        std::memcpy(&d, e->val_ptr, sizeof(double));
+        *out = static_cast<float>(d);
+        return true;
+    }
+    return false;
+}
+
+bool GgufReader::get_bool(const char* key, bool* out) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out || e->type != GgufValType::BOOL) return false;
+    *out = (*e->val_ptr != 0);
+    return true;
+}
+
+bool GgufReader::get_str(const char* key, GgufStrView* out) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out || e->type != GgufValType::STRING) return false;
+    uint64_t slen = 0;
+    std::memcpy(&slen, e->val_ptr, sizeof(uint64_t));
+    out->ptr = reinterpret_cast<const char*>(e->val_ptr + sizeof(uint64_t));
+    out->len = slen;
+    return true;
+}
+
+bool GgufReader::read_tensor_bytes(const GgufTensorInfo* ti, void* dst) const noexcept {
+    if (!ti || !dst) return false;
+    if (fh_.mapped_base) {
+        const auto* src = static_cast<const uint8_t*>(fh_.mapped_base) + ti->abs_offset;
+        pal::vm_prefetch_willneed(src, static_cast<size_t>(ti->byte_size));
+        std::memcpy(dst, src, static_cast<size_t>(ti->byte_size));
+        return true;
+    }
+    return pal::file_pread_sync(&fh_, dst, static_cast<size_t>(ti->byte_size), ti->abs_offset, false);
+}
+
+} // namespace moksha

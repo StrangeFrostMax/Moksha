@@ -1,0 +1,159 @@
+#ifndef MOKSHA_H
+#define MOKSHA_H
+
+// ============================================================================
+// MOKSHA — Clean-Sheet Demoscene GGUF MoE & Dense LLM Inference Engine
+// Public C99 / Orthodox C++20 Embedding ABI
+// Targets: Linux, Windows, Android (<16 GB Laptops & <12 GB Phones)
+// ============================================================================
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MOKSHA_VERSION_MAJOR 1
+#define MOKSHA_VERSION_MINOR 1
+#define MOKSHA_VERSION_PATCH 0
+
+typedef enum moksha_status {
+    MOKSHA_OK                   = 0,
+    MOKSHA_ERR_INVALID_ARG      = -1,
+    MOKSHA_ERR_IO               = -2,
+    MOKSHA_ERR_BAD_GGUF         = -3,
+    MOKSHA_ERR_UNSUPPORTED_ARCH = -4,
+    MOKSHA_ERR_OUT_OF_MEMORY    = -5,  // Gate F0 hardware/arena floor refusal
+    MOKSHA_ERR_CONTRACT_FAIL    = -6
+} moksha_status_t;
+
+typedef enum moksha_kv_mode {
+    MOKSHA_KV_FP16   = 0,  // Exact FP16 KV cache
+    MOKSHA_KV_ROTO4  = 1,  // FWHT + per-32 RMS sigma + 4-bit Gaussian Lloyd-Max (3.56x)
+    MOKSHA_KV_ROTO3  = 2,  // FWHT + per-32 RMS sigma + 3-bit Gaussian Lloyd-Max (4.57x)
+    MOKSHA_KV_TURBO3 = 3   // FWHT + per-head sigma + 3-bit Lloyd-Max + 1-bit QJL (5.12x)
+} moksha_kv_mode_t;
+
+typedef enum moksha_io_regime {
+    MOKSHA_IO_AUTO        = 0,  // Auto-select Zero-Copy Mapped vs Paged DMA by RAM ratio
+    MOKSHA_IO_RESIDENT    = 1,  // Regime A: Zero-copy mapped / 100% resident
+    MOKSHA_IO_PAGED_ASYNC = 2   // Regime B: Explicit HOT+STAGE slot arena + async DMA
+} moksha_io_regime_t;
+
+typedef enum moksha_ard_mode {
+    MOKSHA_ARD_OFF             = 0,  // Dense FFN execution (no skipping)
+    MOKSHA_ARD_EXACT_ZERO      = 1,  // Track A: Lossless exact-zero 256-dim superblock skip (default)
+    MOKSHA_ARD_CERT_FROBENIUS  = 2,  // Track B: Stateless cumulative norm-certificate skip
+    MOKSHA_ARD_STATELESS_GATE  = 3,  // Track B: Stateless gate-magnitude screen
+    MOKSHA_ARD_STATEFUL_UCB    = 4   // Track C: Persistent 8B UCB + rank-4 sketch + HT audit
+} moksha_ard_mode_t;
+
+typedef struct moksha_config {
+    uint64_t           ram_budget_bytes;       // 0 = auto-detect usable RAM
+    uint32_t           max_seq_len;            // Default: 4096
+    uint32_t           n_compute_threads;      // 0 = auto physical P+E cores (no SMT)
+    uint32_t           n_io_threads;           // Default: 2 (LPE / Efficiency cores)
+    float              expert_slot_fraction;   // Fraction of experts in P-arena (0.0 = auto, 1.0 = all)
+    uint32_t           n_logical_experts;      // PSR L capacity per layer (0 = default 2 * top_k)
+    float              routing_beta;           // PSR cache-bias bonus (0.0 = Gate B exact!)
+    moksha_kv_mode_t   kv_mode;                // Default: MOKSHA_KV_ROTO4
+    moksha_io_regime_t io_regime;              // Default: MOKSHA_IO_AUTO
+    moksha_ard_mode_t  ard_mode;               // Default: MOKSHA_ARD_EXACT_ZERO
+    float              ard_budget_eps;         // Relative layer omission tolerance (Track B/C)
+    bool               enable_speculative;     // Enable MTP / Prompt-Suffix Lookup amortization
+    uint32_t           max_draft_tokens;       // Max speculative draft length K (default: 4)
+    bool               enable_vulkan_uma;      // Probe zero-copy UMA Vulkan 1.3 if available
+    const char*        drafter_log_dir;        // NULL = disabled; path enables v3.1 segment capture
+    bool               session_no_log;         // Privacy flag: never log this session's segments
+    const char*        telemetry_jsonl_path;   // Optional self-describing JSONL telemetry path
+    const char*        bitplane_sidecar_path;  // Optional .moksha.bp sidecar path
+} moksha_config_t;
+
+typedef struct moksha_sample_params {
+    float    temperature;         // 0.0f = deterministic greedy argmax
+    uint32_t top_k;               // 0 = disabled
+    float    top_p;               // 1.0f = disabled
+    float    min_p;               // 0.0f = disabled
+    float    xtc_probability;     // 0.0f = disabled
+    float    xtc_threshold;       // Default 0.1f
+    float    repeat_penalty;      // 1.0f = disabled
+    uint64_t rng_seed;            // Deterministic SplitMix64 seed
+} moksha_sample_params_t;
+
+typedef struct moksha_stats {
+    uint64_t prefill_tokens;
+    uint64_t decode_tokens;
+    double   prefill_ms;
+    double   decode_ms;
+    uint64_t logical_cache_hits;
+    uint64_t logical_cache_lookups;
+    uint64_t physical_slot_hits;
+    uint64_t physical_slot_misses;
+    uint64_t cold_bytes_read;
+    double   io_stall_ms;
+    uint64_t ard_panels_total;
+    uint64_t ard_panels_omitted;
+    uint64_t spec_verify_steps;
+    uint64_t spec_accepted_tokens;
+    uint64_t drafter_segments_logged;
+    uint64_t drafter_segments_dropped;
+    uint64_t arena_bytes_used;
+    uint64_t arena_bytes_capacity;
+} moksha_stats_t;
+
+typedef struct moksha_context moksha_context_t;
+
+void             moksha_default_config(moksha_config_t* cfg);
+void             moksha_default_sample_params(moksha_sample_params_t* sp);
+
+moksha_status_t  moksha_open(const char* gguf_path, const moksha_config_t* cfg, moksha_context_t** out_ctx);
+void             moksha_close(moksha_context_t* ctx);
+
+uint32_t         moksha_vocab_size(const moksha_context_t* ctx);
+int32_t          moksha_bos_token(const moksha_context_t* ctx);
+int32_t          moksha_eos_token(const moksha_context_t* ctx);
+
+// Tokenize UTF-8 text into out_tokens (returns token count, or negative status on error)
+int32_t          moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t text_len,
+                                 bool add_bos, int32_t* out_tokens, uint32_t max_tokens);
+// Detokenize a single token ID into UTF-8 bytes (returns byte length)
+int32_t          moksha_detokenize_one(const moksha_context_t* ctx, int32_t token_id,
+                                       char* out_buf, size_t buf_cap);
+
+void             moksha_reset_kv(moksha_context_t* ctx);
+
+// Layer-Major prefill over n_tokens; writes final-token logits (vocab_size floats) if out_logits != NULL
+moksha_status_t  moksha_prefill(moksha_context_t* ctx, const int32_t* tokens, uint32_t n_tokens,
+                                float* out_logits);
+
+// Single-token decode step at current KV position; writes vocab_size floats to out_logits
+moksha_status_t  moksha_decode_step(moksha_context_t* ctx, int32_t token_id, float* out_logits);
+
+// Speculative decode step (MTP head + Prompt-Suffix Lookup + exact target verification).
+// Emits 1 .. max_draft_tokens+1 accepted tokens into out_accepted_tokens and returns count >= 1.
+int32_t          moksha_decode_speculative(moksha_context_t* ctx, int32_t input_token,
+                                           const moksha_sample_params_t* sp,
+                                           int32_t* out_accepted_tokens, uint32_t max_out);
+
+// Sample next token from logits[vocab_size] with recent token history for repeat penalty
+int32_t          moksha_sample(moksha_context_t* ctx, const float* logits,
+                               const moksha_sample_params_t* sp,
+                               const int32_t* recent_tokens, uint32_t n_recent);
+
+// Export full per-layer routed expert trace (for Gate B bit-exact determinism verification)
+size_t           moksha_export_route_trace(const moksha_context_t* ctx, uint8_t* out_buf, size_t cap);
+
+// Mobile/OS memory-pressure elasticity hook (mzCache): discards up to target_free_bytes from P-arena
+// without ever altering Logical Cache L or model outputs!
+uint64_t         moksha_trim_memory(moksha_context_t* ctx, uint64_t target_free_bytes);
+
+void             moksha_get_stats(const moksha_context_t* ctx, moksha_stats_t* out_stats);
+const char*      moksha_status_string(moksha_status_t st);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // MOKSHA_H

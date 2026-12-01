@@ -1,0 +1,118 @@
+# ============================================================================
+# MOKSHA — Orthodox C++20 Zero-Dependency Build System (GNU Make)
+# Strictly NO Python, NO external libs, NO exceptions, NO RTTI, NO AVX-512!
+# ============================================================================
+
+CXX      ?= g++
+AR       ?= ar
+CXXFLAGS := -std=c++20 -O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter -I. -pthread
+LDFLAGS  := -pthread -ldl -lm
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+BUILD_DIR := build
+BIN_DIR   := build/bin
+LIB_MOKSHA := $(BUILD_DIR)/libmoksha.a
+
+CORE_SRCS := \
+	src/core/arena.cpp \
+	src/core/topology.cpp \
+	src/core/threadpool.cpp \
+	src/core/telemetry.cpp \
+	src/gguf/gguf_reader.cpp \
+	src/gguf/arch_registry.cpp \
+	src/gguf/bitplane_pack.cpp \
+	src/tokenizer/tokenizer.cpp \
+	src/tokenizer/sampler.cpp \
+	src/kernels/quant_act.cpp \
+	src/kernels/ref_scalar.cpp \
+	src/kernels/dispatch.cpp \
+	src/kernels/vulkan/vk_loader.cpp \
+	src/kernels/vulkan/vk_uma_ctx.cpp \
+	src/moe/expert_index.cpp \
+	src/moe/logical_cache.cpp \
+	src/moe/predictor.cpp \
+	src/moe/physical_store.cpp \
+	src/moe/moe_exec.cpp \
+	src/kv/turbo_roto_kv.cpp \
+	src/kv/kv_fetch.cpp \
+	src/kv/kv_cache.cpp \
+	src/ard/ard_sketch.cpp \
+	src/ard/ard_directory.cpp \
+	src/vm/drafter_capture.cpp \
+	src/vm/bytecode.cpp \
+	src/vm/engine.cpp
+
+ifeq ($(UNAME_S),Linux)
+    CORE_SRCS += src/pal/pal_linux.cpp
+endif
+
+ifeq ($(UNAME_M),x86_64)
+    CORE_SRCS += \
+        src/kernels/x86_avx2_vnni/gemv_vnni.cpp \
+        src/kernels/x86_avx2_vnni/gemv_lut_pshufb.cpp \
+        src/kernels/x86_avx2_vnni/swiglu_fused.cpp \
+        src/kernels/x86_avx2_vnni/attn_avx2.cpp
+endif
+
+ifeq ($(UNAME_M),aarch64)
+    CORE_SRCS += \
+        src/kernels/arm_neon/gemv_dotprod.cpp \
+        src/kernels/arm_neon/gemv_i8mm.cpp \
+        src/kernels/arm_neon/attn_neon.cpp
+endif
+
+CORE_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+
+TOOLS := \
+	$(BIN_DIR)/moksha \
+	$(BIN_DIR)/moksha-bench \
+	$(BIN_DIR)/moksha-pack
+
+TESTS := \
+	$(BIN_DIR)/test_gate0_tokenizer \
+	$(BIN_DIR)/test_gateA_kernels \
+	$(BIN_DIR)/test_gateB_determinism \
+	$(BIN_DIR)/test_kv_mrr
+
+.PHONY: all tools tests check clean
+
+all: $(LIB_MOKSHA) $(TOOLS) $(TESTS)
+
+tools: $(TOOLS)
+
+tests: $(TESTS)
+
+$(BUILD_DIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(LIB_MOKSHA): $(CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(BIN_DIR)/moksha: tools/moksha_cli.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+$(BIN_DIR)/moksha-bench: tools/moksha_bench.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+$(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+$(BIN_DIR)/test_%: tests/test_%.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+check: $(TESTS)
+	$(BIN_DIR)/test_gate0_tokenizer
+	$(BIN_DIR)/test_gateA_kernels
+	$(BIN_DIR)/test_gateB_determinism
+	$(BIN_DIR)/test_kv_mrr
+
+clean:
+	rm -rf $(BUILD_DIR)
