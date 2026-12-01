@@ -26,23 +26,50 @@ struct TensorBinding {
 };
 
 struct LayerBindings {
-    uint32_t            layer_idx      = 0;
-    bool                is_moe         = false;
-    bool                is_gdn         = false;
+    uint32_t            layer_idx        = 0;
+    bool                is_moe           = false;
+    bool                is_gdn           = false;
+    bool                is_mla           = false;
+    bool                use_rope         = true;
 
-    const float*        attn_norm_f32  = nullptr; // Dequantized / direct FP32 RMSNorm weights
+    const float*        attn_norm_f32    = nullptr;
+    const float*        q_norm_f32       = nullptr; // Per-head Q RMSNorm (Qwen3 / Qwen 3.8 Flash / GLM-5 / FLINT)
+    const float*        k_norm_f32       = nullptr; // Per-head K RMSNorm
+
+    // Standard Attention / GDN QKV projections
     TensorBinding       wq;
     TensorBinding       wk;
     TensorBinding       wv;
     TensorBinding       wo;
 
-    const float*        ffn_norm_f32   = nullptr; // Dequantized / direct FP32 RMSNorm weights
-    TensorBinding       w_gate;                   // Dense FFN or Shared Expert gate
-    TensorBinding       w_up;                     // Dense FFN or Shared Expert up
-    TensorBinding       w_down;                   // Dense FFN or Shared Expert down
+    // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention (MLA)
+    TensorBinding       wq_a;                       // [q_lora_rank, d_model]
+    const float*        q_a_norm_f32     = nullptr; // [q_lora_rank]
+    TensorBinding       wq_b;                       // [n_heads * head_dim, q_lora_rank]
+    TensorBinding       wkv_a_mqa;                  // [kv_lora_rank + qk_rope_head_dim, d_model]
+    const float*        kv_a_norm_f32    = nullptr; // [kv_lora_rank]
+    TensorBinding       wkv_b;                      // [n_kv_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank]
+
+    // Qwen 3.8 Flash / Qwen3-Next Gated DeltaNet (GDN) tensors
+    TensorBinding       ssm_in;                     // Optional fused [q+k+v+z, d_model]
+    TensorBinding       attn_gate;                  // Output SiLU gate z_t [n_heads * v_head_dim, d_model]
+    TensorBinding       ssm_alpha;                  // Input-projected decay [n_kv_heads, d_model]
+    TensorBinding       ssm_beta;                   // Input-projected write rate [n_kv_heads, d_model]
+    const float*        ssm_conv1d_w_f32 = nullptr; // [conv_channels * gdn_conv_kernel]
+    const float*        ssm_conv1d_b_f32 = nullptr; // [conv_channels]
+    const float*        ssm_a_f32        = nullptr; // [n_kv_heads] A_log or -exp(A_log)
+    const float*        ssm_dt_bias_f32  = nullptr; // [n_kv_heads]
+    const float*        ssm_norm_f32     = nullptr; // [v_head_dim]
+
+    const float*        ffn_norm_f32     = nullptr;
+    TensorBinding       w_gate;                     // Dense FFN or Shared Expert gate
+    TensorBinding       w_up;                       // Dense FFN or Shared Expert up
+    TensorBinding       w_down;                     // Dense FFN or Shared Expert down
+    TensorBinding       w_shexp_gate_inp;           // Optional scalar sigmoid gate [1, d_model] on shared expert
     ArdLayerWeightsMeta ard_meta;
 
-    TensorBinding       w_router;                 // MoE router [n_experts, d_model]
+    TensorBinding       w_router;                   // MoE router [n_experts (+ n_null_experts), d_model]
+    const float*        router_bias_f32  = nullptr; // Aux-Loss-Free bias (DeepSeek V3/V4 exp_probs_b.bias!)
 };
 
 struct MOKSHA_ALIGN64 BytecodeInst {

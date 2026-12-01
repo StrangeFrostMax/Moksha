@@ -16,6 +16,96 @@ float vec_l2_norm(const float* x, uint32_t n) noexcept {
     return std::sqrt(sq);
 }
 
+// Compute normalized target distribution p(x) under temperature/top_k/top_p/min_p/repeat_penalty
+// into probs_out[0..n_vocab-1] for exact Leviathan et al. lossless speculative rejection sampling!
+void build_target_probs(const float* logits, uint32_t n_vocab, const moksha_sample_params_t& sp,
+                        const int32_t* recent_tokens, uint32_t n_recent,
+                        CandToken* cands, float* probs_out) noexcept {
+    std::memset(probs_out, 0, n_vocab * sizeof(float));
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        cands[i].id  = static_cast<int32_t>(i);
+        cands[i].val = logits[i];
+    }
+    if (sp.repeat_penalty > 1.0001f && recent_tokens && n_recent > 0) {
+        for (uint32_t r = 0; r < n_recent; ++r) {
+            const int32_t tid = recent_tokens[r];
+            if (tid >= 0 && static_cast<uint32_t>(tid) < n_vocab) {
+                float& lv = cands[tid].val;
+                lv = (lv > 0.0f) ? (lv / sp.repeat_penalty) : (lv * sp.repeat_penalty);
+            }
+        }
+    }
+
+    const float inv_t = 1.0f / (sp.temperature > 1e-5f ? sp.temperature : 1.0f);
+    // Sort top candidates descending if top_k or top_p active
+    uint32_t n_keep = n_vocab;
+    if (sp.top_k > 0 && sp.top_k < n_keep) {
+        for (uint32_t i = 0; i < sp.top_k; ++i) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1; j < n_keep; ++j) {
+                if (cands[j].val > cands[best].val) best = j;
+            }
+            const CandToken tmp = cands[i];
+            cands[i]            = cands[best];
+            cands[best]         = tmp;
+        }
+        n_keep = sp.top_k;
+    }
+
+    float max_l = cands[0].val;
+    for (uint32_t i = 1; i < n_keep; ++i) {
+        if (cands[i].val > max_l) max_l = cands[i].val;
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < n_keep; ++i) {
+        cands[i].val = std::exp((cands[i].val - max_l) * inv_t);
+        sum += cands[i].val;
+    }
+    const float inv_sum = static_cast<float>(1.0 / (sum + 1e-12));
+    float max_p = 0.0f;
+    for (uint32_t i = 0; i < n_keep; ++i) {
+        cands[i].val *= inv_sum;
+        if (cands[i].val > max_p) max_p = cands[i].val;
+    }
+
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+        const float thr = sp.min_p * max_p;
+        uint32_t dst = 0;
+        for (uint32_t i = 0; i < n_keep; ++i) {
+            if (cands[i].val >= thr || i == 0) cands[dst++] = cands[i];
+        }
+        n_keep = dst;
+    }
+
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f && n_keep > 1) {
+        // Sort descending to apply exact nucleus cutoff
+        for (uint32_t i = 1; i < n_keep; ++i) {
+            const CandToken cur = cands[i];
+            int32_t j = static_cast<int32_t>(i) - 1;
+            while (j >= 0 && cands[j].val < cur.val) {
+                cands[j + 1] = cands[j];
+                --j;
+            }
+            cands[j + 1] = cur;
+        }
+        float cum = 0.0f;
+        for (uint32_t i = 0; i < n_keep; ++i) {
+            cum += cands[i].val;
+            if (cum >= sp.top_p) {
+                n_keep = i + 1;
+                break;
+            }
+        }
+    }
+
+    float z = 0.0f;
+    for (uint32_t i = 0; i < n_keep; ++i) z += cands[i].val;
+    const float inv_z = 1.0f / (z + 1e-12f);
+    for (uint32_t i = 0; i < n_keep; ++i) {
+        probs_out[cands[i].id] = cands[i].val * inv_z;
+    }
+}
+
 } // namespace
 
 moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t* user_cfg) noexcept {
@@ -34,9 +124,10 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     cpu_     = detect_cpu_features();
     kernels_ = get_optimal_kernels();
 
-    // Use zero-copy mmap when RESIDENT or AUTO; for PAGED_ASYNC we can still map resident
-    // headers/non-expert tensors while streaming cold experts via direct/preadv P-slots!
-    const bool use_mmap   = true;
+    // Regime B (PAGED_ASYNC) strictly disables mmap() on the GGUF file (F-04 fix!):
+    // backbone non-expert tensors load once into StaticArena while cold experts stream
+    // strictly via O_DIRECT / io_uring without OS page-cache double-buffering!
+    const bool use_mmap   = (cfg_.io_regime != MOKSHA_IO_PAGED_ASYNC);
     const bool try_direct = (cfg_.io_regime != MOKSHA_IO_RESIDENT);
 
     if (!gguf_.open(gguf_path, use_mmap, try_direct)) {
@@ -49,17 +140,38 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     }
 
     const uint32_t max_seq  = cfg_.max_seq_len ? cfg_.max_seq_len : 4096u;
-    const size_t   kv_vbyte = kv_vec_bytes(cfg_.kv_mode, hp_.head_dim);
-    const uint32_t ring_cap = (hp_.swa_window > 0 && hp_.swa_window < max_seq) ? hp_.swa_window : max_seq;
-    const size_t   kv_est   = static_cast<size_t>(hp_.n_layers) * ring_cap * hp_.n_kv_heads * kv_vbyte * 2;
-    const size_t   gdn_est  = (hp_.gdn_layer_stride > 0)
-                                  ? (static_cast<size_t>(1 + KvCache::kMaxSpecSnapshots) * hp_.n_layers *
-                                     hp_.n_kv_heads * hp_.head_dim * hp_.head_dim * sizeof(float))
-                                  : 0;
-    const size_t   moe_est  = hp_.is_moe() ? static_cast<size_t>(gguf_.file().file_size + (32ULL << 20)) : 0;
-    const size_t   min_req  = kv_est + gdn_est + (4ULL << 20);
-    const size_t   auto_cap = min_req + (64ULL << 20) + moe_est;
-    const size_t   arena_cap = (cfg_.ram_budget_bytes > 0) ? static_cast<size_t>(cfg_.ram_budget_bytes) : auto_cap;
+    const size_t   k_vbyte  = kv_vec_bytes(cfg_.kv_mode, hp_.head_dim);
+    const size_t   v_vbyte  = kv_vec_bytes(cfg_.kv_mode, hp_.eff_v_head_dim());
+    const uint32_t ring_cap = max_seq;
+    const size_t   kv_est   = static_cast<size_t>(hp_.n_layers) * ring_cap * hp_.n_kv_heads * (k_vbyte + v_vbyte);
+
+    bool any_gdn = (hp_.gdn_layer_stride > 0);
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        if (hp_.layer_is_gdn(l)) any_gdn = true;
+    }
+    const uint32_t conv_ch = (hp_.n_heads + hp_.n_kv_heads) * hp_.head_dim + hp_.n_kv_heads * hp_.eff_v_head_dim();
+    const size_t   gdn_est = any_gdn
+                                 ? (static_cast<size_t>(1 + KvCache::kMaxSpecSnapshots) * hp_.n_layers *
+                                    (static_cast<size_t>(hp_.n_kv_heads) * hp_.head_dim * hp_.eff_v_head_dim() +
+                                     static_cast<size_t>(conv_ch) * hp_.gdn_conv_kernel) *
+                                    sizeof(float))
+                                 : 0;
+
+    // Accurate StaticArena sizing: in zero-copy RESIDENT (without sidecar), P-slots are NOT allocated;
+    // in PAGED_ASYNC, size arena to backbone + slot_fraction * expert_bytes + working buffers!
+    size_t backbone_est = use_mmap ? (16ULL << 20) : static_cast<size_t>(gguf_.file().file_size);
+    size_t moe_est      = 0;
+    if (hp_.is_moe()) {
+        if (!use_mmap || cfg_.bitplane_sidecar_path != nullptr || cfg_.io_regime == MOKSHA_IO_PAGED_ASYNC) {
+            moe_est = static_cast<size_t>(gguf_.file().file_size + (48ULL << 20));
+        } else {
+            moe_est = (32ULL << 20);
+        }
+    }
+
+    const size_t min_req   = kv_est + gdn_est + (4ULL << 20);
+    const size_t auto_cap  = min_req + (64ULL << 20) + backbone_est + moe_est;
+    const size_t arena_cap = (cfg_.ram_budget_bytes > 0) ? static_cast<size_t>(cfg_.ram_budget_bytes) : auto_cap;
 
     // Gate F0 Hardware / Arena Floor Contract!
     if (cfg_.ram_budget_bytes > 0 && cfg_.ram_budget_bytes < min_req) {
@@ -106,6 +218,14 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         if (!expert_idx_.init(gguf_, hp_, arena_)) {
             return MOKSHA_ERR_BAD_GGUF;
         }
+        if (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) {
+            if (!expert_idx_.attach_sidecar(cfg_.bitplane_sidecar_path, try_direct,
+                                            gguf_.model_hash(), gguf_.quant_hash())) {
+                std::snprintf(last_err_, sizeof(last_err_), "Invalid or mismatched .moksha.bp sidecar: %s",
+                              cfg_.bitplane_sidecar_path);
+                return MOKSHA_ERR_IO;
+            }
+        }
         const uint32_t n_log = cfg_.n_logical_experts ? cfg_.n_logical_experts : (hp_.n_experts_used * 2);
         if (!logical_cache_.init(hp_, n_log, cfg_.routing_beta, arena_)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
@@ -125,36 +245,47 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         moe_ws_.exp_down    = arena_.alloc_array<float>(static_cast<size_t>(max_b) * hp_.d_model);
         moe_ws_.x_q8k       = arena_.alloc_array<block_q8_K>(static_cast<size_t>(kPrefillChunk) * ((hp_.d_model + 255) / 256 + 1));
         moe_ws_.x_q80       = arena_.alloc_array<block_q8_0>(static_cast<size_t>(kPrefillChunk) * ((hp_.d_model + 31) / 32 + 1));
-        if (!moe_ws_.exp_gate || !moe_ws_.exp_down || !moe_ws_.x_q80) {
+        if (!moe_ws_.exp_mid || !moe_ws_.exp_down || !moe_ws_.x_q80) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
     }
 
+    const uint32_t vd      = hp_.eff_v_head_dim();
     const uint32_t q_dim   = hp_.n_heads * hp_.head_dim;
-    const uint32_t kv_dim  = hp_.n_kv_heads * hp_.head_dim;
+    const uint32_t k_dim   = hp_.n_kv_heads * hp_.head_dim;
+    const uint32_t v_dim   = hp_.n_kv_heads * vd;
+    const uint32_t ao_dim  = hp_.n_heads * vd;
     const uint32_t max_ff  = (hp_.n_ff > hp_.n_ff_exp) ? hp_.n_ff : hp_.n_ff_exp;
-    const uint32_t max_act = (max_ff > q_dim) ? ((max_ff > hp_.d_model) ? max_ff : hp_.d_model)
-                                              : ((q_dim > hp_.d_model) ? q_dim : hp_.d_model);
+    uint32_t       max_act = hp_.d_model;
+    for (uint32_t x : {max_ff, q_dim, ao_dim, hp_.q_lora_rank, hp_.kv_lora_rank + hp_.qk_rope_head_dim}) {
+        if (x > max_act) max_act = x;
+    }
 
     h_cur_        = arena_.alloc_array<float>(hp_.d_model);
     h_norm_       = arena_.alloc_array<float>(hp_.d_model);
     q_buf_        = arena_.alloc_array<float>(q_dim);
-    k_buf_        = arena_.alloc_array<float>(kv_dim);
-    v_buf_        = arena_.alloc_array<float>(kv_dim);
-    attn_out_     = arena_.alloc_array<float>(q_dim);
+    k_buf_        = arena_.alloc_array<float>(k_dim);
+    v_buf_        = arena_.alloc_array<float>(v_dim);
+    z_gate_buf_   = arena_.alloc_array<float>(ao_dim);
+    mla_latent_   = arena_.alloc_array<float>((hp_.q_lora_rank > hp_.kv_lora_rank ? hp_.q_lora_rank : hp_.kv_lora_rank) + hp_.qk_rope_head_dim + 64);
+    mla_kv_up_    = arena_.alloc_array<float>(static_cast<size_t>(hp_.n_kv_heads) * (hp_.qk_nope_head_dim + vd) + 64);
+    gdn_conv_buf_ = arena_.alloc_array<float>(q_dim + k_dim + v_dim + ao_dim + 64);
+    attn_out_     = arena_.alloc_array<float>(ao_dim > q_dim ? ao_dim : q_dim);
     proj_out_     = arena_.alloc_array<float>(hp_.d_model);
     ffn_gate_     = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
     ffn_up_       = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
     ffn_out_      = arena_.alloc_array<float>(hp_.d_model);
-    router_lgt_   = arena_.alloc_array<float>(hp_.n_experts ? hp_.n_experts : 16);
+    router_lgt_   = arena_.alloc_array<float>((hp_.n_experts + hp_.n_null_experts) ? (hp_.n_experts + hp_.n_null_experts) : 16);
     logits_buf_   = arena_.alloc_array<float>(hp_.n_vocab);
-    act_q8k_      = arena_.alloc_array<block_q8_K>((max_act + QK_K - 1) / QK_K + 1);
-    act_q80_      = arena_.alloc_array<block_q8_0>((max_act + QK8_0 - 1) / QK8_0 + 1);
+    act_q8k_      = arena_.alloc_array<block_q8_K>((max_act + QK_K - 1) / QK_K + 2);
+    act_q80_      = arena_.alloc_array<block_q8_0>((max_act + QK8_0 - 1) / QK8_0 + 2);
     sample_cands_ = arena_.alloc_array<CandToken>(hp_.n_vocab);
 
     pf_h_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
     pf_ffn_in_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
     pf_ffn_out_   = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
+    spec_h_norm_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.d_model);
+    spec_logits_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.n_vocab);
     pf_routes_    = arena_.alloc_array<SelectedExpert>(static_cast<size_t>(kPrefillChunk) *
                                                        (hp_.n_experts_used ? hp_.n_experts_used : 1));
 
@@ -165,7 +296,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     route_trace_  = arena_.alloc_array<uint16_t>(route_cap_);
 
     if (!h_cur_ || !logits_buf_ || !act_q8k_ || !act_q80_ || !sample_cands_ || !pf_h_ ||
-        !tok_hist_ || !route_trace_) {
+        !spec_h_norm_ || !spec_logits_ || !tok_hist_ || !route_trace_) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
 
@@ -204,6 +335,7 @@ void MokshaEngine::close() noexcept {
     drafter_cap_.shutdown();
     pool_.shutdown();
     physical_store_.shutdown();
+    expert_idx_.close_sidecar();
     shutdown_vulkan_uma(&vk_ctx_);
     gguf_.close();
     arena_.release();
@@ -245,11 +377,195 @@ void MokshaEngine::parallel_gemv(const TensorBinding& w, const float* x_f32,
     pool_.parallel_for_tiles(n_tiles, fn, &ctx);
 }
 
-void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const LayerBindings& lb,
-                                     const float* x_norm, float h_mid_l2, float* ffn_out) noexcept {
+void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
+                                           const float* h_in, float* out_proj) noexcept {
+    const uint32_t kd     = hp_.head_dim;
+    const uint32_t vd     = hp_.eff_v_head_dim();
+    const uint32_t q_dim  = hp_.n_heads * kd;
+    const uint32_t k_dim  = hp_.n_kv_heads * kd;
+    const uint32_t v_dim  = hp_.n_kv_heads * vd;
+    const uint32_t ao_dim = hp_.n_heads * vd;
+
+    kernels_.rmsnorm(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
+    if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(h_norm_, act_q8k_, hp_.d_model, nullptr, nullptr);
+    if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(h_norm_, act_q80_, hp_.d_model, nullptr);
+
+    if (lb.is_mla) {
+        // ====================================================================
+        // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention (MLA)
+        // ====================================================================
+        if (hp_.q_lora_rank > 0) {
+            parallel_gemv(lb.wq_a, h_norm_, act_q8k_, act_q80_, mla_latent_);
+            if (lb.q_a_norm_f32) {
+                kernels_.rmsnorm(mla_latent_, mla_latent_, lb.q_a_norm_f32, hp_.q_lora_rank, hp_.rms_eps);
+            }
+            if (hp_.q_lora_rank % QK_K == 0) kernels_.quantize_q8_K(mla_latent_, act_q8k_, hp_.q_lora_rank, nullptr, nullptr);
+            if (hp_.q_lora_rank % QK8_0 == 0) kernels_.quantize_q8_0(mla_latent_, act_q80_, hp_.q_lora_rank, nullptr);
+            parallel_gemv(lb.wq_b, mla_latent_, act_q8k_, act_q80_, q_buf_);
+
+            // Restore quantized h_norm_ for wkv_a_mqa!
+            if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(h_norm_, act_q8k_, hp_.d_model, nullptr, nullptr);
+            if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(h_norm_, act_q80_, hp_.d_model, nullptr);
+        } else {
+            parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
+        }
+
+        // Joint KV latent compression: [c_kv (kv_lora_rank), k_pe_shared (qk_rope_head_dim)]
+        parallel_gemv(lb.wkv_a_mqa, h_norm_, act_q8k_, act_q80_, mla_latent_);
+        float* c_kv        = mla_latent_;
+        float* k_pe_shared = mla_latent_ + hp_.kv_lora_rank;
+
+        if (lb.kv_a_norm_f32) {
+            kernels_.rmsnorm(c_kv, c_kv, lb.kv_a_norm_f32, hp_.kv_lora_rank, hp_.rms_eps);
+        }
+        if (lb.use_rope && hp_.qk_rope_head_dim > 0) {
+            // Apply decoupled RoPE to the shared key RoPE tail and to each query head's RoPE tail!
+            kernels_.rope_inplace(k_pe_shared, 1, hp_.qk_rope_head_dim, hp_.qk_rope_head_dim,
+                                  seq_pos, hp_.rope_freq_base, hp_.rope_neox);
+            for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+                float* q_rope = q_buf_ + static_cast<size_t>(h) * kd + hp_.qk_nope_head_dim;
+                kernels_.rope_inplace(q_rope, 1, hp_.qk_rope_head_dim, hp_.qk_rope_head_dim,
+                                      seq_pos, hp_.rope_freq_base, hp_.rope_neox);
+            }
+        }
+
+        // Up-project c_kv -> [n_kv_heads, (qk_nope_head_dim + v_head_dim)]
+        if (hp_.kv_lora_rank % QK_K == 0) kernels_.quantize_q8_K(c_kv, act_q8k_, hp_.kv_lora_rank, nullptr, nullptr);
+        if (hp_.kv_lora_rank % QK8_0 == 0) kernels_.quantize_q8_0(c_kv, act_q80_, hp_.kv_lora_rank, nullptr);
+        parallel_gemv(lb.wkv_b, c_kv, act_q8k_, act_q80_, mla_kv_up_);
+
+        const uint32_t kv_up_stride = hp_.qk_nope_head_dim + vd;
+        for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
+            const float* up_h = mla_kv_up_ + static_cast<size_t>(kh) * kv_up_stride;
+            float*       kh_d = k_buf_ + static_cast<size_t>(kh) * kd;
+            float*       vh_d = v_buf_ + static_cast<size_t>(kh) * vd;
+            std::memcpy(kh_d, up_h, hp_.qk_nope_head_dim * sizeof(float));
+            std::memcpy(kh_d + hp_.qk_nope_head_dim, k_pe_shared, hp_.qk_rope_head_dim * sizeof(float));
+            std::memcpy(vh_d, up_h + hp_.qk_nope_head_dim, vd * sizeof(float));
+        }
+
+        kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
+    } else if (lb.is_gdn) {
+        // ====================================================================
+        // Qwen 3.8 Flash / Qwen3-Next / MiniMax Gated DeltaNet (GDN)
+        // ====================================================================
+        const float* z_ptr = nullptr;
+        if (lb.ssm_in.ptr) {
+            parallel_gemv(lb.ssm_in, h_norm_, act_q8k_, act_q80_, gdn_conv_buf_);
+            std::memcpy(q_buf_, gdn_conv_buf_, q_dim * sizeof(float));
+            std::memcpy(k_buf_, gdn_conv_buf_ + q_dim, k_dim * sizeof(float));
+            std::memcpy(v_buf_, gdn_conv_buf_ + q_dim + k_dim, v_dim * sizeof(float));
+            if (lb.ssm_in.rows >= q_dim + k_dim + v_dim + ao_dim) {
+                std::memcpy(z_gate_buf_, gdn_conv_buf_ + q_dim + k_dim + v_dim, ao_dim * sizeof(float));
+                z_ptr = z_gate_buf_;
+            }
+        } else {
+            parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
+            parallel_gemv(lb.wk, h_norm_, act_q8k_, act_q80_, k_buf_);
+            parallel_gemv(lb.wv, h_norm_, act_q8k_, act_q80_, v_buf_);
+            if (lb.attn_gate.ptr) {
+                parallel_gemv(lb.attn_gate, h_norm_, act_q8k_, act_q80_, z_gate_buf_);
+                z_ptr = z_gate_buf_;
+            }
+        }
+
+        // Optional causal depthwise short conv1d + SiLU across [q, k, v]
+        if (lb.ssm_conv1d_w_f32) {
+            const uint32_t conv_ch = q_dim + k_dim + v_dim;
+            std::memcpy(gdn_conv_buf_, q_buf_, q_dim * sizeof(float));
+            std::memcpy(gdn_conv_buf_ + q_dim, k_buf_, k_dim * sizeof(float));
+            std::memcpy(gdn_conv_buf_ + q_dim + k_dim, v_buf_, v_dim * sizeof(float));
+            kv_.gdn_conv1d_silu_inplace(lb.layer_idx, gdn_conv_buf_, conv_ch,
+                                        lb.ssm_conv1d_w_f32, lb.ssm_conv1d_b_f32);
+            std::memcpy(q_buf_, gdn_conv_buf_, q_dim * sizeof(float));
+            std::memcpy(k_buf_, gdn_conv_buf_ + q_dim, k_dim * sizeof(float));
+            std::memcpy(v_buf_, gdn_conv_buf_ + q_dim + k_dim, v_dim * sizeof(float));
+        }
+
+        // Input-projected per-head decay alpha_t in (0,1) & write rate beta_t in (0,1)
+        float alpha_h[128];
+        float beta_h[128];
+        const float* alpha_ptr = nullptr;
+        const float* beta_ptr  = nullptr;
+
+        if (lb.ssm_alpha.ptr && hp_.n_kv_heads <= 128) {
+            kernels_.gemv_rows(lb.ssm_alpha.type, lb.ssm_alpha.ptr, h_norm_, act_q8k_, act_q80_,
+                               alpha_h, hp_.n_kv_heads, hp_.d_model, 0ULL, false);
+            for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
+                const float raw_a = alpha_h[kh] + (lb.ssm_dt_bias_f32 ? lb.ssm_dt_bias_f32[kh] : 0.0f);
+                if (lb.ssm_a_f32) {
+                    // Exact Qwen3-Next / Qwen 3.8 Flash decay: exp(-exp(A_log) * softplus(a + dt_bias))
+                    const float sp    = (raw_a > 20.0f) ? raw_a : std::log1p(std::exp(raw_a));
+                    const float a_mag = std::exp(lb.ssm_a_f32[kh]);
+                    alpha_h[kh]       = std::exp(-a_mag * sp);
+                } else {
+                    alpha_h[kh] = 1.0f / (1.0f + std::exp(-raw_a));
+                }
+            }
+            alpha_ptr = alpha_h;
+        }
+        if (lb.ssm_beta.ptr && hp_.n_kv_heads <= 128) {
+            kernels_.gemv_rows(lb.ssm_beta.type, lb.ssm_beta.ptr, h_norm_, act_q8k_, act_q80_,
+                               beta_h, hp_.n_kv_heads, hp_.d_model, 0ULL, false);
+            for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
+                beta_h[kh] = 1.0f / (1.0f + std::exp(-beta_h[kh]));
+            }
+            beta_ptr = beta_h;
+        }
+
+        const bool use_q_l2 = (lb.ssm_alpha.ptr != nullptr || lb.ssm_conv1d_w_f32 != nullptr);
+        kv_.gdn_step_and_query(lb.layer_idx, q_buf_, k_buf_, v_buf_,
+                               alpha_ptr, beta_ptr, 0.92f, z_ptr, lb.ssm_norm_f32,
+                               use_q_l2, attn_out_);
+    } else {
+        // ====================================================================
+        // Full / SWA / iRoPE / Partial-RoPE / QK-Norm Attention
+        // ====================================================================
+        parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
+        parallel_gemv(lb.wk, h_norm_, act_q8k_, act_q80_, k_buf_);
+        parallel_gemv(lb.wv, h_norm_, act_q8k_, act_q80_, v_buf_);
+
+        if (lb.q_norm_f32) {
+            for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+                float* qh = q_buf_ + static_cast<size_t>(h) * kd;
+                kernels_.rmsnorm(qh, qh, lb.q_norm_f32, kd, hp_.rms_eps);
+            }
+        }
+        if (lb.k_norm_f32) {
+            for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
+                float* kptr = k_buf_ + static_cast<size_t>(kh) * kd;
+                kernels_.rmsnorm(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
+            }
+        }
+        if (lb.use_rope) {
+            kernels_.rope_inplace(q_buf_, hp_.n_heads, kd, hp_.rope_dim,
+                                  seq_pos, hp_.rope_freq_base, hp_.rope_neox);
+            kernels_.rope_inplace(k_buf_, hp_.n_kv_heads, kd, hp_.rope_dim,
+                                  seq_pos, hp_.rope_freq_base, hp_.rope_neox);
+        }
+
+        kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
+    }
+
+    if (ao_dim % QK_K == 0) kernels_.quantize_q8_K(attn_out_, act_q8k_, ao_dim, nullptr, nullptr);
+    if (ao_dim % QK8_0 == 0) kernels_.quantize_q8_0(attn_out_, act_q80_, ao_dim, nullptr);
+    parallel_gemv(lb.wo, attn_out_, act_q8k_, act_q80_, out_proj);
+}
+
+void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_prefill,
+                                     const LayerBindings& lb, const float* x_norm,
+                                     float h_mid_l2, float* ffn_out) noexcept {
     const uint32_t n_ff = lb.w_up.rows;
     if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(x_norm, act_q8k_, hp_.d_model, nullptr, nullptr);
     if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_norm, act_q80_, hp_.d_model, nullptr);
+
+    // ARD v0.2 §14.2: During prefill, execute full dense FFN (lossless Track A exact-zero only)
+    // so cached prompt KV states are never contaminated by lossy Track B/C omission!
+    const moksha_ard_mode_t eff_ard = is_prefill
+                                          ? ((ard_.mode() == MOKSHA_ARD_OFF) ? MOKSHA_ARD_OFF : MOKSHA_ARD_EXACT_ZERO)
+                                          : ard_.mode();
 
     const uint32_t n_panels = n_ff / 256;
     uint32_t audited_p      = 0xFFFFFFFFu;
@@ -257,7 +573,7 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
     float    raw_rho[64]    = {};
 
     uint64_t active_mask = 0xFFFFFFFFFFFFFFFFULL;
-    if (ard_.mode() == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64) {
+    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64) {
         active_mask = ard_.screen_panels_pre_ffn(layer, seq_pos, gen_steps_, kernels_, lb.ard_meta,
                                                  x_norm, act_q80_, h_mid_l2, &audited_p, &audit_q, raw_rho);
         stats_.ard_panels_total += n_panels;
@@ -268,7 +584,7 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
 
     const ActKind act = lb.w_gate.ptr ? hp_.act_kind : ActKind::RELU2;
 
-    if (ard_.mode() == MOKSHA_ARD_STATELESS_GATE && lb.w_gate.ptr && n_panels > 0 && n_panels <= 64) {
+    if (eff_ard == MOKSHA_ARD_STATELESS_GATE && lb.w_gate.ptr && n_panels > 0 && n_panels <= 64) {
         parallel_gemv(lb.w_gate, x_norm, act_q8k_, act_q80_, ffn_gate_);
         const size_t up_rb = ggml_row_bytes(lb.w_up.type, lb.w_up.cols);
         const float  thr   = ard_.eps_budget() * (h_mid_l2 + 1e-6f);
@@ -295,7 +611,7 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
         }
         stats_.ard_panels_total   += n_panels;
         stats_.ard_panels_omitted += omitted;
-    } else if (ard_.mode() == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64 &&
+    } else if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64 &&
                active_mask != ((n_panels == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << n_panels) - 1ULL))) {
         const size_t gate_rb = lb.w_gate.ptr ? ggml_row_bytes(lb.w_gate.type, lb.w_gate.cols) : 0;
         const size_t up_rb   = ggml_row_bytes(lb.w_up.type, lb.w_up.cols);
@@ -324,7 +640,7 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
         kernels_.act_fused(act, ffn_gate_, ffn_up_, ffn_gate_, n_ff);
     }
 
-    if (ard_.mode() == MOKSHA_ARD_CERT_FROBENIUS && n_panels > 0 && n_panels <= 64) {
+    if (eff_ard == MOKSHA_ARD_CERT_FROBENIUS && n_panels > 0 && n_panels <= 64) {
         (void)ard_.apply_frobenius_certificate(lb.ard_meta, ffn_gate_, h_mid_l2,
                                                &stats_.ard_panels_total, &stats_.ard_panels_omitted);
     }
@@ -333,8 +649,8 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
     if (n_ff % QK_K == 0) kernels_.quantize_q8_K(ffn_gate_, act_q8k_, n_ff, &zero_mask, nullptr);
     if (n_ff % QK8_0 == 0) kernels_.quantize_q8_0(ffn_gate_, act_q80_, n_ff, nullptr);
 
-    const bool use_skip = (ard_.mode() != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) && (n_panels <= 64);
-    if (ard_.mode() == MOKSHA_ARD_EXACT_ZERO && use_skip) {
+    const bool use_skip = (eff_ard != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) && (n_panels <= 64);
+    if (eff_ard == MOKSHA_ARD_EXACT_ZERO && use_skip) {
         stats_.ard_panels_total += n_panels;
         for (uint32_t p = 0; p < n_panels; ++p) {
             stats_.ard_panels_omitted += ((zero_mask >> p) & 1ULL);
@@ -343,15 +659,36 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, const Lay
 
     parallel_gemv(lb.w_down, ffn_gate_, act_q8k_, act_q80_, ffn_out, use_skip ? zero_mask : 0ULL);
 
-    if (ard_.mode() == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64) {
+    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64) {
         ard_.update_post_ffn(layer, lb.ard_meta, active_mask, audited_p, audit_q, raw_rho,
                              ffn_gate_, h_mid_l2);
     }
 }
 
+void MokshaEngine::execute_shared_expert(uint32_t layer, uint32_t seq_pos, bool is_prefill,
+                                         const LayerBindings& lb, const float* x_norm,
+                                         float h_mid_l2, float* accum_h) noexcept {
+    if (!lb.w_up.ptr || !lb.w_down.ptr) return;
+    execute_dense_ffn(layer, seq_pos, is_prefill, lb, x_norm, h_mid_l2, proj_out_);
+
+    float scale = 1.0f;
+    if (lb.w_shexp_gate_inp.ptr) {
+        // Qwen 3.8 Flash / Qwen3-Next scalar sigmoid shared-expert gate!
+        if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(x_norm, act_q8k_, hp_.d_model, nullptr, nullptr);
+        if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_norm, act_q80_, hp_.d_model, nullptr);
+        float g_raw = 0.0f;
+        kernels_.gemv_rows(lb.w_shexp_gate_inp.type, lb.w_shexp_gate_inp.ptr,
+                           x_norm, act_q8k_, act_q80_, &g_raw, 1, hp_.d_model, 0ULL, false);
+        scale = 1.0f / (1.0f + std::exp(-g_raw));
+    }
+
+    for (uint32_t i = 0; i < hp_.d_model; ++i) {
+        accum_h[i] += scale * proj_out_[i];
+    }
+}
+
 void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state,
                                         bool freeze_l) noexcept {
-    // Predict upcoming experts at layers cur_layer + 1 and cur_layer + 2 using pinned router gates!
     for (uint32_t delta = 1; delta <= 2; ++delta) {
         const uint32_t fl = cur_layer + delta;
         if (fl >= hp_.n_layers) break;
@@ -375,7 +712,7 @@ void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_s
 void MokshaEngine::record_route_trace(const SelectedExpert* sel, uint32_t k) noexcept {
     if (!route_trace_) return;
     for (uint32_t i = 0; i < k && route_len_ < route_cap_; ++i) {
-        route_trace_[route_len_++] = static_cast<uint16_t>(sel[i].expert_id);
+        route_trace_[route_len_++] = static_cast<uint16_t>(sel[i].expert_id & 0xFFFFu);
     }
 }
 
@@ -384,6 +721,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
     const uint32_t u_tok = (token >= 0 && static_cast<uint32_t>(token) < hp_.n_vocab)
                                ? static_cast<uint32_t>(token)
                                : 0u;
+    const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
 
     for (uint32_t pc = 0; pc < bindings_.n_insts; ++pc) {
         const BytecodeInst& inst = bindings_.program[pc];
@@ -399,34 +737,9 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::LAYER_ATTN_BLOCK) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
-            kernels_.rmsnorm(h_norm_, h_cur_, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
-
-            if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(h_norm_, act_q8k_, hp_.d_model, nullptr, nullptr);
-            if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(h_norm_, act_q80_, hp_.d_model, nullptr);
-
-            parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
-            parallel_gemv(lb.wk, h_norm_, act_q8k_, act_q80_, k_buf_);
-            parallel_gemv(lb.wv, h_norm_, act_q8k_, act_q80_, v_buf_);
-
-            if (lb.is_gdn) {
-                kv_.gdn_step_and_query(lb.layer_idx, q_buf_, k_buf_, v_buf_, 0.92f, attn_out_);
-            } else {
-                kernels_.rope_inplace(q_buf_, hp_.n_heads, hp_.head_dim, seq_pos,
-                                      hp_.rope_freq_base, hp_.rope_neox);
-                kernels_.rope_inplace(k_buf_, hp_.n_kv_heads, hp_.head_dim, seq_pos,
-                                      hp_.rope_freq_base, hp_.rope_neox);
-                kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
-                kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
-            }
-
-            const uint32_t q_dim = hp_.n_heads * hp_.head_dim;
-            if (q_dim % QK_K == 0) kernels_.quantize_q8_K(attn_out_, act_q8k_, q_dim, nullptr, nullptr);
-            if (q_dim % QK8_0 == 0) kernels_.quantize_q8_0(attn_out_, act_q80_, q_dim, nullptr);
-            parallel_gemv(lb.wo, attn_out_, act_q8k_, act_q80_, proj_out_);
-
+            execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
 
-            // Overlap Fate adjacent-layer lookahead prefetch right after attention residual!
             if (hp_.is_moe()) {
                 issue_fate_lookahead(lb.layer_idx, h_cur_, !policy_votes);
             }
@@ -437,7 +750,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
             kernels_.rmsnorm(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-            execute_dense_ffn(lb.layer_idx, seq_pos, lb, h_norm_, h_l2, ffn_out_);
+            execute_dense_ffn(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, ffn_out_);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
             continue;
         }
@@ -450,25 +763,18 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(h_norm_, act_q8k_, hp_.d_model, nullptr, nullptr);
             if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(h_norm_, act_q80_, hp_.d_model, nullptr);
 
-            // 1. Router gate logits -> Normative PSR Logical Cache L (returns sorted ascending by expert_id!)
             kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, h_norm_, act_q8k_, act_q80_,
-                               router_lgt_, hp_.n_experts, hp_.d_model, 0ULL, false);
+                               router_lgt_, n_router, hp_.d_model, 0ULL, false);
 
             SelectedExpert selected[LogicalCache::kMaxTopK];
-            logical_cache_.route_and_update(lb.layer_idx, seq_pos, gen_steps_, router_lgt_,
-                                            selected, /*freeze_state=*/!policy_votes,
-                                            &stats_.logical_cache_hits, &stats_.logical_cache_lookups);
-            if (policy_votes) {
-                record_route_trace(selected, hp_.n_experts_used);
-            }
+            (void)logical_cache_.route_and_update(lb.layer_idx, seq_pos, gen_steps_,
+                                                  router_lgt_, lb.router_bias_f32,
+                                                  selected, /*freeze_state=*/!policy_votes,
+                                                  &stats_.logical_cache_hits, &stats_.logical_cache_lookups);
+            record_route_trace(selected, hp_.n_experts_used);
 
-            // 2. Optional always-on Shared Expert
-            if (lb.w_up.ptr && lb.w_down.ptr) {
-                execute_dense_ffn(lb.layer_idx, seq_pos, lb, h_norm_, h_l2, proj_out_);
-                for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
-            }
+            execute_shared_expert(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, h_cur_);
 
-            // 3. Dual-Regime Routed Experts (INV-7 canonical reduction into h_cur_!)
             execute_moe_decode_token(lb.layer_idx, hp_, kernels_, pool_, physical_store_,
                                      selected, h_norm_, moe_ws_, h_cur_,
                                      &stats_.physical_slot_hits, &stats_.physical_slot_misses,
@@ -491,6 +797,90 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
     }
 }
 
+void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t B,
+                                                 uint32_t base_pos) noexcept {
+    // True Batched (K+1)-Token Single-Pass Verification (F-01 fix!):
+    // Processes [input_token, draft[0], ..., draft[K-1]] together layer-by-layer so
+    // execute_moe_prefill_layer_major loads each active cold expert AT MOST ONCE across all B tokens!
+    const size_t emb_rb     = ggml_row_bytes(bindings_.tok_embd.type, hp_.d_model);
+    const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
+
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t u_tok = (tokens[b] >= 0 && static_cast<uint32_t>(tokens[b]) < hp_.n_vocab)
+                                   ? static_cast<uint32_t>(tokens[b])
+                                   : 0u;
+        const void* row = static_cast<const uint8_t*>(bindings_.tok_embd.ptr) + static_cast<size_t>(u_tok) * emb_rb;
+        kernels_.dequant_row(bindings_.tok_embd.type, row,
+                             pf_h_ + static_cast<size_t>(b) * hp_.d_model, hp_.d_model);
+    }
+
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        const LayerBindings& lb = bindings_.layers[l];
+
+        for (uint32_t b = 0; b < B; ++b) {
+            float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+            execute_layer_attention(lb, base_pos + b, hb, proj_out_);
+            for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
+            if (hp_.is_moe()) {
+                issue_fate_lookahead(l, hb, /*freeze_l=*/false);
+            }
+        }
+
+        if (!lb.is_moe) {
+            for (uint32_t b = 0; b < B; ++b) {
+                float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+                const float h_l2 = vec_l2_norm(hb, hp_.d_model);
+                kernels_.rmsnorm(h_norm_, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                const uint32_t saved_gs = gen_steps_;
+                gen_steps_ = saved_gs + b;
+                execute_dense_ffn(l, base_pos + b, /*is_prefill=*/false, lb, h_norm_, h_l2, ffn_out_);
+                gen_steps_ = saved_gs;
+                for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
+            }
+        } else {
+            for (uint32_t b = 0; b < B; ++b) {
+                float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+                float* x_in      = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
+                const float h_l2 = vec_l2_norm(hb, hp_.d_model);
+                kernels_.rmsnorm(x_in, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(x_in, act_q8k_, hp_.d_model, nullptr, nullptr);
+                if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_in, act_q80_, hp_.d_model, nullptr);
+
+                kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, x_in, act_q8k_, act_q80_,
+                                   router_lgt_, n_router, hp_.d_model, 0ULL, false);
+
+                SelectedExpert* sel = pf_routes_ + static_cast<size_t>(b) * hp_.n_experts_used;
+                (void)logical_cache_.route_and_update(l, base_pos + b, gen_steps_ + b,
+                                                      router_lgt_, lb.router_bias_f32, sel,
+                                                      /*freeze_state=*/false,
+                                                      &stats_.logical_cache_hits, &stats_.logical_cache_lookups);
+                record_route_trace(sel, hp_.n_experts_used);
+
+                const uint32_t saved_gs = gen_steps_;
+                gen_steps_ = saved_gs + b;
+                execute_shared_expert(l, base_pos + b, /*is_prefill=*/false, lb, x_in, h_l2, hb);
+                gen_steps_ = saved_gs;
+            }
+
+            // Single Layer-Major MoE sweep across all B = K+1 verify tokens!
+            execute_moe_prefill_layer_major(
+                l, B, hp_, kernels_, pool_, physical_store_, pf_routes_, pf_ffn_in_,
+                moe_ws_, pf_h_, /*policy_votes=*/true, &stats_.physical_slot_hits,
+                &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms);
+        }
+    }
+
+    for (uint32_t b = 0; b < B; ++b) {
+        const float* hb  = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+        float* hn_dst    = spec_h_norm_ + static_cast<size_t>(b) * hp_.d_model;
+        float* lgt_dst   = spec_logits_ + static_cast<size_t>(b) * hp_.n_vocab;
+        kernels_.rmsnorm(hn_dst, hb, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+        if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(hn_dst, act_q8k_, hp_.d_model, nullptr, nullptr);
+        if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(hn_dst, act_q80_, hp_.d_model, nullptr);
+        parallel_gemv(bindings_.output_lm_head, hn_dst, act_q8k_, act_q80_, lgt_dst);
+    }
+}
+
 void MokshaEngine::record_token_history(int32_t tok) noexcept {
     if (!tok_hist_ || tok_hist_cap_ == 0) return;
     if (tok_hist_len_ < tok_hist_cap_) {
@@ -506,11 +896,12 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
     if (!tokens || n_tokens == 0) return MOKSHA_ERR_INVALID_ARG;
     if (kv_.seq_len() + n_tokens > kv_.max_seq_len()) return MOKSHA_ERR_OUT_OF_MEMORY;
 
-    const uint64_t t0 = pal::monotonic_ns();
-    uint32_t offset   = 0;
+    const uint64_t t0       = pal::monotonic_ns();
+    const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
+    uint32_t offset         = 0;
 
     while (offset < n_tokens) {
-        const uint32_t B = (n_tokens - offset > kPrefillChunk) ? kPrefillChunk : (n_tokens - offset);
+        const uint32_t B        = (n_tokens - offset > kPrefillChunk) ? kPrefillChunk : (n_tokens - offset);
         const uint32_t base_pos = kv_.seq_len();
 
         if (!hp_.is_moe()) {
@@ -522,7 +913,6 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                 record_token_history(tokens[offset + b]);
             }
         } else {
-            // Layer-Major Expert Sweep across all B prompt tokens with Vote Freeze!
             const size_t emb_rb = ggml_row_bytes(bindings_.tok_embd.type, hp_.d_model);
             for (uint32_t b = 0; b < B; ++b) {
                 const int32_t tok    = tokens[offset + b];
@@ -541,30 +931,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
 
                 for (uint32_t b = 0; b < B; ++b) {
                     float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
-                    kernels_.rmsnorm(h_norm_, hb, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
-                    if (hp_.d_model % QK_K == 0) kernels_.quantize_q8_K(h_norm_, act_q8k_, hp_.d_model, nullptr, nullptr);
-                    if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(h_norm_, act_q80_, hp_.d_model, nullptr);
-
-                    parallel_gemv(lb.wq, h_norm_, act_q8k_, act_q80_, q_buf_);
-                    parallel_gemv(lb.wk, h_norm_, act_q8k_, act_q80_, k_buf_);
-                    parallel_gemv(lb.wv, h_norm_, act_q8k_, act_q80_, v_buf_);
-
-                    if (lb.is_gdn) {
-                        kv_.gdn_step_and_query(l, q_buf_, k_buf_, v_buf_, 0.92f, attn_out_);
-                    } else {
-                        const uint32_t p = base_pos + b;
-                        kernels_.rope_inplace(q_buf_, hp_.n_heads, hp_.head_dim, p,
-                                              hp_.rope_freq_base, hp_.rope_neox);
-                        kernels_.rope_inplace(k_buf_, hp_.n_kv_heads, hp_.head_dim, p,
-                                              hp_.rope_freq_base, hp_.rope_neox);
-                        kv_.store_kv(l, p, k_buf_, v_buf_);
-                        kv_.attention_decode(l, p, kernels_, pool_, q_buf_, attn_out_);
-                    }
-
-                    const uint32_t q_dim = hp_.n_heads * hp_.head_dim;
-                    if (q_dim % QK_K == 0) kernels_.quantize_q8_K(attn_out_, act_q8k_, q_dim, nullptr, nullptr);
-                    if (q_dim % QK8_0 == 0) kernels_.quantize_q8_0(attn_out_, act_q80_, q_dim, nullptr);
-                    parallel_gemv(lb.wo, attn_out_, act_q8k_, act_q80_, proj_out_);
+                    execute_layer_attention(lb, base_pos + b, hb, proj_out_);
                     for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
                 }
 
@@ -573,11 +940,10 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                         float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
                         const float h_l2 = vec_l2_norm(hb, hp_.d_model);
                         kernels_.rmsnorm(h_norm_, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-                        execute_dense_ffn(l, base_pos + b, lb, h_norm_, h_l2, ffn_out_);
+                        execute_dense_ffn(l, base_pos + b, /*is_prefill=*/true, lb, h_norm_, h_l2, ffn_out_);
                         for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
                     }
                 } else {
-                    std::memset(pf_ffn_out_, 0, static_cast<size_t>(B) * hp_.d_model * sizeof(float));
                     for (uint32_t b = 0; b < B; ++b) {
                         float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
                         float* x_in      = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
@@ -587,18 +953,15 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                         if (hp_.d_model % QK8_0 == 0) kernels_.quantize_q8_0(x_in, act_q80_, hp_.d_model, nullptr);
 
                         kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, x_in, act_q8k_, act_q80_,
-                                           router_lgt_, hp_.n_experts, hp_.d_model, 0ULL, false);
+                                           router_lgt_, n_router, hp_.d_model, 0ULL, false);
 
-                        // Freeze LogicalCache L state during prefill!
                         SelectedExpert* sel = pf_routes_ + static_cast<size_t>(b) * hp_.n_experts_used;
-                        logical_cache_.route_and_update(l, base_pos + b, 0, router_lgt_, sel,
-                                                        /*freeze_state=*/true, nullptr, nullptr);
+                        (void)logical_cache_.route_and_update(l, base_pos + b, 0,
+                                                              router_lgt_, lb.router_bias_f32, sel,
+                                                              /*freeze_state=*/true, nullptr, nullptr);
                         record_route_trace(sel, hp_.n_experts_used);
 
-                        if (lb.w_up.ptr && lb.w_down.ptr) {
-                            execute_dense_ffn(l, base_pos + b, lb, x_in, h_l2, proj_out_);
-                            for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
-                        }
+                        execute_shared_expert(l, base_pos + b, /*is_prefill=*/true, lb, x_in, h_l2, hb);
                     }
 
                     execute_moe_prefill_layer_major(
@@ -655,9 +1018,9 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
 
 uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept {
     if (max_k == 0 || !out_draft) return 0;
-    if (max_k > 8) max_k = 8;
+    if (max_k > kMaxSpecBatch - 1) max_k = kMaxSpecBatch - 1;
 
-    // 1. Native Multi-Token Prediction (MTP) Head if present
+    // 1. Native Multi-Token Prediction (MTP) Head (uses scratch proj_out_ & ffn_out_, preserves h_norm_!)
     if (bindings_.mtp_proj.ptr && bindings_.mtp_proj.cols == hp_.d_model &&
         bindings_.mtp_proj.rows == hp_.d_model) {
         std::memcpy(proj_out_, h_norm_, hp_.d_model * sizeof(float));
@@ -732,85 +1095,200 @@ int32_t MokshaEngine::sample(const float* logits, const moksha_sample_params_t* 
     return sample_logits(logits, hp_.n_vocab, sp, sample_rng_, recent_tokens, n_recent, sample_cands_);
 }
 
-int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sample_params_t* sp,
+int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sample_params_t* sp_in,
                                          int32_t* out_accepted_tokens, uint32_t max_out) noexcept {
     if (!out_accepted_tokens || max_out == 0) return MOKSHA_ERR_INVALID_ARG;
+    if (kv_.seq_len() >= kv_.max_seq_len()) return MOKSHA_ERR_OUT_OF_MEMORY;
+
+    moksha_sample_params_t sp;
+    if (sp_in) sp = *sp_in;
+    else moksha_default_sample_params(&sp);
+    if (!rng_seeded_ && sp.rng_seed != 0) {
+        sample_rng_ = SplitMix64(sp.rng_seed);
+        rng_seeded_ = true;
+    }
 
     uint32_t k_cap = cfg_.max_draft_tokens ? cfg_.max_draft_tokens : 4u;
     if (k_cap + 1 > max_out) k_cap = max_out - 1;
-    // SpecFit MoE paging cap
+    if (k_cap > kMaxSpecBatch - 1) k_cap = kMaxSpecBatch - 1;
     if (hp_.is_moe() && !physical_store_.is_zero_copy_resident() && k_cap > 3) {
-        k_cap = 3;
+        k_cap = 3; // SpecFit MoE paging cap
     }
+    const uint32_t rem_ctx = kv_.max_seq_len() - kv_.seq_len();
+    if (k_cap + 1 > rem_ctx) k_cap = rem_ctx - 1;
 
     const uint64_t t0 = pal::monotonic_ns();
-    int32_t draft[16];
-    const uint32_t n_draft = cfg_.enable_speculative ? draft_tokens(input_token, k_cap, draft) : 0u;
+    int32_t draft[kMaxSpecBatch];
+    const uint32_t n_draft = (cfg_.enable_speculative && k_cap > 0)
+                                 ? draft_tokens(input_token, k_cap, draft)
+                                 : 0u;
 
-    if (kv_.seq_len() >= kv_.max_seq_len()) return MOKSHA_ERR_OUT_OF_MEMORY;
     const uint32_t base_pos = kv_.seq_len();
-
-    forward_single_token_internal(input_token, base_pos, /*policy_votes=*/true, logits_buf_);
-    kv_.advance_pos(1);
-    record_token_history(input_token);
-    gen_steps_++;
     stats_.spec_verify_steps++;
 
-    int32_t target_tok = sample(logits_buf_, sp, tok_hist_, tok_hist_len_);
-    uint32_t accepted  = 0;
-
     if (n_draft == 0) {
+        forward_single_token_internal(input_token, base_pos, /*policy_votes=*/true, logits_buf_);
+        kv_.advance_pos(1);
+        record_token_history(input_token);
+        gen_steps_++;
+
+        const int32_t target_tok = sample(logits_buf_, &sp, tok_hist_, tok_hist_len_);
         if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
             drafter_cap_.record_verified_step(seq_id_, base_pos, input_token, target_tok, h_norm_,
                                               logits_buf_, hp_.n_vocab, false, -1, false);
         }
-        out_accepted_tokens[accepted++] = target_tok;
-        stats_.decode_tokens += accepted;
-        stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
-        return static_cast<int32_t>(accepted);
+        out_accepted_tokens[0] = target_tok;
+        stats_.decode_tokens  += 1;
+        stats_.decode_ms      += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
+        return 1;
     }
+
+    // ------------------------------------------------------------------------
+    // Transactional Checkpoint + Batched (n_draft + 1) Layer-Major Verification
+    // ------------------------------------------------------------------------
+    (void)kv_.checkpoint_state(0);
+    logical_cache_.save_snapshot();
+    ard_.save_snapshot();
+    const size_t saved_route_len = route_len_;
+
+    int32_t batch_toks[kMaxSpecBatch];
+    batch_toks[0] = input_token;
+    for (uint32_t i = 0; i < n_draft; ++i) batch_toks[i + 1] = draft[i];
+    const uint32_t B = n_draft + 1;
+
+    // Single-pass Layer-Major verification across all B tokens (1 SSD load per expert!)
+    forward_verify_batch_internal(batch_toks, B, base_pos);
+
+    uint32_t accepted       = 0;
+    uint32_t accepted_draft = 0;
+    bool     rejected_any   = false;
+    int32_t  bonus_or_corr  = 0;
 
     for (uint32_t i = 0; i < n_draft; ++i) {
-        const uint32_t step_pos = base_pos + i;
-        const int32_t  cond_tok = (i == 0) ? input_token : draft[i - 1];
+        const float* lgt_i   = spec_logits_ + static_cast<size_t>(i) * hp_.n_vocab;
+        const float* hn_i    = spec_h_norm_ + static_cast<size_t>(i) * hp_.d_model;
+        const int32_t cond_t = batch_toks[i];
+        const int32_t d_tok  = draft[i];
 
-        if (draft[i] != target_tok) {
-            if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
-                drafter_cap_.record_verified_step(seq_id_, step_pos, cond_tok, target_tok, h_norm_,
-                                                  logits_buf_, hp_.n_vocab, true, draft[i], false);
+        record_token_history(cond_t);
+
+        bool accept_this = false;
+        int32_t replacement_tok = d_tok;
+
+        if (sp.temperature <= 1e-5f) {
+            // Exact greedy verification
+            const int32_t greedy_t = sample_greedy_argmax(lgt_i, hp_.n_vocab);
+            accept_this     = (d_tok == greedy_t);
+            replacement_tok = greedy_t;
+        } else {
+            // Exact Leviathan et al. lossless speculative rejection sampling for deterministic drafter q(x)=1[x==d_tok]:
+            //   1. Accept d_tok with probability p_target(d_tok)
+            //   2. On rejection, sample strictly from residual max(0, p_target(x) - q(x)) = p_target(x) * 1[x != d_tok]!
+            build_target_probs(lgt_i, hp_.n_vocab, sp, tok_hist_, tok_hist_len_, sample_cands_, logits_buf_);
+            const float p_draft = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < hp_.n_vocab)
+                                      ? logits_buf_[d_tok]
+                                      : 0.0f;
+            const float u = sample_rng_.next_f32_01();
+            if (u < p_draft) {
+                accept_this     = true;
+                replacement_tok = d_tok;
+            } else {
+                accept_this = false;
+                if (d_tok >= 0 && static_cast<uint32_t>(d_tok) < hp_.n_vocab) {
+                    logits_buf_[d_tok] = 0.0f;
+                }
+                float rem_sum = 0.0f;
+                for (uint32_t v = 0; v < hp_.n_vocab; ++v) rem_sum += logits_buf_[v];
+                if (rem_sum <= 1e-12f) {
+                    replacement_tok = sample_greedy_argmax(lgt_i, hp_.n_vocab);
+                } else {
+                    float draw = sample_rng_.next_f32_01() * rem_sum;
+                    replacement_tok = 0;
+                    for (uint32_t v = 0; v < hp_.n_vocab; ++v) {
+                        draw -= logits_buf_[v];
+                        if (draw <= 0.0f) {
+                            replacement_tok = static_cast<int32_t>(v);
+                            break;
+                        }
+                    }
+                }
             }
-            out_accepted_tokens[accepted++] = target_tok;
-            stats_.decode_tokens += accepted;
-            stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
-            return static_cast<int32_t>(accepted);
+        }
+
+        if (!accept_this) {
+            if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
+                drafter_cap_.record_verified_step(seq_id_, base_pos + i, cond_t, replacement_tok,
+                                                  hn_i, lgt_i, hp_.n_vocab, true, d_tok, false);
+            }
+            out_accepted_tokens[accepted++] = replacement_tok;
+            bonus_or_corr                   = replacement_tok;
+            rejected_any                    = true;
+            break;
         }
 
         if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
-            drafter_cap_.record_verified_step(seq_id_, step_pos, cond_tok, target_tok, h_norm_,
-                                              logits_buf_, hp_.n_vocab, false, -1, false);
+            drafter_cap_.record_verified_step(seq_id_, base_pos + i, cond_t, d_tok,
+                                              hn_i, lgt_i, hp_.n_vocab, false, -1, false);
         }
-        out_accepted_tokens[accepted++] = target_tok;
+        out_accepted_tokens[accepted++] = d_tok;
+        accepted_draft++;
         stats_.spec_accepted_tokens++;
-
-        if (kv_.seq_len() >= kv_.max_seq_len()) break;
-        (void)kv_.checkpoint_state(i);
-        const uint32_t next_pos = kv_.seq_len();
-        forward_single_token_internal(draft[i], next_pos, /*policy_votes=*/true, logits_buf_);
-        kv_.advance_pos(1);
-        record_token_history(draft[i]);
-        gen_steps_++;
-        target_tok = sample(logits_buf_, sp, tok_hist_, tok_hist_len_);
     }
 
-    if (accepted < max_out) {
-        if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
-            drafter_cap_.record_verified_step(seq_id_, base_pos + n_draft, draft[n_draft - 1],
-                                              target_tok, h_norm_, logits_buf_, hp_.n_vocab,
-                                              false, -1, false);
+    const uint32_t valid_steps = accepted_draft + 1; // Positions [base_pos .. base_pos + accepted_draft]
+
+    if (!rejected_any) {
+        // All n_draft tokens accepted! Emit bonus token from position base_pos + n_draft!
+        record_token_history(batch_toks[n_draft]);
+        const float* lgt_last = spec_logits_ + static_cast<size_t>(n_draft) * hp_.n_vocab;
+        const float* hn_last  = spec_h_norm_ + static_cast<size_t>(n_draft) * hp_.d_model;
+        std::memcpy(h_norm_, hn_last, hp_.d_model * sizeof(float));
+        std::memcpy(logits_buf_, lgt_last, hp_.n_vocab * sizeof(float));
+        bonus_or_corr = sample(logits_buf_, &sp, tok_hist_, tok_hist_len_);
+        if (accepted < max_out) {
+            if (cfg_.drafter_log_dir && !cfg_.session_no_log) {
+                drafter_cap_.record_verified_step(seq_id_, base_pos + n_draft, batch_toks[n_draft],
+                                                  bonus_or_corr, hn_last, lgt_last, hp_.n_vocab,
+                                                  false, -1, false);
+            }
+            out_accepted_tokens[accepted++] = bonus_or_corr;
         }
-        out_accepted_tokens[accepted++] = target_tok;
+        kv_.advance_pos(B);
+        gen_steps_ += B;
+    } else {
+        // At least one draft token was rejected: roll back rejected tail [base_pos + valid_steps .. base_pos + B - 1]!
+        // All experts needed for valid_steps are ALREADY HOT in PhysicalStore RAM (0 extra SSD reads!).
+        bool has_recurrent_or_stateful = false;
+        for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+            if (hp_.layer_is_gdn(l)) has_recurrent_or_stateful = true;
+        }
+        if (hp_.is_moe() || ard_.mode() == MOKSHA_ARD_STATEFUL_UCB) {
+            has_recurrent_or_stateful = true;
+        }
+
+        if (!has_recurrent_or_stateful) {
+            // Pure Transformer KV cache: O(1) cursor rollback + restore h_norm_ of last valid step!
+            (void)kv_.rollback_to(base_pos + valid_steps, -1);
+            std::memcpy(h_norm_, spec_h_norm_ + static_cast<size_t>(accepted_draft) * hp_.d_model,
+                        hp_.d_model * sizeof(float));
+            gen_steps_ += valid_steps;
+        } else {
+            // Exact state rollback + fast in-RAM prefix replay for GDN / PSR LogicalCache L / ARD Track C
+            // Guarantees 0-BYTE LOGIT & ROUTE DIFF vs non-speculative execution!
+            (void)kv_.rollback_to(base_pos, 0);
+            logical_cache_.restore_snapshot();
+            ard_.restore_snapshot();
+            route_len_ = saved_route_len;
+
+            for (uint32_t s = 0; s < valid_steps; ++s) {
+                forward_single_token_internal(batch_toks[s], base_pos + s, /*policy_votes=*/true, nullptr);
+                kv_.advance_pos(1);
+                gen_steps_++;
+            }
+        }
     }
 
+    (void)bonus_or_corr;
     stats_.decode_tokens += accepted;
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     return static_cast<int32_t>(accepted);
@@ -842,11 +1320,11 @@ void MokshaEngine::reset_kv() noexcept {
 
 void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     if (!out_stats) return;
-    *out_stats                         = stats_;
-    out_stats->drafter_segments_logged = drafter_cap_.segments_logged();
-    out_stats->drafter_segments_dropped= drafter_cap_.segments_dropped();
-    out_stats->arena_bytes_used        = arena_.used();
-    out_stats->arena_bytes_capacity    = arena_.capacity();
+    *out_stats                          = stats_;
+    out_stats->drafter_segments_logged  = drafter_cap_.segments_logged();
+    out_stats->drafter_segments_dropped = drafter_cap_.segments_dropped();
+    out_stats->arena_bytes_used         = arena_.used();
+    out_stats->arena_bytes_capacity     = arena_.capacity();
 }
 
 } // namespace moksha
@@ -859,24 +1337,24 @@ extern "C" {
 void moksha_default_config(moksha_config_t* cfg) {
     if (!cfg) return;
     std::memset(cfg, 0, sizeof(*cfg));
-    cfg->ram_budget_bytes     = 0;
-    cfg->max_seq_len          = 4096;
-    cfg->n_compute_threads    = 0;
-    cfg->n_io_threads         = 2;
-    cfg->expert_slot_fraction = 0.0f;
-    cfg->n_logical_experts    = 0;
-    cfg->routing_beta         = 0.0f;
-    cfg->kv_mode              = MOKSHA_KV_ROTO4;
-    cfg->io_regime            = MOKSHA_IO_AUTO;
-    cfg->ard_mode             = MOKSHA_ARD_EXACT_ZERO;
-    cfg->ard_budget_eps       = 0.015f;
-    cfg->enable_speculative   = true;
-    cfg->max_draft_tokens     = 4;
-    cfg->enable_vulkan_uma    = false;
-    cfg->drafter_log_dir      = nullptr;
-    cfg->session_no_log       = false;
-    cfg->telemetry_jsonl_path = nullptr;
-    cfg->bitplane_sidecar_path= nullptr;
+    cfg->ram_budget_bytes      = 0;
+    cfg->max_seq_len           = 4096;
+    cfg->n_compute_threads     = 0;
+    cfg->n_io_threads          = 2;
+    cfg->expert_slot_fraction  = 0.0f;
+    cfg->n_logical_experts     = 0;
+    cfg->routing_beta          = 0.0f;
+    cfg->kv_mode               = MOKSHA_KV_ROTO4;
+    cfg->io_regime             = MOKSHA_IO_AUTO;
+    cfg->ard_mode              = MOKSHA_ARD_EXACT_ZERO;
+    cfg->ard_budget_eps        = 0.015f;
+    cfg->enable_speculative    = true;
+    cfg->max_draft_tokens      = 4;
+    cfg->enable_vulkan_uma     = false;
+    cfg->drafter_log_dir       = nullptr;
+    cfg->session_no_log        = false;
+    cfg->telemetry_jsonl_path  = nullptr;
+    cfg->bitplane_sidecar_path = nullptr;
 }
 
 void moksha_default_sample_params(moksha_sample_params_t* sp) {

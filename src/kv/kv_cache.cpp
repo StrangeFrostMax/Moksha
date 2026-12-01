@@ -3,44 +3,61 @@
 
 namespace moksha {
 
-namespace {
-
-struct AttnDecodeCtx {
-    const KvCache*     cache;
-    const ModelHParams* hp;
-    const KernelTable* kernels;
-    uint32_t           layer;
-    uint32_t           seq_pos;
-    const float*       q_heads;
-    float*             attn_out;
-};
-
-} // namespace
-
 bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
                    StaticArena& arena) noexcept {
     hp_          = hp;
     max_seq_len_ = max_seq_len ? max_seq_len : 4096;
-    mode_        = (hp.head_dim % 32 == 0) ? mode : MOKSHA_KV_FP16;
-    ring_cap_    = (hp.swa_window > 0 && hp.swa_window < max_seq_len_) ? hp.swa_window : max_seq_len_;
-    vec_bytes_   = kv_vec_bytes(mode_, hp.head_dim);
+    const uint32_t kd = hp.head_dim;
+    const uint32_t vd = hp.eff_v_head_dim();
+    if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
 
-    const size_t per_pool = static_cast<size_t>(hp.n_layers) * ring_cap_ * hp.n_kv_heads * vec_bytes_;
-    k_pool_ = static_cast<uint8_t*>(arena.alloc(per_pool, kCacheLine));
-    v_pool_ = static_cast<uint8_t*>(arena.alloc(per_pool, kCacheLine));
+    k_mode_ = (kd % 32 == 0) ? mode : MOKSHA_KV_FP16;
+    v_mode_ = (vd % 32 == 0) ? mode : MOKSHA_KV_FP16;
+
+    // Only shrink ring_cap_ below max_seq_len_ if ALL attention layers are pure SWA
+    bool all_swa = (hp.swa_window > 0 && hp.swa_window < max_seq_len_);
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        if (hp.layers[l].attn_kind != LayerAttnKind::GATED_DELTANET &&
+            hp.layers[l].sliding_window == 0) {
+            all_swa = false;
+            break;
+        }
+    }
+    ring_cap_    = all_swa ? hp.swa_window : max_seq_len_;
+    k_vec_bytes_ = kv_vec_bytes(k_mode_, kd);
+    v_vec_bytes_ = kv_vec_bytes(v_mode_, vd);
+
+    const size_t k_pool_bytes = static_cast<size_t>(hp.n_layers) * ring_cap_ * hp.n_kv_heads * k_vec_bytes_;
+    const size_t v_pool_bytes = static_cast<size_t>(hp.n_layers) * ring_cap_ * hp.n_kv_heads * v_vec_bytes_;
+    k_pool_ = static_cast<uint8_t*>(arena.alloc(k_pool_bytes, kCacheLine));
+    v_pool_ = static_cast<uint8_t*>(arena.alloc(v_pool_bytes, kCacheLine));
     if (!k_pool_ || !v_pool_) return false;
-    kv_bytes_total_ = per_pool * 2;
+    kv_bytes_total_ = k_pool_bytes + v_pool_bytes;
 
     if (!fetch_idx_.init(hp.n_layers, hp.n_kv_heads, max_seq_len_, arena)) {
         return false;
     }
 
-    if (hp.gdn_layer_stride > 0) {
-        gdn_floats_ = static_cast<size_t>(hp.n_layers) * hp.n_kv_heads * hp.head_dim * hp.head_dim;
-        gdn_state_     = arena.alloc_array<float>(gdn_floats_);
-        gdn_snapshots_ = arena.alloc_array<float>(kMaxSpecSnapshots * gdn_floats_);
+    bool any_gdn = (hp.gdn_layer_stride > 0);
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        if (hp.layer_is_gdn(l)) any_gdn = true;
+    }
+
+    if (any_gdn) {
+        const uint32_t q_dim  = hp.n_heads * kd;
+        const uint32_t k_dim  = hp.n_kv_heads * kd;
+        const uint32_t v_dim  = hp.n_kv_heads * vd;
+        conv_max_ch_          = q_dim + k_dim + v_dim;
+        const uint32_t hist_k = (hp.gdn_conv_kernel > 1) ? (hp.gdn_conv_kernel - 1) : 3u;
+
+        gdn_mat_floats_  = static_cast<size_t>(hp.n_layers) * hp.n_kv_heads * kd * vd;
+        gdn_conv_floats_ = static_cast<size_t>(hp.n_layers) * conv_max_ch_ * hist_k;
+        gdn_tot_floats_  = gdn_mat_floats_ + gdn_conv_floats_;
+
+        gdn_state_     = arena.alloc_array<float>(gdn_tot_floats_);
+        gdn_snapshots_ = arena.alloc_array<float>(kMaxSpecSnapshots * gdn_tot_floats_);
         if (!gdn_state_ || !gdn_snapshots_) return false;
-        kv_bytes_total_ += (1 + kMaxSpecSnapshots) * gdn_floats_ * sizeof(float);
+        kv_bytes_total_ += (1 + kMaxSpecSnapshots) * gdn_tot_floats_ * sizeof(float);
     }
 
     reset();
@@ -50,17 +67,17 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
 void KvCache::reset() noexcept {
     cur_pos_ = 0;
     fetch_idx_.reset();
-    if (gdn_state_ && gdn_floats_ > 0) {
-        std::memset(gdn_state_, 0, gdn_floats_ * sizeof(float));
+    if (gdn_state_ && gdn_tot_floats_ > 0) {
+        std::memset(gdn_state_, 0, gdn_tot_floats_ * sizeof(float));
     }
 }
 
 bool KvCache::checkpoint_state(uint32_t slot_id) noexcept {
     if (slot_id >= kMaxSpecSnapshots) return false;
     snap_pos_[slot_id] = cur_pos_;
-    if (gdn_state_ && gdn_floats_ > 0) {
-        std::memcpy(gdn_snapshots_ + static_cast<size_t>(slot_id) * gdn_floats_,
-                    gdn_state_, gdn_floats_ * sizeof(float));
+    if (gdn_state_ && gdn_tot_floats_ > 0) {
+        std::memcpy(gdn_snapshots_ + static_cast<size_t>(slot_id) * gdn_tot_floats_,
+                    gdn_state_, gdn_tot_floats_ * sizeof(float));
     }
     return true;
 }
@@ -69,10 +86,10 @@ bool KvCache::rollback_to(uint32_t target_pos, int32_t restore_gdn_slot) noexcep
     if (target_pos > max_seq_len_) return false;
     cur_pos_ = target_pos;
     if (restore_gdn_slot >= 0 && static_cast<uint32_t>(restore_gdn_slot) < kMaxSpecSnapshots &&
-        gdn_state_ && gdn_floats_ > 0) {
+        gdn_state_ && gdn_tot_floats_ > 0) {
         std::memcpy(gdn_state_,
-                    gdn_snapshots_ + static_cast<size_t>(restore_gdn_slot) * gdn_floats_,
-                    gdn_floats_ * sizeof(float));
+                    gdn_snapshots_ + static_cast<size_t>(restore_gdn_slot) * gdn_tot_floats_,
+                    gdn_tot_floats_ * sizeof(float));
     }
     return true;
 }
@@ -80,26 +97,30 @@ bool KvCache::rollback_to(uint32_t target_pos, int32_t restore_gdn_slot) noexcep
 void KvCache::store_kv(uint32_t layer, uint32_t seq_pos, const float* k_heads,
                        const float* v_heads) noexcept {
     const uint32_t ring_pos = seq_pos % ring_cap_;
-    const uint32_t hd       = hp_.head_dim;
-    MOKSHA_ALIGN64 float r_buf[256];
+    const uint32_t kd       = hp_.head_dim;
+    const uint32_t vd       = hp_.eff_v_head_dim();
+    MOKSHA_ALIGN64 float r_buf[kMaxHeadDim];
 
     for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
-        const float* k_src = k_heads + static_cast<size_t>(kh) * hd;
-        const float* v_src = v_heads + static_cast<size_t>(kh) * hd;
+        const float* k_src  = k_heads + static_cast<size_t>(kh) * kd;
+        const float* v_src  = v_heads + static_cast<size_t>(kh) * vd;
+        const uint64_t seed = make_kv_head_seed(layer, kh);
 
-        if (mode_ == MOKSHA_KV_FP16) {
-            encode_rotated_kv(MOKSHA_KV_FP16, k_src, hd, key_slot_ptr(layer, ring_pos, kh), false);
-            encode_rotated_kv(MOKSHA_KV_FP16, v_src, hd, val_slot_ptr(layer, ring_pos, kh), false);
+        if (k_mode_ == MOKSHA_KV_FP16) {
+            encode_rotated_kv(MOKSHA_KV_FP16, k_src, kd, key_slot_ptr(layer, ring_pos, kh), false);
             fetch_idx_.record_key_sketch(layer, kh, seq_pos, k_src);
         } else {
-            const uint64_t seed = make_kv_head_seed(layer, kh);
-            turbo_rotate(k_src, r_buf, hd, seed);
+            turbo_rotate(k_src, r_buf, kd, seed);
             fetch_idx_.record_key_sketch(layer, kh, seq_pos, r_buf);
-            encode_rotated_kv(mode_, r_buf, hd, key_slot_ptr(layer, ring_pos, kh),
-                              mode_ == MOKSHA_KV_TURBO3);
+            encode_rotated_kv(k_mode_, r_buf, kd, key_slot_ptr(layer, ring_pos, kh),
+                              k_mode_ == MOKSHA_KV_TURBO3);
+        }
 
-            turbo_rotate(v_src, r_buf, hd, seed);
-            encode_rotated_kv(mode_, r_buf, hd, val_slot_ptr(layer, ring_pos, kh), false);
+        if (v_mode_ == MOKSHA_KV_FP16) {
+            encode_rotated_kv(MOKSHA_KV_FP16, v_src, vd, val_slot_ptr(layer, ring_pos, kh), false);
+        } else {
+            turbo_rotate(v_src, r_buf, vd, seed ^ 0x56414C5545534545ULL);
+            encode_rotated_kv(v_mode_, r_buf, vd, val_slot_ptr(layer, ring_pos, kh), false);
         }
     }
 }
@@ -120,115 +141,188 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
     auto head_fn = [](uint32_t h, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<HeadTask*>(raw);
         const KvCache* self   = c->self;
-        const uint32_t hd     = self->hp_.head_dim;
+        const uint32_t kd     = self->hp_.head_dim;
+        const uint32_t vd     = self->hp_.eff_v_head_dim();
         const uint32_t gqa    = self->hp_.n_heads / self->hp_.n_kv_heads;
         const uint32_t kh     = h / gqa;
-        const float    inv_sq = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float    inv_sq = 1.0f / std::sqrt(static_cast<float>(kd));
 
-        MOKSHA_ALIGN64 float q_rot[256];
-        MOKSHA_ALIGN64 block_q8_0 q_q8[8];
-        MOKSHA_ALIGN64 float acc_rot[256] = {};
+        MOKSHA_ALIGN64 float q_rot[kMaxHeadDim];
+        MOKSHA_ALIGN64 block_q8_0 q_q8[kMaxHeadDim / 32];
+        MOKSHA_ALIGN64 float acc_rot[kMaxHeadDim] = {};
 
-        const float* q_src = c->q_heads + static_cast<size_t>(h) * hd;
+        const float* q_src  = c->q_heads + static_cast<size_t>(h) * kd;
         const uint64_t seed = make_kv_head_seed(c->layer, kh);
 
-        if (self->mode_ == MOKSHA_KV_FP16) {
-            std::memcpy(q_rot, q_src, hd * sizeof(float));
+        if (self->k_mode_ == MOKSHA_KV_FP16) {
+            std::memcpy(q_rot, q_src, kd * sizeof(float));
         } else {
-            // Rotate query ONCE per head: <q, k> == <R q, R k>!
-            turbo_rotate(q_src, q_rot, hd, seed);
-            if (hd % 32 == 0) {
-                c->kernels->quantize_q8_0(q_rot, q_q8, hd, nullptr);
+            turbo_rotate(q_src, q_rot, kd, seed);
+            if (kd % 32 == 0) {
+                c->kernels->quantize_q8_0(q_rot, q_q8, kd, nullptr);
             }
         }
 
-        const uint32_t start_t = (self->hp_.swa_window > 0 && c->seq_pos >= self->hp_.swa_window)
-                                     ? (c->seq_pos + 1 - self->hp_.swa_window)
-                                     : 0u;
+        const uint32_t win = (c->layer < self->hp_.n_layers)
+                                 ? self->hp_.layers[c->layer].sliding_window
+                                 : self->hp_.swa_window;
+        const uint32_t start_t = (win > 0 && c->seq_pos >= win) ? (c->seq_pos + 1 - win) : 0u;
 
-        // Online Flash-Decode Softmax (Milakov & Gimelshein single-pass recurrence!)
         float m_prev = -1e30f;
         float l_prev = 0.0f;
 
         for (uint32_t t = start_t; t <= c->seq_pos; ++t) {
-            const uint32_t rpos   = t % self->ring_cap_;
-            const void*    k_ptr  = self->key_slot_ptr(c->layer, rpos, kh);
-            const void*    v_ptr  = self->val_slot_ptr(c->layer, rpos, kh);
-            const float    score  = dot_rotated_q_key(self->mode_, q_rot, q_q8, k_ptr, hd) * inv_sq;
+            const uint32_t rpos  = t % self->ring_cap_;
+            const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
+            const void*    v_ptr = self->val_slot_ptr(c->layer, rpos, kh);
+            const float    score = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
 
             const float m_new = (score > m_prev) ? score : m_prev;
             const float alpha = std::exp(m_prev - m_new);
             const float p_t   = std::exp(score - m_new);
 
             if (t > start_t) {
-                for (uint32_t i = 0; i < hd; ++i) acc_rot[i] *= alpha;
+                for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
             }
-            madd_rotated_value(self->mode_, p_t, v_ptr, hd, acc_rot);
+            madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
 
             l_prev = l_prev * alpha + p_t;
             m_prev = m_new;
         }
 
         const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
-        for (uint32_t i = 0; i < hd; ++i) acc_rot[i] *= inv_l;
+        for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= inv_l;
 
-        float* out_h = c->attn_out + static_cast<size_t>(h) * hd;
-        if (self->mode_ == MOKSHA_KV_FP16) {
-            std::memcpy(out_h, acc_rot, hd * sizeof(float));
+        float* out_h = c->attn_out + static_cast<size_t>(h) * vd;
+        if (self->v_mode_ == MOKSHA_KV_FP16) {
+            std::memcpy(out_h, acc_rot, vd * sizeof(float));
         } else {
-            // Unrotate value output ONCE per head via exact inverse R^-1 = S (H / sqrt(c))!
-            turbo_unrotate(acc_rot, out_h, hd, seed);
+            turbo_unrotate(acc_rot, out_h, vd, seed ^ 0x56414C5545534545ULL);
         }
     };
 
     pool.parallel_for_tiles(hp_.n_heads, head_fn, &task);
 }
 
+void KvCache::gdn_conv1d_silu_inplace(uint32_t layer, float* x_inout, uint32_t conv_channels,
+                                      const float* conv_weight, const float* conv_bias) noexcept {
+    if (!gdn_state_ || gdn_conv_floats_ == 0 || conv_channels == 0 || conv_channels > conv_max_ch_) {
+        return;
+    }
+    const uint32_t K      = (hp_.gdn_conv_kernel > 1) ? hp_.gdn_conv_kernel : 4u;
+    const uint32_t hist_k = K - 1;
+    float* conv_base      = gdn_state_ + gdn_mat_floats_ +
+                            static_cast<size_t>(layer) * conv_max_ch_ * hist_k;
+
+    for (uint32_t ch = 0; ch < conv_channels; ++ch) {
+        float* h = conv_base + static_cast<size_t>(ch) * hist_k;
+        const float cur = x_inout[ch];
+        float acc = conv_bias ? conv_bias[ch] : 0.0f;
+
+        if (conv_weight) {
+            const float* w = conv_weight + static_cast<size_t>(ch) * K;
+            for (uint32_t j = 0; j < hist_k; ++j) acc += h[j] * w[j];
+            acc += cur * w[hist_k];
+        } else {
+            acc += cur;
+        }
+
+        // Shift causal history window [t-(K-1) .. t-1]
+        for (uint32_t j = 0; j + 1 < hist_k; ++j) h[j] = h[j + 1];
+        h[hist_k - 1] = cur;
+
+        if (conv_weight) {
+            // Causal depthwise conv1d + SiLU (Qwen 3.8 Flash / Qwen3-Next GDN)
+            x_inout[ch] = acc / (1.0f + std::exp(-acc));
+        }
+    }
+}
+
 void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const float* k_heads,
-                                 const float* v_heads, float decay_beta, float* attn_out) noexcept {
+                                 const float* v_heads, const float* alpha_per_head,
+                                 const float* beta_per_head, float default_decay,
+                                 const float* z_gate, const float* ssm_norm_f32,
+                                 bool l2_norm_q, float* attn_out) noexcept {
     MOKSHA_ASSERT(gdn_state_ != nullptr, "gdn_step_and_query called without GDN state allocated");
-    const uint32_t hd  = hp_.head_dim;
+    const uint32_t kd  = hp_.head_dim;
+    const uint32_t vd  = hp_.eff_v_head_dim();
     const uint32_t gqa = hp_.n_heads / hp_.n_kv_heads;
+    const float inv_sq = l2_norm_q ? (1.0f / std::sqrt(static_cast<float>(kd))) : 1.0f;
+
+    float k_hat[kMaxHeadDim];
+    float v_pred[kMaxHeadDim];
+    float q_hat[kMaxHeadDim];
 
     for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
-        float* S = gdn_state_ + (static_cast<size_t>(layer) * hp_.n_kv_heads + kh) * hd * hd;
-        const float* k = k_heads + static_cast<size_t>(kh) * hd;
-        const float* v = v_heads + static_cast<size_t>(kh) * hd;
+        float* S       = gdn_state_ + (static_cast<size_t>(layer) * hp_.n_kv_heads + kh) * kd * vd;
+        const float* k = k_heads + static_cast<size_t>(kh) * kd;
+        const float* v = v_heads + static_cast<size_t>(kh) * vd;
 
-        // Normalize k to unit L2 for stable delta rule update
+        const float alpha = alpha_per_head ? alpha_per_head[kh] : default_decay;
+        const float beta  = beta_per_head  ? beta_per_head[kh]  : 1.0f;
+
+        // L2-normalize key head for stable delta rule contraction
         float kn2 = 0.0f;
-        for (uint32_t i = 0; i < hd; ++i) kn2 += k[i] * k[i];
-        const float inv_kn = (kn2 > 1e-12f) ? (1.0f / std::sqrt(kn2)) : 0.0f;
+        for (uint32_t i = 0; i < kd; ++i) kn2 += k[i] * k[i];
+        const float inv_kn = 1.0f / std::sqrt(kn2 + 1e-6f);
+        for (uint32_t i = 0; i < kd; ++i) k_hat[i] = k[i] * inv_kn;
 
-        float k_hat[256];
-        for (uint32_t i = 0; i < hd; ++i) k_hat[i] = k[i] * inv_kn;
-
-        // Retrieve S^T * k_hat, then apply Gated Delta rule: S <- decay * S + k_hat (v - S^T k_hat)^T
-        float v_pred[256] = {};
-        for (uint32_t r = 0; r < hd; ++r) {
+        // S_decayed = alpha * S_{t-1}; v_pred = S_decayed^T * k_hat
+        std::memset(v_pred, 0, vd * sizeof(float));
+        for (uint32_t r = 0; r < kd; ++r) {
             const float kr = k_hat[r];
-            for (uint32_t c = 0; c < hd; ++c) {
-                S[r * hd + c] *= decay_beta;
-                v_pred[c] += S[r * hd + c] * kr;
-            }
-        }
-        for (uint32_t r = 0; r < hd; ++r) {
-            const float kr = k_hat[r];
-            for (uint32_t c = 0; c < hd; ++c) {
-                S[r * hd + c] += kr * (v[c] - v_pred[c]);
+            float* sr      = S + static_cast<size_t>(r) * vd;
+            for (uint32_t c = 0; c < vd; ++c) {
+                sr[c] *= alpha;
+                v_pred[c] += sr[c] * kr;
             }
         }
 
-        // Query all GQA query heads sharing kv_head kh: out = S^T * q
+        // Delta rule write: S_t = S_decayed + beta * k_hat * (v - v_pred)^T
+        for (uint32_t r = 0; r < kd; ++r) {
+            const float b_kr = beta * k_hat[r];
+            float* sr        = S + static_cast<size_t>(r) * vd;
+            for (uint32_t c = 0; c < vd; ++c) {
+                sr[c] += b_kr * (v[c] - v_pred[c]);
+            }
+        }
+
+        // Query all GQA query heads sharing recurrent state S_t
         for (uint32_t g = 0; g < gqa; ++g) {
             const uint32_t h  = kh * gqa + g;
-            const float*   qh = q_heads + static_cast<size_t>(h) * hd;
-            float*         oh = attn_out + static_cast<size_t>(h) * hd;
-            std::memset(oh, 0, hd * sizeof(float));
-            for (uint32_t r = 0; r < hd; ++r) {
-                const float qr = qh[r];
-                for (uint32_t c = 0; c < hd; ++c) {
-                    oh[c] += S[r * hd + c] * qr;
+            const float*   qh = q_heads + static_cast<size_t>(h) * kd;
+            float*         oh = attn_out + static_cast<size_t>(h) * vd;
+
+            if (l2_norm_q) {
+                float qn2 = 0.0f;
+                for (uint32_t i = 0; i < kd; ++i) qn2 += qh[i] * qh[i];
+                const float sc = inv_sq / std::sqrt(qn2 + 1e-6f);
+                for (uint32_t i = 0; i < kd; ++i) q_hat[i] = qh[i] * sc;
+            } else {
+                std::memcpy(q_hat, qh, kd * sizeof(float));
+            }
+
+            std::memset(oh, 0, vd * sizeof(float));
+            for (uint32_t r = 0; r < kd; ++r) {
+                const float qr = q_hat[r];
+                const float* sr = S + static_cast<size_t>(r) * vd;
+                for (uint32_t c = 0; c < vd; ++c) {
+                    oh[c] += sr[c] * qr;
+                }
+            }
+
+            // Optional Qwen 3.8 Flash / Qwen3-Next Gated RMSNorm output: RMSNorm(oh) * SiLU(z_gate)
+            if (ssm_norm_f32) {
+                float ss = 0.0f;
+                for (uint32_t c = 0; c < vd; ++c) ss += oh[c] * oh[c];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(vd) + hp_.rms_eps);
+                for (uint32_t c = 0; c < vd; ++c) oh[c] = oh[c] * inv_rms * ssm_norm_f32[c];
+            }
+            if (z_gate) {
+                const float* zh = z_gate + static_cast<size_t>(h) * vd;
+                for (uint32_t c = 0; c < vd; ++c) {
+                    const float z = zh[c];
+                    oh[c] *= z / (1.0f + std::exp(-z));
                 }
             }
         }

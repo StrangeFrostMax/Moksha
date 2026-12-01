@@ -17,55 +17,111 @@ bool build_ard_layer_meta(const KernelTable& kernels, GgmlType gate_type, const 
     out_meta->down_spec_est  = arena.alloc_array<float>(n_panels);
     if (!out_meta->down_frob_norm || !out_meta->down_spec_est) return false;
 
-    // Temporary dequant row buffer from OS VM (freed before arena.freeze()!)
+    // Temporary dequant buffer for full W_down [d_model x n_ff] or row-streaming
+    // Using panel-wise 4-step power iteration per ARD v0.2 §21.4!
     const size_t max_dim = (n_ff > d_model) ? n_ff : d_model;
-    float* row_tmp = static_cast<float*>(pal::vm_alloc(max_dim * sizeof(float) * 2));
-    if (!row_tmp) return false;
+    const size_t scratch_bytes = (static_cast<size_t>(max_dim) * 2 + static_cast<size_t>(n_panels) * 256 * 2 +
+                                  static_cast<size_t>(d_model)) * sizeof(float);
+    float* scratch = static_cast<float*>(pal::vm_alloc(scratch_bytes));
+    if (!scratch) return false;
 
-    // 1. Compute exact Frobenius norm ||W_down[:, i]||_F for each 256-column panel
+    float* row_tmp = scratch;
+    float* acc_row = row_tmp + max_dim;
+    float* v_vec   = acc_row + max_dim;                // [n_panels * 256] right singular vectors
+    float* v_next  = v_vec + static_cast<size_t>(n_panels) * 256; // [n_panels * 256]
+
+    // Initialize deterministic unit vectors v_p in R^256 via SplitMix64
+    SplitMix64 prng(0x4152445F504F5734ULL ^ (static_cast<uint64_t>(d_model) << 16) ^ n_ff);
+    for (uint32_t p = 0; p < n_panels; ++p) {
+        float* vp = v_vec + static_cast<size_t>(p) * 256;
+        float sq  = 0.0f;
+        for (uint32_t c = 0; c < 256; ++c) {
+            vp[c] = prng.next_f32_01() * 2.0f - 1.0f;
+            sq += vp[c] * vp[c];
+        }
+        const float inv = 1.0f / std::sqrt(sq + 1e-12f);
+        for (uint32_t c = 0; c < 256; ++c) vp[c] *= inv;
+    }
+
+    // 4-step Simultaneous Power Iteration across all M panels of W_down [d_model x (n_panels*256)]
+    // Step 0 simultaneously accumulates exact Frobenius norm ||W_down[:, p]||_F!
     double panel_sq[256] = {};
+    float  sigma_est[256] = {};
     MOKSHA_ASSERT(n_panels <= 256, "n_panels exceeds 256");
     const size_t down_row_bytes = ggml_row_bytes(down_type, n_ff);
-    for (uint32_t r = 0; r < d_model; ++r) {
-        const void* sr = static_cast<const uint8_t*>(w_down) + static_cast<size_t>(r) * down_row_bytes;
-        kernels.dequant_row(down_type, sr, row_tmp, n_ff);
-        for (uint32_t p = 0; p < n_panels; ++p) {
-            const float* sub = row_tmp + static_cast<size_t>(p) * 256;
-            double s = 0.0;
-            for (uint32_t c = 0; c < 256; ++c) {
-                s += static_cast<double>(sub[c]) * static_cast<double>(sub[c]);
+
+    for (int iter = 0; iter < 4; ++iter) {
+        std::memset(v_next, 0, static_cast<size_t>(n_panels) * 256 * sizeof(float));
+        double u_norm_sq[256] = {};
+
+        // Single pass over rows r = 0 .. d_model-1 computes BOTH u_r = <P_r, v> AND v_next += u_r * P_r!
+        // Because (P^T P) v = sum_r (P_r . v) P_r^T — ONE dequant pass per power iteration!
+        for (uint32_t r = 0; r < d_model; ++r) {
+            const void* sr = static_cast<const uint8_t*>(w_down) + static_cast<size_t>(r) * down_row_bytes;
+            kernels.dequant_row(down_type, sr, row_tmp, n_ff);
+
+            for (uint32_t p = 0; p < n_panels; ++p) {
+                const float* pr = row_tmp + static_cast<size_t>(p) * 256;
+                const float* vp = v_vec   + static_cast<size_t>(p) * 256;
+                float*       vn = v_next  + static_cast<size_t>(p) * 256;
+
+                double dot = 0.0;
+                if (iter == 0) {
+                    double s = 0.0;
+                    for (uint32_t c = 0; c < 256; ++c) {
+                        s   += static_cast<double>(pr[c]) * static_cast<double>(pr[c]);
+                        dot += static_cast<double>(pr[c]) * static_cast<double>(vp[c]);
+                    }
+                    panel_sq[p] += s;
+                } else {
+                    for (uint32_t c = 0; c < 256; ++c) {
+                        dot += static_cast<double>(pr[c]) * static_cast<double>(vp[c]);
+                    }
+                }
+                u_norm_sq[p] += dot * dot;
+                const float u_r = static_cast<float>(dot);
+                for (uint32_t c = 0; c < 256; ++c) {
+                    vn[c] += u_r * pr[c];
+                }
             }
-            panel_sq[p] += s;
+        }
+
+        for (uint32_t p = 0; p < n_panels; ++p) {
+            sigma_est[p] = static_cast<float>(std::sqrt(u_norm_sq[p]));
+            float* vp = v_vec  + static_cast<size_t>(p) * 256;
+            float* vn = v_next + static_cast<size_t>(p) * 256;
+            double vnsq = 0.0;
+            for (uint32_t c = 0; c < 256; ++c) vnsq += static_cast<double>(vn[c]) * static_cast<double>(vn[c]);
+            const float inv = (vnsq > 1e-24) ? static_cast<float>(1.0 / std::sqrt(vnsq)) : 0.0f;
+            for (uint32_t c = 0; c < 256; ++c) vp[c] = vn[c] * inv;
         }
     }
+
     for (uint32_t p = 0; p < n_panels; ++p) {
         const float frob = static_cast<float>(std::sqrt(panel_sq[p]));
         out_meta->down_frob_norm[p] = frob;
-        // Isotropic root-mean-square column gain proxy (explicitly labeled approximate!)
-        out_meta->down_spec_est[p]  = frob * (1.0f / 16.0f);
+        out_meta->down_spec_est[p]  = (sigma_est[p] > 0.0f) ? sigma_est[p] : (frob * (1.0f / 16.0f));
     }
 
-    // 2. Optional Track-C Rank-4 Q8_0 Input-Subspace Sketch (4 row centroids per 256-row panel)
+    // Optional Track-C Rank-4 Q8_0 Input-Subspace Sketch
     if (build_track_c_sketch && (d_model % 32 == 0)) {
         const size_t q8_per_row = d_model / 32;
         out_meta->up_sketch_q8 = arena.alloc_array<block_q8_0>(static_cast<size_t>(n_panels) * 4 * q8_per_row);
         if (!out_meta->up_sketch_q8) {
-            pal::vm_free(row_tmp, max_dim * sizeof(float) * 2);
+            pal::vm_free(scratch, scratch_bytes);
             return false;
         }
         if (w_gate) {
             out_meta->gate_sketch_q8 = arena.alloc_array<block_q8_0>(static_cast<size_t>(n_panels) * 4 * q8_per_row);
             if (!out_meta->gate_sketch_q8) {
-                pal::vm_free(row_tmp, max_dim * sizeof(float) * 2);
+                pal::vm_free(scratch, scratch_bytes);
                 return false;
             }
         }
 
-        float* acc_row = row_tmp + max_dim;
         auto build_4_sketch = [&](GgmlType wt, const void* w_mat, block_q8_0* dst_q8) {
             const size_t rb = ggml_row_bytes(wt, d_model);
             for (uint32_t p = 0; p < n_panels; ++p) {
-                // Partition 256 rows into 4 sub-bands of 64 rows and form signed-energy centroid vectors
                 for (uint32_t band = 0; band < 4; ++band) {
                     std::memset(acc_row, 0, d_model * sizeof(float));
                     for (uint32_t sub = 0; sub < 64; ++sub) {
@@ -87,7 +143,7 @@ bool build_ard_layer_meta(const KernelTable& kernels, GgmlType gate_type, const 
         }
     }
 
-    pal::vm_free(row_tmp, max_dim * sizeof(float) * 2);
+    pal::vm_free(scratch, scratch_bytes);
     return true;
 }
 

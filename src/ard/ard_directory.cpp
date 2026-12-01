@@ -9,11 +9,24 @@ bool ArdController::init(uint32_t n_layers, moksha_ard_mode_t mode, float eps_bu
     mode_       = mode;
     eps_budget_ = (eps_budget > 0.0f) ? eps_budget : 0.015f;
     if (mode_ == MOKSHA_ARD_STATEFUL_UCB && n_layers > 0) {
-        states_ = arena.alloc_array<ArdLayerState>(n_layers);
-        if (!states_) return false;
+        states_      = arena.alloc_array<ArdLayerState>(n_layers);
+        snap_states_ = arena.alloc_array<ArdLayerState>(n_layers);
+        if (!states_ || !snap_states_) return false;
         reset();
     }
     return true;
+}
+
+void ArdController::save_snapshot() noexcept {
+    if (states_ && snap_states_ && n_layers_ > 0) {
+        std::memcpy(snap_states_, states_, n_layers_ * sizeof(ArdLayerState));
+    }
+}
+
+void ArdController::restore_snapshot() noexcept {
+    if (states_ && snap_states_ && n_layers_ > 0) {
+        std::memcpy(states_, snap_states_, n_layers_ * sizeof(ArdLayerState));
+    }
 }
 
 void ArdController::reset() noexcept {

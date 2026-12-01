@@ -105,42 +105,76 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         return false;
     }
 
-    // Read up to 64 MiB prefix for GGUF header + vocabulary + tensor table
-    const size_t max_hdr = (fh_.file_size < (64ULL << 20)) ? static_cast<size_t>(fh_.file_size) : (64ULL << 20);
-    meta_buf_cap_ = align_up(max_hdr, kSectorSize);
-    meta_buf_     = static_cast<uint8_t*>(pal::vm_alloc(meta_buf_cap_));
-    if (!meta_buf_) {
-        close();
-        return false;
-    }
-    if (!pal::file_pread_sync(&fh_, meta_buf_, max_hdr, 0, false)) {
-        close();
-        return false;
-    }
+    // Read GGUF header + vocabulary + tensor table (starts at 64 MiB, auto-expands up to 512 MiB
+    // if a massive 256k-vocab multilingual GGUF header exceeds 64 MiB!)
+    size_t hdr_try = (64ULL << 20);
+    Cursor c{nullptr, 0, 0};
+    size_t max_hdr = 0;
 
-    Cursor c{meta_buf_, max_hdr, 0};
-    uint8_t magic[4];
-    if (!c.read_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
-        close();
-        return false;
-    }
-    if (!c.read_pod(&version_) || (version_ != 2 && version_ != 3)) {
-        close();
-        return false;
-    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        max_hdr       = (fh_.file_size < hdr_try) ? static_cast<size_t>(fh_.file_size) : hdr_try;
+        meta_buf_cap_ = align_up(max_hdr, kSectorSize);
+        meta_buf_     = static_cast<uint8_t*>(pal::vm_alloc(meta_buf_cap_));
+        if (!meta_buf_) {
+            close();
+            return false;
+        }
+        if (!pal::file_pread_sync(&fh_, meta_buf_, max_hdr, 0, false)) {
+            close();
+            return false;
+        }
 
-    uint64_t tensor_cnt = 0;
-    uint64_t kv_cnt     = 0;
-    if (!c.read_pod(&tensor_cnt) || !c.read_pod(&kv_cnt)) {
-        close();
-        return false;
+        c = Cursor{meta_buf_, max_hdr, 0};
+        uint8_t magic[4];
+        if (!c.read_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
+            close();
+            return false;
+        }
+        if (!c.read_pod(&version_) || (version_ != 2 && version_ != 3)) {
+            close();
+            return false;
+        }
+
+        uint64_t tensor_cnt = 0;
+        uint64_t kv_cnt     = 0;
+        if (!c.read_pod(&tensor_cnt) || !c.read_pod(&kv_cnt) ||
+            tensor_cnt > (1ULL << 20) || kv_cnt > (1ULL << 20)) {
+            close();
+            return false;
+        }
+        n_tensors_ = static_cast<uint32_t>(tensor_cnt);
+        n_kv_      = static_cast<uint32_t>(kv_cnt);
+
+        // Dry-scan header bounds if file > hdr_try to verify entire metadata section fits!
+        if (fh_.file_size > hdr_try && attempt == 0) {
+            Cursor probe = c;
+            bool fits    = true;
+            for (uint32_t i = 0; i < n_kv_ && fits; ++i) {
+                GgufStrView k{};
+                uint32_t vt = 0;
+                if (!probe.read_str(&k) || !probe.read_pod(&vt) ||
+                    !skip_gguf_value(probe, static_cast<GgufValType>(vt), nullptr, nullptr, nullptr)) {
+                    fits = false;
+                }
+            }
+            for (uint32_t i = 0; i < n_tensors_ && fits; ++i) {
+                GgufStrView tn{};
+                uint32_t nd = 0;
+                if (!probe.read_str(&tn) || !probe.read_pod(&nd) || nd == 0 || nd > 4 ||
+                    !probe.skip(nd * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t))) {
+                    fits = false;
+                }
+            }
+            if (!fits) {
+                pal::vm_free(meta_buf_, meta_buf_cap_);
+                meta_buf_     = nullptr;
+                meta_buf_cap_ = 0;
+                hdr_try       = (512ULL << 20);
+                continue;
+            }
+        }
+        break;
     }
-    if (tensor_cnt > (1ULL << 20) || kv_cnt > (1ULL << 20)) {
-        close();
-        return false;
-    }
-    n_tensors_ = static_cast<uint32_t>(tensor_cnt);
-    n_kv_      = static_cast<uint32_t>(kv_cnt);
 
     // Allocate descriptor tables in a single VM block appended right after meta_buf_ if needed
     tensor_ht_cap_ = next_pow2(n_tensors_ * 2 + 16);

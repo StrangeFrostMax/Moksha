@@ -101,6 +101,11 @@ public:
 
     void add_tensor_2d(const char* name, uint64_t cols_ne0, uint64_t rows_ne1,
                        GgmlType qtype, const float* f32_rows) {
+        // Mirror llama-quantize: 256-wide K-quants fall back to Q8_0/F32 when cols % 256 != 0!
+        if ((qtype == GgmlType::Q2_K || qtype == GgmlType::Q3_K || qtype == GgmlType::Q4_K ||
+             qtype == GgmlType::Q5_K || qtype == GgmlType::Q6_K) && (cols_ne0 % QK_K != 0)) {
+            qtype = (cols_ne0 % QK8_0 == 0) ? GgmlType::Q8_0 : GgmlType::F32;
+        }
         TensorItem t{};
         t.name   = name;
         t.n_dims = 2;
@@ -347,23 +352,42 @@ inline void fill_deterministic_weights(std::vector<float>& buf, size_t n, uint64
 }
 
 struct SynthModelSpec {
-    const char* arch             = "qwen3moe";
-    uint32_t    n_vocab          = 320;
-    uint32_t    n_layers         = 3;
-    uint32_t    d_model          = 256;
-    uint32_t    n_heads          = 4;
-    uint32_t    n_kv_heads       = 2;
-    uint32_t    n_ff             = 512;
-    uint32_t    n_ff_exp         = 256;
-    uint32_t    n_experts        = 8;     // 0 for dense
-    uint32_t    n_experts_used   = 2;
-    uint32_t    n_shared_experts = 1;
-    uint32_t    gdn_stride       = 0;
-    uint32_t    swa_window       = 0;
-    bool        relu2_ffn        = false;
-    bool        include_mtp      = false;
-    GgmlType    weight_type      = GgmlType::Q4_K;
-    GgmlType    expert_type      = GgmlType::Q4_0;
+    const char* arch               = "qwen3moe";
+    uint32_t    n_vocab            = 320;
+    uint32_t    n_layers           = 3;
+    uint32_t    d_model            = 256;
+    uint32_t    n_heads            = 4;
+    uint32_t    n_kv_heads         = 2;
+    uint32_t    head_dim_override  = 0;
+    uint32_t    v_head_dim         = 0;
+    uint32_t    rope_dim           = 0;
+    uint32_t    n_ff               = 512;
+    uint32_t    n_ff_exp           = 256;
+    uint32_t    n_experts          = 8;     // 0 for dense
+    uint32_t    n_experts_used     = 2;
+    uint32_t    n_shared_experts   = 1;
+    uint32_t    n_dense_layers     = 0;
+    uint32_t    gdn_stride         = 0;
+    uint32_t    swa_window         = 0;
+    uint32_t    irope_stride       = 0;
+    // MLA fields (DeepSeek V4 / Kimi-K2)
+    uint32_t    q_lora_rank        = 0;
+    uint32_t    kv_lora_rank       = 0;
+    uint32_t    qk_nope_head_dim   = 0;
+    uint32_t    qk_rope_head_dim   = 0;
+    // DeepSeek V4 / FLINT / Qwen 3.8 Flash advanced MoE & GDN fields
+    uint32_t    n_expert_groups    = 0;
+    uint32_t    n_group_used       = 0;
+    bool        include_router_bias= false;
+    bool        include_qk_norm    = false;
+    bool        include_full_gdn   = false; // conv1d + alpha/beta + ssm_norm + attn_gate + shexp_gate
+    uint32_t    n_null_experts     = 0;
+    float       router_prob_thresh = 0.0f;
+    float       router_top_p       = 0.0f;
+    bool        relu2_ffn          = false;
+    bool        include_mtp        = false;
+    GgmlType    weight_type        = GgmlType::Q4_K;
+    GgmlType    expert_type        = GgmlType::Q4_0;
 };
 
 inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s) {
@@ -377,27 +401,51 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         return key;
     };
 
+    const uint32_t is_mla = (s.kv_lora_rank > 0 && s.qk_nope_head_dim > 0) ? 1u : 0u;
+    const uint32_t hd     = is_mla ? (s.qk_nope_head_dim + s.qk_rope_head_dim)
+                                   : (s.head_dim_override ? s.head_dim_override : (s.d_model / s.n_heads));
+    const uint32_t vd     = s.v_head_dim ? s.v_head_dim : hd;
+
     b.add_kv_u32(k("context_length"), 2048);
     b.add_kv_u32(k("embedding_length"), s.d_model);
     b.add_kv_u32(k("block_count"), s.n_layers);
     b.add_kv_u32(k("attention.head_count"), s.n_heads);
     b.add_kv_u32(k("attention.head_count_kv"), s.n_kv_heads);
+    b.add_kv_u32(k("attention.key_length"), hd);
+    b.add_kv_u32(k("attention.value_length"), vd);
     b.add_kv_u32(k("feed_forward_length"), s.n_ff);
     b.add_kv_f32(k("attention.layer_norm_rms_epsilon"), 1e-5f);
     b.add_kv_f32(k("rope.freq_base"), 10000.0f);
+    if (s.rope_dim > 0) b.add_kv_u32(k("rope.dimension_count"), s.rope_dim);
     if (s.swa_window > 0) b.add_kv_u32(k("attention.sliding_window"), s.swa_window);
+    if (s.irope_stride > 0) b.add_kv_u32(k("no_rope_layer_step"), s.irope_stride);
     if (s.gdn_stride > 0) b.add_kv_u32("moksha.gdn_layer_stride", s.gdn_stride);
+    if (s.n_dense_layers > 0) b.add_kv_u32(k("leading_dense_block_count"), s.n_dense_layers);
     if (s.relu2_ffn) b.add_kv_str("moksha.activation", "relu2");
+
+    if (is_mla) {
+        if (s.q_lora_rank > 0) b.add_kv_u32(k("attention.q_lora_rank"), s.q_lora_rank);
+        b.add_kv_u32(k("attention.kv_lora_rank"), s.kv_lora_rank);
+        b.add_kv_u32(k("attention.key_length_mla"), s.qk_nope_head_dim);
+        b.add_kv_u32(k("attention.rope_dimension_count"), s.qk_rope_head_dim);
+    }
 
     if (s.n_experts > 1) {
         b.add_kv_u32(k("expert_count"), s.n_experts);
         b.add_kv_u32(k("expert_used_count"), s.n_experts_used);
         b.add_kv_u32(k("expert_feed_forward_length"), s.n_ff_exp);
         if (s.n_shared_experts > 0) b.add_kv_u32(k("expert_shared_count"), s.n_shared_experts);
+        if (s.n_expert_groups > 0) b.add_kv_u32(k("n_group"), s.n_expert_groups);
+        if (s.n_group_used > 0) b.add_kv_u32(k("topk_group"), s.n_group_used);
+        if (s.n_null_experts > 0) b.add_kv_u32("moksha.null_expert_count", s.n_null_experts);
+        if (s.router_prob_thresh > 0.0f) b.add_kv_f32("moksha.router_prob_threshold", s.router_prob_thresh);
+        if (s.router_top_p > 0.0f) b.add_kv_f32("moksha.router_top_p", s.router_top_p);
     }
 
     std::vector<float> w;
     std::vector<float> ones(s.d_model, 1.0f);
+    std::vector<float> hd_ones(hd, 1.0f);
+    std::vector<float> vd_ones(vd, 1.0f);
 
     fill_deterministic_weights(w, static_cast<size_t>(s.n_vocab) * s.d_model, 0x1001ULL, 0.12f);
     b.add_tensor_2d("token_embd.weight", s.d_model, s.n_vocab, GgmlType::Q8_0, w.data());
@@ -411,38 +459,131 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         b.add_tensor_1d_f32("mtp.norm.weight", s.d_model, ones.data());
     }
 
-    const uint32_t hd     = s.d_model / s.n_heads;
     const uint32_t q_dim  = s.n_heads * hd;
-    const uint32_t kv_dim = s.n_kv_heads * hd;
+    const uint32_t k_dim  = s.n_kv_heads * hd;
+    const uint32_t v_dim  = s.n_kv_heads * vd;
+    const uint32_t ao_dim = s.n_heads * vd;
 
     for (uint32_t l = 0; l < s.n_layers; ++l) {
         char tname[128];
         std::snprintf(tname, sizeof(tname), "blk.%u.attn_norm.weight", l);
         b.add_tensor_1d_f32(tname, s.d_model, ones.data());
 
-        std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
-        fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
-        b.add_tensor_2d(tname, s.d_model, q_dim, s.weight_type, w.data());
+        const bool layer_is_gdn = (s.gdn_stride > 0) && (((l + 1) % s.gdn_stride) != 0);
 
-        std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.weight", l);
-        fill_deterministic_weights(w, static_cast<size_t>(kv_dim) * s.d_model, 0x3000ULL + l * 31, 0.08f);
-        b.add_tensor_2d(tname, s.d_model, kv_dim, s.weight_type, w.data());
+        if (is_mla) {
+            if (s.q_lora_rank > 0) {
+                std::vector<float> ql_ones(s.q_lora_rank, 1.0f);
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q_a.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.q_lora_rank) * s.d_model, 0x2010ULL + l, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, s.q_lora_rank, s.weight_type, w.data());
 
-        std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
-        fill_deterministic_weights(w, static_cast<size_t>(kv_dim) * s.d_model, 0x4000ULL + l * 31, 0.08f);
-        b.add_tensor_2d(tname, s.d_model, kv_dim, s.weight_type, w.data());
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q_a_norm.weight", l);
+                b.add_tensor_1d_f32(tname, s.q_lora_rank, ql_ones.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q_b.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.q_lora_rank, 0x2020ULL + l, 0.08f);
+                b.add_tensor_2d(tname, s.q_lora_rank, q_dim, s.weight_type, w.data());
+            } else {
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, q_dim, s.weight_type, w.data());
+            }
+
+            const uint32_t kva_rows = s.kv_lora_rank + s.qk_rope_head_dim;
+            std::vector<float> kvl_ones(s.kv_lora_rank, 1.0f);
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_kv_a_mqa.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(kva_rows) * s.d_model, 0x3010ULL + l, 0.08f);
+            b.add_tensor_2d(tname, s.d_model, kva_rows, s.weight_type, w.data());
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_kv_a_norm.weight", l);
+            b.add_tensor_1d_f32(tname, s.kv_lora_rank, kvl_ones.data());
+
+            const uint32_t kvb_rows = s.n_kv_heads * (s.qk_nope_head_dim + vd);
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_kv_b.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(kvb_rows) * s.kv_lora_rank, 0x4010ULL + l, 0.08f);
+            b.add_tensor_2d(tname, s.kv_lora_rank, kvb_rows, s.weight_type, w.data());
+        } else {
+            if (s.include_qk_norm && !layer_is_gdn) {
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q_norm.weight", l);
+                b.add_tensor_1d_f32(tname, hd, hd_ones.data());
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_k_norm.weight", l);
+                b.add_tensor_1d_f32(tname, hd, hd_ones.data());
+            }
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+            b.add_tensor_2d(tname, s.d_model, q_dim, s.weight_type, w.data());
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(k_dim) * s.d_model, 0x3000ULL + l * 31, 0.08f);
+            b.add_tensor_2d(tname, s.d_model, k_dim, s.weight_type, w.data());
+
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
+            fill_deterministic_weights(w, static_cast<size_t>(v_dim) * s.d_model, 0x4000ULL + l * 31, 0.08f);
+            b.add_tensor_2d(tname, s.d_model, v_dim, s.weight_type, w.data());
+
+            if (layer_is_gdn && s.include_full_gdn) {
+                const uint32_t conv_ch = q_dim + k_dim + v_dim;
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_conv1d.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(conv_ch) * 4, 0x4200ULL + l, 0.25f);
+                b.add_tensor_2d(tname, 4, conv_ch, GgmlType::F32, w.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_conv1d.bias", l);
+                fill_deterministic_weights(w, conv_ch, 0x4210ULL + l, 0.05f);
+                b.add_tensor_1d_f32(tname, conv_ch, w.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_alpha.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_kv_heads) * s.d_model, 0x4300ULL + l, 0.1f);
+                b.add_tensor_2d(tname, s.d_model, s.n_kv_heads, GgmlType::F32, w.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_beta.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_kv_heads) * s.d_model, 0x4310ULL + l, 0.1f);
+                b.add_tensor_2d(tname, s.d_model, s.n_kv_heads, GgmlType::F32, w.data());
+
+                std::vector<float> a_log(s.n_kv_heads, -1.5f);
+                std::vector<float> dt_b(s.n_kv_heads, 0.2f);
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_a", l);
+                b.add_tensor_1d_f32(tname, s.n_kv_heads, a_log.data());
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_dt_bias", l);
+                b.add_tensor_1d_f32(tname, s.n_kv_heads, dt_b.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_norm.weight", l);
+                b.add_tensor_1d_f32(tname, vd, vd_ones.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_gate.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(ao_dim) * s.d_model, 0x4400ULL + l, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, ao_dim, s.weight_type, w.data());
+            }
+        }
 
         std::snprintf(tname, sizeof(tname), "blk.%u.attn_output.weight", l);
-        fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * q_dim, 0x5000ULL + l * 31, 0.08f);
-        b.add_tensor_2d(tname, q_dim, s.d_model, s.weight_type, w.data());
+        fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * ao_dim, 0x5000ULL + l * 31, 0.08f);
+        b.add_tensor_2d(tname, ao_dim, s.d_model, s.weight_type, w.data());
 
         std::snprintf(tname, sizeof(tname), "blk.%u.ffn_norm.weight", l);
         b.add_tensor_1d_f32(tname, s.d_model, ones.data());
 
-        if (s.n_experts > 1) {
+        const bool layer_is_moe = (s.n_experts > 1) && (l >= s.n_dense_layers);
+
+        if (layer_is_moe) {
+            const uint32_t n_router_rows = s.n_experts + s.n_null_experts;
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_inp.weight", l);
-            fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.d_model, 0x6000ULL + l * 31, 0.25f);
-            b.add_tensor_2d(tname, s.d_model, s.n_experts, GgmlType::F32, w.data());
+            fill_deterministic_weights(w, static_cast<size_t>(n_router_rows) * s.d_model, 0x6000ULL + l * 31, 0.25f);
+            // Bias null experts slightly positive when testing FLINT null-expert skipping!
+            if (s.n_null_experts > 0) {
+                for (uint32_t ne = 0; ne < s.n_null_experts; ++ne) {
+                    const size_t r = s.n_experts + ne;
+                    for (uint32_t c = 0; c < s.d_model; ++c) w[r * s.d_model + c] *= 2.5f;
+                }
+            }
+            b.add_tensor_2d(tname, s.d_model, n_router_rows, GgmlType::F32, w.data());
+
+            if (s.include_router_bias) {
+                std::snprintf(tname, sizeof(tname), "blk.%u.exp_probs_b.bias", l);
+                fill_deterministic_weights(w, s.n_experts, 0x6050ULL + l, 0.15f);
+                b.add_tensor_1d_f32(tname, s.n_experts, w.data());
+            }
 
             if (s.n_shared_experts > 0) {
                 if (!s.relu2_ffn) {
@@ -457,6 +598,12 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down_shexp.weight", l);
                 fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.n_ff, 0x6300ULL + l, 0.06f);
                 b.add_tensor_2d(tname, s.n_ff, s.d_model, s.weight_type, w.data());
+
+                if (s.include_full_gdn) {
+                    std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_inp_shexp.weight", l);
+                    fill_deterministic_weights(w, s.d_model, 0x6350ULL + l, 0.12f);
+                    b.add_tensor_2d(tname, s.d_model, 1, GgmlType::F32, w.data());
+                }
             }
 
             if (!s.relu2_ffn) {
@@ -479,7 +626,6 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             }
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x8100ULL + l, 0.08f);
-            // If relu2_ffn, bias an entire 256-row panel negative so ReLU^2 produces exact 0.0f superblocks!
             if (s.relu2_ffn && s.n_ff >= 512) {
                 for (size_t r = 0; r < 256; ++r) {
                     for (size_t c = 0; c < s.d_model; ++c) w[r * s.d_model + c] = -0.25f;

@@ -84,7 +84,7 @@ add_executable(moksha-pack tools/moksha_pack.cpp)
 target_link_libraries(moksha-pack PRIVATE moksha)
 
 enable_testing()
-foreach(t test_gate0_tokenizer test_gateA_kernels test_gateB_determinism test_kv_mrr)
+foreach(t test_gate0_tokenizer test_gateA_kernels test_gateB_determinism test_gateC_modern_moes test_kv_mrr)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha)
     add_test(NAME ${t} COMMAND ${t})

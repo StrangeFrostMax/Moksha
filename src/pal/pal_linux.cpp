@@ -1,4 +1,4 @@
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && (!defined(__ANDROID__) || defined(MOKSHA_INCLUDE_LINUX_SUBSTRATE))
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

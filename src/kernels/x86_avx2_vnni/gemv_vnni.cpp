@@ -311,7 +311,7 @@ MOKSHA_TARGET_AVX_VNNI void avx_vnni_gemv_rows(GgmlType w_type, const void* MOKS
                                                float* MOKSHA_RESTRICT y_out,
                                                size_t n_rows, size_t k,
                                                uint64_t exact_zero_mask, bool is_cold_stream) noexcept {
-    if (w_type != GgmlType::Q4_K && w_type != GgmlType::Q5_K &&
+    if (w_type != GgmlType::Q4_K && w_type != GgmlType::Q5_K && w_type != GgmlType::Q6_K &&
         w_type != GgmlType::Q4_0 && w_type != GgmlType::Q8_0) {
         avx2_gemv_rows(w_type, w_rows, x_f32, x_q8k, x_q80, y_out, n_rows, k, exact_zero_mask, is_cold_stream);
         return;
@@ -398,27 +398,119 @@ MOKSHA_TARGET_AVX_VNNI void avx_vnni_gemv_rows(GgmlType w_type, const void* MOKS
             continue;
         }
 
-        // Q5_K via VNNI
-        avx2_gemv_rows(w_type, wr, x_f32, x_q8k, x_q80, &y_out[r], 1, k, exact_zero_mask, is_cold_stream);
+        if (w_type == GgmlType::Q5_K) {
+            const auto* wb = reinterpret_cast<const block_q5_K*>(wr);
+            const size_t nb = k / 256;
+            const __m256i bit16 = _mm256_set1_epi8(16);
+            const __m256i zero8 = _mm256_setzero_si256();
+            float total = 0.0f;
+            for (size_t b = 0; b < nb; ++b) {
+                if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
+                const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qh));
+                int32_t sum_sc = 0, sum_min = 0;
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                    uint8_t sc0, m0, sc1, m1;
+                    unpack_k4_sc_min(2 * chunk + 0, wb[b].scales, &sc0, &m0);
+                    unpack_k4_sc_min(2 * chunk + 1, wb[b].scales, &sc1, &m1);
+                    const __m256i qp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qs + chunk * 32));
+                    const __m256i mask0 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 0)));
+                    const __m256i mask1 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 1)));
+                    const __m256i h0 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask0), zero8), bit16);
+                    const __m256i h1 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask1), zero8), bit16);
+                    const __m256i w0 = _mm256_or_si256(_mm256_and_si256(qp, low_mask), h0);
+                    const __m256i w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 4), low_mask), h1);
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64 + 32));
+                    const __m256i p0 = _mm256_dpbusd_avx_epi32(zero8, w0, x0);
+                    const __m256i p1 = _mm256_dpbusd_avx_epi32(zero8, w1, x1);
+                    sum_sc  += sc0 * hsum256_epi32(p0) + sc1 * hsum256_epi32(p1);
+                    sum_min += m0 * (x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1]) +
+                               m1 * (x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3]);
+                }
+                total += d * static_cast<float>(sum_sc) - dmin * static_cast<float>(sum_min);
+            }
+            y_out[r] = total;
+            continue;
+        }
+
+        // Q6_K via VEX AVX-VNNI _mm256_dpbusd_avx_epi32 (unsigned 6-bit [0..63] - 32 * bsums!)
+        {
+            const auto* wb = reinterpret_cast<const block_q6_K*>(wr);
+            const size_t nb = k / 256;
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m128i m30 = _mm_set1_epi8(0x30);
+            float total = 0.0f;
+            for (size_t b = 0; b < nb; ++b) {
+                if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                const float d = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
+                int32_t isum  = 0;
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* ql     = wb[b].ql + half * 64;
+                    const uint8_t* qh     = wb[b].qh + half * 32;
+                    const int8_t*  sc     = wb[b].scales + half * 8;
+                    const int8_t*  xq     = x_q8k[b].qs + half * 128;
+                    const int16_t* bsums  = x_q8k[b].bsums + half * 8;
+                    for (int g = 0; g < 2; ++g) {
+                        const __m128i ql0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + g * 16));
+                        const __m128i ql1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + 32 + g * 16));
+                        const __m128i qhv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + g * 16));
+
+                        const __m128i u0 = _mm_or_si128(_mm_and_si128(ql0, m0f), _mm_and_si128(_mm_slli_epi16(qhv, 4), m30));
+                        const __m128i u1 = _mm_or_si128(_mm_and_si128(ql1, m0f), _mm_and_si128(_mm_slli_epi16(qhv, 2), m30));
+                        const __m128i u2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m0f), _mm_and_si128(qhv, m30));
+                        const __m128i u3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m0f), _mm_and_si128(_mm_srli_epi16(qhv, 2), m30));
+
+                        const __m256i u01 = _mm256_set_m128i(u1, u0);
+                        const __m256i u23 = _mm256_set_m128i(u3, u2);
+                        const __m256i x01 = _mm256_set_m128i(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 32 + g * 16)),
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + g * 16)));
+                        const __m256i x23 = _mm256_set_m128i(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 96 + g * 16)),
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 64 + g * 16)));
+
+                        const __m256i p01 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u01, x01);
+                        const __m256i p23 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u23, x23);
+
+                        alignas(32) int32_t v01[8], v23[8];
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(v01), p01);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(v23), p23);
+
+                        const int32_t d0 = (v01[0] + v01[1] + v01[2] + v01[3]) - 32 * bsums[g];
+                        const int32_t d1 = (v01[4] + v01[5] + v01[6] + v01[7]) - 32 * bsums[2 + g];
+                        const int32_t d2 = (v23[0] + v23[1] + v23[2] + v23[3]) - 32 * bsums[4 + g];
+                        const int32_t d3 = (v23[4] + v23[5] + v23[6] + v23[7]) - 32 * bsums[6 + g];
+
+                        isum += sc[g] * d0 + sc[2 + g] * d1 + sc[4 + g] * d2 + sc[6 + g] * d3;
+                    }
+                }
+                total += d * static_cast<float>(isum);
+            }
+            y_out[r] = total;
+        }
     }
 }
 
 } // namespace
 
 void fill_avx2_kernels(KernelTable* tbl) noexcept {
-    tbl->backend_name = "x86_avx2_fma_f16c_lut";
-    tbl->gemv_rows    = &avx2_gemv_rows;
-    tbl->rmsnorm      = &avx2_rmsnorm;
-    tbl->rope_inplace = &avx2_rope_inplace;
-    tbl->act_fused    = &avx2_act_fused;
+    tbl->backend_name  = "x86_avx2_fma_f16c_lut";
+    tbl->gemv_rows     = &avx2_gemv_rows;
+    tbl->rmsnorm       = &avx2_rmsnorm;
+    tbl->rope_inplace  = &avx2_rope_inplace;
+    tbl->act_fused     = &avx2_act_fused;
+    tbl->fused_gate_up = &avx2_fused_gate_up;
 }
 
 void fill_avx_vnni_kernels(KernelTable* tbl) noexcept {
-    tbl->backend_name = "x86_avx_vnni_256_135H_235U";
-    tbl->gemv_rows    = &avx_vnni_gemv_rows;
-    tbl->rmsnorm      = &avx2_rmsnorm;
-    tbl->rope_inplace = &avx2_rope_inplace;
-    tbl->act_fused    = &avx2_act_fused;
+    tbl->backend_name  = "x86_avx_vnni_256_135H_235U";
+    tbl->gemv_rows     = &avx_vnni_gemv_rows;
+    tbl->rmsnorm       = &avx2_rmsnorm;
+    tbl->rope_inplace  = &avx2_rope_inplace;
+    tbl->act_fused     = &avx2_act_fused;
+    tbl->fused_gate_up = &avx2_fused_gate_up;
 }
 
 } // namespace moksha

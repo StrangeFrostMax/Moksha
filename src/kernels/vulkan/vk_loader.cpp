@@ -13,7 +13,6 @@ namespace moksha {
 
 namespace {
 
-// Minimal Vulkan C ABI subset for zero-SDK dynamic device & UMA discovery
 using PFN_vkVoidFunction = void (*)();
 using VkInstance         = void*;
 using VkPhysicalDevice   = void*;
@@ -40,28 +39,18 @@ struct VkInstanceCreateInfo {
     const char* const*       ppEnabledExtensionNames;
 };
 
-struct VkPhysicalDeviceProperties {
-    uint32_t apiVersion;
-    uint32_t driverVersion;
-    uint32_t vendorID;
-    uint32_t deviceID;
-    uint32_t deviceType; // 1 = INTEGRATED_GPU (UMA!)
-    char     deviceName[256];
-    uint8_t  uuid_and_limits[600]; // Sufficient room for driver writeback
-};
-
-using PFN_vkGetInstanceProcAddr        = PFN_vkVoidFunction (*)(VkInstance, const char*);
-using PFN_vkCreateInstance             = VkResult (*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
-using PFN_vkDestroyInstance            = void (*)(VkInstance, const void*);
-using PFN_vkEnumeratePhysicalDevices   = VkResult (*)(VkInstance, uint32_t*, VkPhysicalDevice*);
-using PFN_vkGetPhysicalDeviceProperties= void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction (*)(VkInstance, const char*);
+using PFN_vkCreateInstance      = VkResult (*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
+using PFN_vkDestroyInstance     = void (*)(VkInstance, const void*);
 
 } // namespace
 
-bool init_vulkan_uma(VulkanUmaContext* ctx, void* /*host_arena_base*/, size_t /*host_arena_bytes*/) noexcept {
+bool init_vulkan_uma(VulkanUmaContext* ctx, void* host_arena_base, size_t host_arena_bytes) noexcept {
     if (!ctx) return false;
+    shutdown_vulkan_uma(ctx);
     *ctx = VulkanUmaContext{};
     ctx->crossover_batch_n_star = 0xFFFFFFFFu;
+    ctx->compute_queue_family   = 0xFFFFFFFFu;
 
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
@@ -105,32 +94,11 @@ bool init_vulkan_uma(VulkanUmaContext* ctx, void* /*host_arena_base*/, size_t /*
         return false;
     }
 
-    auto enum_devs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_proc(inst, "vkEnumeratePhysicalDevices"));
-    auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get_proc(inst, "vkGetPhysicalDeviceProperties"));
-    auto destroy_i = reinterpret_cast<PFN_vkDestroyInstance>(get_proc(inst, "vkDestroyInstance"));
+    ctx->instance        = inst;
+    ctx->destroy_inst_fn = reinterpret_cast<void*>(get_proc(inst, "vkDestroyInstance"));
 
-    uint32_t dev_count = 0;
-    if (enum_devs && get_props && enum_devs(inst, &dev_count, nullptr) == 0 && dev_count > 0) {
-        VkPhysicalDevice devs[8]{};
-        if (dev_count > 8) dev_count = 8;
-        if (enum_devs(inst, &dev_count, devs) == 0) {
-            for (uint32_t i = 0; i < dev_count; ++i) {
-                VkPhysicalDeviceProperties props{};
-                get_props(devs[i], &props);
-                // Prefer INTEGRATED_GPU (deviceType == 1: Intel Arc Xe-LPG, Adreno, Mali UMA)
-                if (props.deviceType == 1 || i == 0) {
-                    ctx->available      = true;
-                    ctx->unified_memory = (props.deviceType == 1);
-                    ctx->crossover_batch_n_star = ctx->unified_memory ? 16u : 64u;
-                    std::snprintf(ctx->device_name, sizeof(ctx->device_name), "%.120s", props.deviceName);
-                    if (props.deviceType == 1) break;
-                }
-            }
-        }
-    }
-
-    if (destroy_i) destroy_i(inst, nullptr);
-    if (!ctx->available) {
+    if (!probe_vulkan_uma_capabilities(ctx, reinterpret_cast<void*>(get_proc),
+                                       host_arena_base, host_arena_bytes)) {
         shutdown_vulkan_uma(ctx);
         return false;
     }
@@ -139,6 +107,13 @@ bool init_vulkan_uma(VulkanUmaContext* ctx, void* /*host_arena_base*/, size_t /*
 
 void shutdown_vulkan_uma(VulkanUmaContext* ctx) noexcept {
     if (!ctx) return;
+    if (ctx->instance && ctx->destroy_inst_fn) {
+        auto destroy_fn = reinterpret_cast<PFN_vkDestroyInstance>(ctx->destroy_inst_fn);
+        destroy_fn(ctx->instance, nullptr);
+    }
+    ctx->instance        = nullptr;
+    ctx->phys_device     = nullptr;
+    ctx->destroy_inst_fn = nullptr;
     if (ctx->lib_handle) {
 #if defined(_WIN32)
         FreeLibrary(reinterpret_cast<HMODULE>(ctx->lib_handle));
@@ -147,8 +122,11 @@ void shutdown_vulkan_uma(VulkanUmaContext* ctx) noexcept {
 #endif
         ctx->lib_handle = nullptr;
     }
-    ctx->available      = false;
-    ctx->unified_memory = false;
+    ctx->available              = false;
+    ctx->unified_memory         = false;
+    ctx->external_host_mem      = false;
+    ctx->compute_queue_family   = 0xFFFFFFFFu;
+    ctx->crossover_batch_n_star = 0xFFFFFFFFu;
 }
 
 } // namespace moksha

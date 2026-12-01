@@ -10,7 +10,7 @@
 #define MOKSHA_CPU_PAUSE() ((void)0)
 #endif
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
 #endif
 
@@ -59,12 +59,16 @@ void ThreadPool::shutdown() noexcept {
 
 void* ThreadPool::worker_entry(void* raw) noexcept {
     auto* arg = static_cast<WorkerArg*>(raw);
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) || defined(__ANDROID__)
     if (arg->cpu_id >= 0 && arg->cpu_id < CPU_SETSIZE) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(arg->cpu_id, &cpuset);
+#if defined(__ANDROID__)
+        (void)sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+#else
         (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
     }
 #endif
     arg->pool->worker_loop(arg->thread_idx);

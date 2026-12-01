@@ -74,6 +74,7 @@ TESTS := \
 	$(BIN_DIR)/test_gate0_tokenizer \
 	$(BIN_DIR)/test_gateA_kernels \
 	$(BIN_DIR)/test_gateB_determinism \
+	$(BIN_DIR)/test_gateC_modern_moes \
 	$(BIN_DIR)/test_kv_mrr
 
 .PHONY: all tools tests check clean
@@ -104,14 +105,15 @@ $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
-$(BIN_DIR)/test_%: tests/test_%.cpp $(LIB_MOKSHA)
+$(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
-check: $(TESTS)
+check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gate0_tokenizer
 	$(BIN_DIR)/test_gateA_kernels
 	$(BIN_DIR)/test_gateB_determinism
+	$(BIN_DIR)/test_gateC_modern_moes
 	$(BIN_DIR)/test_kv_mrr
 
 clean:

@@ -8,12 +8,14 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#endif
 
 namespace moksha {
 
 namespace {
 
-// RFC 8439 ChaCha20 stream cipher (20 rounds, zero external dependencies!)
 MOKSHA_FORCE_INLINE uint32_t rotl32(uint32_t v, int c) noexcept {
     return (v << c) | (v >> (32 - c));
 }
@@ -88,15 +90,16 @@ bool DrafterCapture::init(const char* log_dir, uint32_t d_model, uint64_t model_
     no_log_ = session_no_log;
     if (!log_dir || !log_dir[0] || session_no_log || d_model == 0 || d_model > kMaxDim ||
         (d_model % 32 != 0)) {
-        return true; // Cleanly disabled
+        return true;
     }
 
     std::snprintf(log_dir_, sizeof(log_dir_), "%.240s", log_dir);
     (void)::mkdir(log_dir_, 0700);
 
-    d_model_    = d_model;
-    model_hash_ = model_hash;
-    quant_hash_ = quant_hash;
+    d_model_       = d_model;
+    model_hash_    = model_hash;
+    quant_hash_    = quant_hash;
+    cur_shard_idx_ = 0;
 
     const size_t alloc_sz = sizeof(StagedSegment) * (1 + kRingCap);
     void* mem = pal::vm_alloc(alloc_sz);
@@ -145,15 +148,14 @@ void DrafterCapture::enqueue_staged() noexcept {
     const uint32_t t = tail_.load(std::memory_order_relaxed);
     const uint32_t h = head_.load(std::memory_order_acquire);
 
-    // Non-blocking SPSC check: NEVER stall decode if background disk writer falls behind!
     if ((t - h) >= kRingCap) {
         segs_dropped_.fetch_add(1, std::memory_order_relaxed);
         staging_->len = 0;
         return;
     }
 
-    last_seg_id_          = staging_->seg_id;
-    ring_[t % kRingCap]   = *staging_;
+    last_seg_id_        = staging_->seg_id;
+    ring_[t % kRingCap] = *staging_;
     tail_.store(t + 1, std::memory_order_release);
     pal::futex_wake_one(reinterpret_cast<volatile uint32_t*>(&tail_));
 
@@ -175,7 +177,6 @@ void DrafterCapture::record_verified_step(uint64_t seq_id, uint32_t seq_pos, int
                                           bool sibling_hit) noexcept {
     if (!enabled_ || no_log_ || !staging_) return;
 
-    // If sequence changed or position is non-contiguous, flush previous chunk first
     if (staging_->len > 0 &&
         (staging_->seq_id != seq_id || seq_pos != staging_->start_pos + staging_->len)) {
         enqueue_staged();
@@ -194,18 +195,16 @@ void DrafterCapture::record_verified_step(uint64_t seq_id, uint32_t seq_pos, int
         staging_->model_hash       = model_hash_;
     }
 
-    const uint32_t idx = staging_->len;
+    const uint32_t idx            = staging_->len;
     staging_->tokens[idx + 1]     = next_verified_token;
     staging_->drafted_tokens[idx] = was_first_reject ? drafted_token_if_reject : -1;
     if (was_first_reject) staging_->reject_mask |= (1ULL << idx);
     if (sibling_hit) staging_->sibling_hit_mask |= (1ULL << idx);
 
-    // Quantize h_pre_lm to Q8_0 (halves storage to ~4.25 KB/step at d=4096)
     const size_t q8_blocks = d_model_ / 32;
     get_optimal_kernels().quantize_q8_0(h_pre_lm, staging_->h_q8 + static_cast<size_t>(idx) * q8_blocks,
                                         d_model_, nullptr);
 
-    // Extract raw pre-sampler top-32 logits + exact fp32 log_z = logsumexp(raw_logits)
     const uint32_t k = (n_vocab < kTopK) ? n_vocab : kTopK;
     int32_t top_i[kTopK];
     float   top_v[kTopK];
@@ -253,21 +252,38 @@ void* DrafterCapture::writer_thread_entry(void* raw) noexcept {
 }
 
 void DrafterCapture::writer_loop() noexcept {
-    uint32_t dek[8];
-    generate_ephemeral_dek(dek);
+    alignas(64) uint32_t dek[8]{};
+#if defined(__linux__) || defined(__ANDROID__)
+    (void)::mlock(dek, sizeof(dek)); // Prevent OS swap leakage of ephemeral DEK (§9.5)!
+#endif
 
-    char dek_path[300], shard_path[300];
-    std::snprintf(dek_path, sizeof(dek_path), "%s/shard_%06u.dek", log_dir_, cur_shard_idx_);
-    std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir_, cur_shard_idx_);
+    int      sfd       = -1;
+    int      ifd       = -1;
+    uint64_t shard_off = 0;
 
-    int kfd = ::open(dek_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (kfd >= 0) {
-        (void)::write(kfd, dek, sizeof(dek));
-        ::close(kfd);
-    }
-    int sfd = ::open(shard_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    auto open_shard = [&](uint32_t sidx) {
+        if (sfd >= 0) { ::close(sfd); sfd = -1; }
+        if (ifd >= 0) { ::close(ifd); ifd = -1; }
+        shard_off = 0;
+        generate_ephemeral_dek(dek);
 
+        char dek_path[300], shard_path[300], idx_path[300];
+        std::snprintf(dek_path,   sizeof(dek_path),   "%s/shard_%06u.dek", log_dir_, sidx);
+        std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir_, sidx);
+        std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir_, sidx);
+
+        int kfd = ::open(dek_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (kfd >= 0) {
+            (void)::write(kfd, dek, sizeof(dek));
+            ::close(kfd);
+        }
+        sfd = ::open(shard_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        ifd = ::open(idx_path,   O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    };
+
+    open_shard(cur_shard_idx_);
     StagedSegment* enc_buf = static_cast<StagedSegment*>(pal::vm_alloc(sizeof(StagedSegment)));
+
     for (;;) {
         uint32_t h = head_.load(std::memory_order_relaxed);
         uint32_t t = tail_.load(std::memory_order_acquire);
@@ -278,27 +294,106 @@ void DrafterCapture::writer_loop() noexcept {
         }
 
         if (enc_buf && sfd >= 0) {
+            // Rotate shard automatically at 256 MiB boundary (§3.3)
+            if (shard_off + sizeof(StagedSegment) > kMaxShardBytes) {
+                open_shard(++cur_shard_idx_);
+            }
             *enc_buf = ring_[h % kRingCap];
+            ShardIndexRecord irec{
+                enc_buf->seg_id,
+                enc_buf->seq_id,
+                enc_buf->start_pos,
+                enc_buf->len,
+                shard_off
+            };
             const uint64_t nonce = enc_buf->seg_id;
             chacha20_xor_inplace(dek, nonce, 0, reinterpret_cast<uint8_t*>(enc_buf), sizeof(StagedSegment));
-            (void)::write(sfd, enc_buf, sizeof(StagedSegment));
-            segs_logged_.fetch_add(1, std::memory_order_relaxed);
+            if (::write(sfd, enc_buf, sizeof(StagedSegment)) == static_cast<ssize_t>(sizeof(StagedSegment))) {
+                if (ifd >= 0) (void)::write(ifd, &irec, sizeof(irec));
+                shard_off += sizeof(StagedSegment);
+                segs_logged_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         head_.store(h + 1, std::memory_order_release);
     }
 
     if (enc_buf) pal::vm_free(enc_buf, sizeof(StagedSegment));
     if (sfd >= 0) ::close(sfd);
-    // Zeroize key material in RAM before thread exit
+    if (ifd >= 0) ::close(ifd);
+
     volatile uint32_t* vdek = dek;
     for (int i = 0; i < 8; ++i) vdek[i] = 0;
+#if defined(__linux__) || defined(__ANDROID__)
+    (void)::munlock(dek, sizeof(dek));
+#endif
+}
+
+bool DrafterCapture::read_and_decrypt_segment(const char* log_dir, uint32_t shard_idx,
+                                              uint32_t seg_ordinal,
+                                              DecryptedSegmentMeta* out_meta) noexcept {
+    if (!log_dir || !out_meta) return false;
+    char dek_path[300], shard_path[300], idx_path[300];
+    std::snprintf(dek_path,   sizeof(dek_path),   "%s/shard_%06u.dek", log_dir, shard_idx);
+    std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir, shard_idx);
+    std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir, shard_idx);
+
+    uint32_t dek[8]{};
+    int kfd = ::open(dek_path, O_RDONLY);
+    if (kfd < 0) return false;
+    const ssize_t kgot = ::read(kfd, dek, sizeof(dek));
+    ::close(kfd);
+    if (kgot != static_cast<ssize_t>(sizeof(dek))) return false;
+
+    ShardIndexRecord irec{};
+    int ifd = ::open(idx_path, O_RDONLY);
+    if (ifd < 0) return false;
+    const ssize_t igot = ::pread(ifd, &irec, sizeof(irec),
+                                 static_cast<off_t>(seg_ordinal) * static_cast<off_t>(sizeof(irec)));
+    ::close(ifd);
+    if (igot != static_cast<ssize_t>(sizeof(irec))) return false;
+
+    StagedSegment* buf = static_cast<StagedSegment*>(pal::vm_alloc(sizeof(StagedSegment)));
+    if (!buf) return false;
+
+    int sfd = ::open(shard_path, O_RDONLY);
+    if (sfd < 0) {
+        pal::vm_free(buf, sizeof(StagedSegment));
+        return false;
+    }
+    const ssize_t sgot = ::pread(sfd, buf, sizeof(StagedSegment), static_cast<off_t>(irec.byte_offset));
+    ::close(sfd);
+    if (sgot != static_cast<ssize_t>(sizeof(StagedSegment))) {
+        pal::vm_free(buf, sizeof(StagedSegment));
+        return false;
+    }
+
+    chacha20_xor_inplace(dek, irec.seg_id, 0, reinterpret_cast<uint8_t*>(buf), sizeof(StagedSegment));
+    const bool valid = (buf->seg_id == irec.seg_id && buf->seq_id == irec.seq_id &&
+                        buf->len == irec.len && buf->len > 0 && buf->len <= kWindowW);
+    if (valid) {
+        out_meta->seg_id      = buf->seg_id;
+        out_meta->seq_id      = buf->seq_id;
+        out_meta->start_pos   = buf->start_pos;
+        out_meta->len         = buf->len;
+        out_meta->reject_mask = buf->reject_mask;
+        out_meta->model_hash  = buf->model_hash;
+        out_meta->quant_hash  = buf->quant_hash;
+        std::memcpy(out_meta->tokens, buf->tokens, sizeof(out_meta->tokens));
+        std::memcpy(out_meta->log_z,  buf->log_z,  sizeof(out_meta->log_z));
+    }
+
+    volatile uint32_t* vdek = dek;
+    for (int i = 0; i < 8; ++i) vdek[i] = 0;
+    pal::vm_free(buf, sizeof(StagedSegment));
+    return valid;
 }
 
 bool DrafterCapture::crypto_shred_shard(const char* log_dir, uint32_t shard_idx) noexcept {
     if (!log_dir) return false;
-    char dek_path[300], shard_path[300];
-    std::snprintf(dek_path, sizeof(dek_path), "%s/shard_%06u.dek", log_dir, shard_idx);
+    char dek_path[300], shard_path[300], idx_path[300];
+    std::snprintf(dek_path,   sizeof(dek_path),   "%s/shard_%06u.dek", log_dir, shard_idx);
     std::snprintf(shard_path, sizeof(shard_path), "%s/shard_%06u.enc", log_dir, shard_idx);
+    std::snprintf(idx_path,   sizeof(idx_path),   "%s/shard_%06u.idx", log_dir, shard_idx);
 
     int kfd = ::open(dek_path, O_WRONLY);
     if (kfd >= 0) {
@@ -309,6 +404,7 @@ bool DrafterCapture::crypto_shred_shard(const char* log_dir, uint32_t shard_idx)
     }
     const bool ok_dek   = (::unlink(dek_path) == 0);
     const bool ok_shard = (::unlink(shard_path) == 0);
+    (void)::unlink(idx_path);
     return ok_dek || ok_shard;
 }
 

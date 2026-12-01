@@ -1,9 +1,11 @@
 #include "src/moe/expert_index.h"
 #include <cstdio>
+#include <cstring>
 
 namespace moksha {
 
 bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticArena& arena) noexcept {
+    close_sidecar();
     if (!hp.is_moe()) return true;
     n_layers_  = hp.n_layers;
     n_experts_ = hp.n_experts;
@@ -12,8 +14,9 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
     const size_t total_entries = static_cast<size_t>(n_layers_) * n_experts_;
     entries_ = arena.alloc_array<ExpertEntry>(total_entries);
     if (!entries_) return false;
+    std::memset(entries_, 0, total_entries * sizeof(ExpertEntry));
 
-    size_t max_len[3] = {0, 0, 0};
+    size_t max_len[3]  = {0, 0, 0};
     uint64_t sum_bytes = 0;
     char tname[96];
 
@@ -78,6 +81,61 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
     total_expert_bytes_ = sum_bytes;
 
     return slot_bytes_ > 0;
+}
+
+bool ExpertIndex::attach_sidecar(const char* sidecar_path, bool try_direct_io,
+                                 uint64_t expected_model_hash, uint64_t expected_quant_hash) noexcept {
+    close_sidecar();
+    if (!sidecar_path || !sidecar_path[0] || !entries_ || n_experts_ == 0) return false;
+
+    if (!pal::file_open(sidecar_path, false, try_direct_io, &sidecar_fh_)) {
+        return false;
+    }
+
+    BitplaneFileHeader hdr{};
+    if (!pal::file_pread_sync(&sidecar_fh_, &hdr, sizeof(hdr), 0, false) ||
+        std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 1 ||
+        hdr.model_hash != expected_model_hash || hdr.quant_hash != expected_quant_hash ||
+        hdr.n_layers != n_layers_ || hdr.n_experts != n_experts_ || hdr.slot_bytes == 0) {
+        close_sidecar();
+        return false;
+    }
+
+    const size_t n_entries = static_cast<size_t>(n_layers_) * n_experts_;
+    const size_t desc_sz   = align_up(n_entries * sizeof(BitplaneEntryDesc), kSectorSize);
+    auto* descs = static_cast<BitplaneEntryDesc*>(pal::vm_alloc(desc_sz));
+    if (!descs) {
+        close_sidecar();
+        return false;
+    }
+
+    if (!pal::file_pread_sync(&sidecar_fh_, descs, n_entries * sizeof(BitplaneEntryDesc),
+                              sizeof(BitplaneFileHeader), false)) {
+        pal::vm_free(descs, desc_sz);
+        close_sidecar();
+        return false;
+    }
+
+    for (size_t i = 0; i < n_entries; ++i) {
+        entries_[i].bp_offset = descs[i].abs_offset;
+    }
+    pal::vm_free(descs, desc_sz);
+
+    sidecar_two_plane_    = ((hdr.flags & 1u) != 0);
+    sidecar_slot_bytes_   = static_cast<size_t>(hdr.slot_bytes);
+    sidecar_plane0_bytes_ = static_cast<size_t>(hdr.plane0_bytes);
+    sidecar_active_       = true;
+    return true;
+}
+
+void ExpertIndex::close_sidecar() noexcept {
+    if (sidecar_fh_.os_fd != -1 || sidecar_fh_.mapped_base != nullptr) {
+        pal::file_close(&sidecar_fh_);
+    }
+    sidecar_active_       = false;
+    sidecar_two_plane_    = false;
+    sidecar_slot_bytes_   = 0;
+    sidecar_plane0_bytes_ = 0;
 }
 
 } // namespace moksha
