@@ -63,9 +63,19 @@ jobs:
           cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release
           cmake --build build-arm64 -j$(nproc)
 
-      - name: Run Native ARM64 Gate 0..Gate D & Synthetic Roofline Bench
+      - name: Run Native ARM64 Gate 0..Gate E & Synthetic Roofline Bench
         run: |
-          ctest --test-dir build-arm64 --output-on-failure
+          set +e
+          OUT=$(ctest --test-dir build-arm64 --output-on-failure 2>&1)
+          RC=$?
+          set -e
+          printf '%s\n' "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            printf '%s\n' "$OUT" | grep -E '\[FAIL\]|Failed' | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$RC"
+          fi
           ./build-arm64/bin/moksha-bench --synthetic --pp 16 --tg 16
 
   windows-x64-msvc:

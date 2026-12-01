@@ -16,6 +16,7 @@
 #include <linux/futex.h>
 #include <new>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -212,8 +213,11 @@ struct AsyncIoQueue {
     bool              direct_disabled = false;
 
     // Threaded pread fallback ring (used when container seccomp blocks io_uring)
-    static constexpr uint32_t kMaxRing = 256;
-    IoReadReq         uring_reqs[kMaxRing]{};
+    static constexpr uint32_t kMaxRing       = 256;
+    static constexpr uint32_t kMaxUringSlots = 512;
+    IoReadReq         uring_reqs[kMaxUringSlots]{};
+    bool              uring_busy[kMaxUringSlots]{};
+    uint32_t          uring_alloc_hint = 0;
     pthread_mutex_t   mtx           = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t    cv_work       = PTHREAD_COND_INITIALIZER;
     pthread_cond_t    cv_done       = PTHREAD_COND_INITIALIZER;
@@ -393,7 +397,22 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
             const uint32_t cap  = mask + 1;
             uint32_t batch = 0;
 
+            bool no_free_slot = false;
             while (submitted_total < n_reqs && (tail - head) < cap) {
+                uint32_t slot = AsyncIoQueue::kMaxUringSlots;
+                for (uint32_t probe = 0; probe < AsyncIoQueue::kMaxUringSlots; ++probe) {
+                    const uint32_t cand = (q->uring_alloc_hint + probe) & (AsyncIoQueue::kMaxUringSlots - 1);
+                    if (!q->uring_busy[cand]) {
+                        slot = cand;
+                        q->uring_alloc_hint = (cand + 1) & (AsyncIoQueue::kMaxUringSlots - 1);
+                        break;
+                    }
+                }
+                if (slot >= AsyncIoQueue::kMaxUringSlots) {
+                    no_free_slot = true;
+                    break;
+                }
+
                 const IoReadReq& r = reqs[submitted_total++];
                 const uint32_t idx = tail & mask;
                 io_uring_sqe& sqe  = q->sqes[idx];
@@ -416,14 +435,15 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
                     std::memset(static_cast<uint8_t*>(r.dst) + clamp_len, 0, r.len - clamp_len);
                 }
 
-                q->uring_reqs[idx] = r;
+                q->uring_busy[slot] = true;
+                q->uring_reqs[slot] = r;
                 sqe.opcode    = 22; // IORING_OP_READ (Linux 5.6+)
                 sqe.fd        = ok_direct ? static_cast<int>(q->fh->os_direct_fd)
                                           : static_cast<int>(q->fh->os_fd);
                 sqe.off       = r.offset;
                 sqe.addr      = reinterpret_cast<uint64_t>(r.dst);
                 sqe.len       = static_cast<uint32_t>(clamp_len);
-                sqe.user_data = static_cast<uint64_t>(idx);
+                sqe.user_data = static_cast<uint64_t>(slot);
                 q->sq_array[idx] = idx;
                 tail++;
                 batch++;
@@ -438,6 +458,10 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
                 } while (ret < 0 && errno == EINTR);
                 if (ret < 0) return false;
                 q->in_flight += static_cast<uint32_t>(batch);
+            } else if (no_free_slot) {
+                return false;
+            } else {
+                ::sched_yield();
             }
         }
         return true;
@@ -467,15 +491,15 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
 #if MOKSHA_HAS_LINUX_URING_HDR && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
     if (q->use_uring) {
         uint32_t reaped = 0;
-        const uint32_t mask    = *q->cq_ring_mask;
-        const uint32_t sq_mask = *q->sq_ring_mask;
+        const uint32_t mask = *q->cq_ring_mask;
         for (;;) {
             uint32_t head = __atomic_load_n(q->cq_head, __ATOMIC_RELAXED);
             uint32_t tail = __atomic_load_n(q->cq_tail, __ATOMIC_ACQUIRE);
             while (head != tail && reaped < max_tags) {
                 const io_uring_cqe& cqe = q->cqes[head & mask];
-                const uint32_t slot = static_cast<uint32_t>(cqe.user_data) & sq_mask;
+                const uint32_t slot = static_cast<uint32_t>(cqe.user_data) & (AsyncIoQueue::kMaxUringSlots - 1);
                 const IoReadReq req = q->uring_reqs[slot];
+                q->uring_busy[slot] = false;
                 const size_t clamp_len =
                     (req.offset < q->fh->file_size)
                         ? ((req.offset + req.len <= q->fh->file_size)
