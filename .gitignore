@@ -1,0 +1,30 @@
+# Build directories & artifacts
+build/
+build-*/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.spv
+
+# Model artifacts, traces, and gate dumps
+*.gguf
+*.moksha
+*.bin
+!tests/fixtures/*.bin
+runs/
+traces/
+
+# IDE & OS files
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,110 @@
+# MOKSHA — Full-Engine Implementation Roadmap & Module Plan
+
+This roadmap defines the exact clean-room repository structure, module boundaries, cross-platform build system, and phased milestones for building the complete **Moksha** engine from scratch in Orthodox C++20.
+
+---
+
+## 1. Clean-Room Source Tree Layout
+
+```
+Moksha/
+├── CMakeLists.txt                   # Zero-dependency build (Linux, Windows MSVC/Clang, Android NDK)
+├── Makefile                         # Direct single-command fast demoscene build (g++ / clang++)
+├── include/
+│   └── moksha.h                     # Pure C99/C++20 public embedding ABI (CLI, Win32, Android JNI)
+├── src/
+│   ├── core/
+│   │   ├── types.h                  # Fixed-width types, quant block structs, alignas(64) macros
+│   │   ├── arena.h / arena.cpp      # Static bump/region virtual arena (zero malloc post-init)
+│   │   ├── topology.h / topology.cpp# Hybrid CPU detector (135H/235U P/E/LPE, ARM Prime/Perf/Eff)
+│   │   ├── threadpool.h / .cpp      # Asymmetric spin-then-futex persistent pool + atomic tile ring
+│   │   └── telemetry.h / .cpp       # Gate F0/M0/B/C JSONL trace & roofline bandwidth logger
+│   ├── pal/                         # Thin OS Platform Abstraction Layer (~500 LOC/OS, zero external libs)
+│   │   ├── pal.h                    # Unified async extent I/O, aligned VM, futex, mem-pressure API
+│   │   ├── pal_linux.cpp            # Raw io_uring syscall ring + preadv fallback + O_DIRECT/fadvise
+│   │   ├── pal_windows.cpp          # Win32 IoRing (Win11) + Overlapped IOCP (Win10) + VirtualAlloc2
+│   │   └── pal_android.cpp          # Android NDK io_uring/preadv + MemAvailable / onTrimMemory hook
+│   ├── gguf/
+│   │   ├── gguf_reader.h / .cpp     # Zero-copy GGUF v2/v3 header, KV metadata & tensor table parser
+│   │   ├── arch_registry.h / .cpp   # Model arch mapper (Qwen2/3-MoE, DeepSeek-MoE, Mixtral, OLMoE, Mellum2)
+│   │   └── bitplane_pack.h / .cpp   # Optional .moksha.bp 4096B prefix-bitplane transcoder (PagedMoE/DuoRate)
+│   ├── tokenizer/
+│   │   ├── tokenizer.h / .cpp       # Exact GGUF BPE / SentencePiece / byte-fallback tokenizer + detokenizer
+│   │   └── sampler.h / .cpp         # Deterministic greedy, top-k, top-p, min-p, XTC, grammar/seed RNG
+│   ├── kernels/
+│   │   ├── dispatch.h / .cpp        # Runtime CPUID / HWCAP2 kernel table binder (zero branch in loop)
+│   │   ├── ref_scalar.cpp           # Auditable portable F32/quantized oracle kernels (Gate A/B baseline)
+│   │   ├── quant_act.cpp            # One-shot FP32 -> Q8_K / Q8_0 + register-LUT builder
+│   │   ├── x86_avx2_vnni/           # Intel 135H & 235U target kernels (STRICTLY NO AVX-512 / NO AMX)
+│   │   │   ├── gemv_vnni.cpp        # 256-bit vpdpbusd Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 + NTA cold stream
+│   │   │   ├── gemv_lut_pshufb.cpp  # AVX2 vpshufb in-register LUT for Q2_K, Q3_K, IQ, Ternary
+│   │   │   ├── swiglu_fused.cpp     # Single-pass fused Gate+Up+SiLU+Q8 re-quantization
+│   │   │   └── attn_avx2.cpp        # FMA3 + F16C online-softmax GQA / SWA / RoPE flash-decode & prefill
+│   │   ├── arm_neon/                # <12 GB Phone ARM64 target kernels
+│   │   │   ├── gemv_dotprod.cpp     # ARMv8.2 sdot/udot + vqtbl1q_u8 LUT kernels
+│   │   │   ├── gemv_i8mm.cpp        # ARMv8.6/v9 smmla/usmmla 2x8x2 matrix-accumulate kernels
+│   │   │   └── attn_neon.cpp        # FP16/FP32 NEON flash-decode, SWA & RoPE
+│   │   └── vulkan/                  # Optional dynamic-loaded UMA Vulkan 1.3 backend (Xe-LPG, Adreno, Mali)
+│   │       ├── vk_loader.h / .cpp   # Zero-SDK dlopen/LoadLibrary Vulkan symbol loader
+│   │       ├── vk_uma_ctx.cpp       # VK_EXT_external_memory_host zero-copy P-arena binding
+│   │       └── shaders/             # Pre-compiled SPIR-V subgroup GEMM / Layer-Major Prefill shaders
+│   ├── moe/
+│   │   ├── expert_index.h / .cpp    # 4096B sector-aligned extent map + Layer-0 pin planner
+│   │   ├── logical_cache.h / .cpp   # Normative PSR Logical Cache L (INV-1, INV-2, INV-9, INV-10)
+│   │   ├── predictor.h / .cpp       # Fate adjacent-gate scorer + Pre-Attention / SPICE hook
+│   │   ├── physical_store.h / .cpp  # Normative Physical Store P: HOT + STAGE slots, async DMA (INV-3..8)
+│   │   └── moe_exec.h / .cpp        # Token-Pipeline Decode + Layer-Major Expert Sweep Prefill + canonical reduce
+│   ├── kv/
+│   │   ├── kv_cache.h / .cpp        # Hybrid context manager (Full GQA, SWA ring, GDN linear state)
+│   │   ├── mrr_quant.h / .cpp       # Fast Walsh-Hadamard INT4/INT2 in-RAM demotion + ReadKV progressive fetch
+│   │   └── kv_fetch.h / .cpp        # 4-bit positional recall index + MoEZip router-Fisher scoring
+│   └── vm/
+│       ├── bytecode.h / .cpp        # Static micro-op compiler & 2-4 fused region planner
+│       └── engine.h / .cpp          # Top-level moksha_context session, prefill/decode loop, SpecFit hook
+├── tools/
+│   ├── moksha_cli.cpp               # Interactive chat, single-shot completion, & benchmark CLI
+│   ├── moksha_bench.cpp             # Gate M0 hardware roofline & I/O probe + tok/s profiler
+│   └── moksha_pack.cpp              # Optional GGUF -> .moksha.bp prefix-bitplane sidecar utility
+└── tests/
+    ├── synthetic_gguf.h             # Deterministic miniature MoE GGUF generator for instant CI testing
+    ├── test_gate0_tokenizer.cpp     # Tokenizer round-trip & edge-case suite
+    ├── test_gateA_kernels.cpp       # Scalar vs AVX-VNNI / AVX2-LUT / NEON numerical parity
+    ├── test_gateB_determinism.cpp   # Paged (25% / 50% slots, async I/O) vs Resident bit-exact logit test
+    └── test_kv_mrr.cpp              # SWA ring + MRR INT4 demotion + KVFetch verbatim recall test
+```
+
+---
+
+## 2. Phased Development Sequence (Post-Plan Execution)
+
+### Phase 1 — Core Runtime, PAL, GGUF Parser & Synthetic MoE Fixture
+- Implement `src/core/` (static `4096B`-aligned arena, hybrid CPU topology detector for 135H/235U P/E/LPE & ARM big.LITTLE, spin-then-futex asymmetric tile worker pool, JSONL telemetry).
+- Implement `src/pal/` for **Linux** (`io_uring` raw syscall ring + `preadv` fallback + `POSIX_FADV_DONTNEED`), **Windows** (`IoRing` + Overlapped IOCP `FILE_FLAG_NO_BUFFERING`), and **Android** (`preadv`/`io_uring` + `MemAvailable` pressure monitor).
+- Implement `src/gguf/` zero-copy GGUF v2/v3 parser, model architecture mapper (`qwen2moe`, `qwen3moe`, `deepseek2`, `mixtral`, `olmoe`, `mellum`), and `tests/synthetic_gguf.h` (builds valid quantized MoE GGUF models on the fly for deterministic tests).
+
+### Phase 2 — Normative `L` + `P` Expert Cache & Gate B Proof
+- Implement `src/moe/` strictly following `EXPERT_CACHE_V0_1.md`:
+  - `ec_index` (4096B sector-aligned extents, packed-3D and split-2D GGUF expert layouts, Layer-0 hot pinning).
+  - `ec_logical` (`L` pure mathematical cache + `Fate` adjacent-gate lookahead + tie-broken `top_k`).
+  - `ec_store` (`P` physical `HOT` + `STAGE` slot arena, lock-free slot table, LPE-core async DMA ring, `mzCache` elastic shrink).
+- Pass **`test_gateB_determinism`**: prove **0-byte diff** on `route.bin` and `logits.bin` between `resident` and `paged` (`25%` & `50%` slot residency, multi-thread async I/O).
+
+### Phase 3 — Demoscene Quantized Microkernels (135H/235U AVX-VNNI + AVX2 LUT & ARM64 NEON/I8MM)
+- Implement portable scalar reference kernels (`ref_scalar.cpp`) for `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, `Q3_K`, and `IQ4_NL`.
+- Implement **x86_64 135H/235U kernels** (`-mavx2 -mfma -mf16c -mavxvnni -mbmi2`, zero AVX-512!):
+  - `gemv_vnni.cpp` (`_mm256_dpbusd_avx_epi32` + pre-summed activation zero-point cancellation + `_mm256_stream_load_si256` NTA cold-expert bypass).
+  - `gemv_lut_pshufb.cpp` (`_mm256_shuffle_epi8` register LUT for Q2_K / Q3_K / IQ4_NL / Ternary).
+  - `swiglu_fused.cpp` (single-pass L1D-resident `gate + up + SiLU + Q8` fusion) and `attn_avx2.cpp` (online-softmax flash-decode + RoPE).
+- Implement **ARM64 `<12 GB` phone kernels** (`dotprod` `vdotq_s32` + `vqtbl1q_u8` LUT + `i8mm` `vmmlaq_s32`).
+- Pass **`test_gateA_kernels`**: strict numerical error bounds against scalar FP32 oracle across all quant formats.
+
+### Phase 4 — Static Bytecode VM, Layer-Major Prefill, Hybrid MRR KV Cache & Tokenizer
+- Implement `src/kv/` (GQA + SWA fixed ring buffer + Walsh-Hadamard INT4/INT2 `MRR` demotion + `KVFetch` positional recall).
+- Implement `src/vm/` static compiled micro-op tape with **Phase-Bifurcated Execution**:
+  - **Layer-Major Expert Sweep** for prefill (1 SSD load per active expert across the entire prompt + task-interface token `top_k` protection).
+  - **Token-Pipeline Async Overlap** for batch=1 decode + canonical ascending-`expert_id` reduction (`INV-7`).
+- Implement `src/tokenizer/` (GGUF BPE / SentencePiece / byte-fallback + deterministic sampler) and `tools/moksha_cli.cpp` + `tools/moksha_bench.cpp`.
+
+### Phase 5 — UMA Zero-Copy Vulkan 1.3 Backend & Prefix-Bitplane Transcoder
+- Implement `src/kernels/vulkan/` dynamic loader (`dlopen`/`LoadLibrary`, zero build-time Vulkan SDK requirement) + `VK_EXT_external_memory_host` zero-copy binding over `P`-arena + empirical `COPE` CPU-vs-iGPU crossover calibration.
+- Implement `tools/moksha_pack.cpp` optional `.moksha.bp` 2-bit MSB + 2-bit LSB sidecar transcoder for emergency low-bandwidth cold-miss streaming.
