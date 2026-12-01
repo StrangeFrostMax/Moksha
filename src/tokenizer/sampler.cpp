@@ -1,4 +1,5 @@
 #include "src/tokenizer/sampler.h"
+#include <algorithm>
 #include <cmath>
 
 namespace moksha {
