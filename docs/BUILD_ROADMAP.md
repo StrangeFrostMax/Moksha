@@ -58,6 +58,9 @@ Moksha/
 │   │   ├── kv_cache.h / .cpp        # Refcounted CoW KV pages + SWA circular ring + GDN linear state
 │   │   ├── turbo_roto_kv.h / .cpp   # SIMD FWHT + Gaussian Lloyd-Max Turbo3 (5.12x) & Roto4/Roto3 (3.56x-4.57x)
 │   │   └── kv_fetch.h / .cpp        # 4-bit positional recall index + MoEZip router-Fisher scoring
+│   ├── ard/                         # ARD v0.2 (Tier-0 exact bitmask default; Mode G/S opt-in dense/shared)
+│   │   ├── ard_directory.h / .cpp   # 8-byte UCB directory, 1-of-M Horvitz-Thompson audit & Online ACI
+│   │   └── ard_sketch.h / .cpp      # Offline power-iteration γ_i + rank-4 INT8 subspace sketch
 │   └── vm/
 │       ├── bytecode.h / .cpp        # Static micro-op compiler & 2-4 fused region planner
 │       └── engine.h / .cpp          # Top-level moksha_context, MTP + Prompt-Lookup verifier, SpecFit gate
