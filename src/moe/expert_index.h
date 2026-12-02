@@ -14,6 +14,8 @@ struct ExpertSlice {
     uint32_t byte_len;    // Exact raw tensor byte length of this slice
     uint32_t aligned_len; // 4096B-aligned sector envelope length (clamped to file EOF)
     uint16_t lead_pad;    // file_offset - aligned_off (0..4095)
+    uint32_t rows;        // ne[1]: outer dimension of this expert matrix
+    uint32_t cols;        // ne[0]: innermost contiguous dimension
     GgmlType type;
 };
 

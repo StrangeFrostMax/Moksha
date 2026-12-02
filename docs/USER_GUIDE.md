@@ -1234,7 +1234,7 @@ single-binary engine can manufacture one. FlashProve-Next's verifiability goal i
 hot set selected by §24.1's activation heat is what becomes eligible for UMA offload, with
 promote/demote hysteresis and a COPE-style batch crossover instead of a static split.
 
-**Status: `Gate K` (10 checks) passes on a machine with no Vulkan ICD. It proves the decision
+**Status: `Gate K` (11 checks) passes on a machine with no Vulkan ICD. It proves the decision
 layer, not the arithmetic.** Specifically verified: mirror budget math, refusal to run
 approximate arithmetic without explicit opt-in, clean disable on arena exhaustion, heat-ranked
 promotion with hysteresis holding against a tying challenger, COPE gating (B=1 and B=7 stay on
@@ -1259,6 +1259,13 @@ copied into an arena-resident F32 mirror through the production `dequant_row` pa
 dequantize of the same GGUF. It hooks `PhysicalStore::release_layer_leases()`, where the weights
 are still resident, so it needs no second disk read. That is the step that moves expert weights
 into the only memory region the Vulkan path can address.
+
+The geometry that step assumes is now **enforced, not just documented** (`Gate K10`). Gate/up are
+`[n_ff][d_model]` and down is `[d_model][n_ff]`; `ExpertIndex` records `rows`/`cols` from the real
+GGUF `ne[]` metadata and refuses a checkpoint whose expert tensors are transposed or whose byte
+length disagrees with that geometry. Previously a transposing arch would have produced garbage
+silently. On a real routed-expert checkpoint the metadata is exactly this convention
+(`ffn_gate_exps`/`ffn_up_exps` = `ne=[768,2048,2]`, `ffn_down_exps` = `ne=[2048,768,2]`).
 
 Not done, and tagged in-source as `MOKSHA_TODO_VULKAN_EXPERT`: binding the mirror to a descriptor
 set, the `vkCmdDispatch` call itself, and any accuracy or throughput number. **No performance

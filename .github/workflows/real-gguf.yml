@@ -1,0 +1,121 @@
+name: Moksha Real-GGUF Checkpoint Validation
+
+# Why this job exists
+# -------------------
+# Every other gate in this repository runs against synthetic GGUF fixtures built
+# by tests/synthetic_gguf.h. That proves the engine is internally consistent, but
+# it cannot prove the engine reads *real* checkpoints produced by real quantizers.
+#
+# CI runners have unrestricted egress, so this job downloads genuine GGUF files
+# from Hugging Face and runs the full real-checkpoint harness against them. The
+# sandbox that develops Moksha cannot reach those hosts, so this is the only
+# place the "reads real models" claim is actually measured.
+#
+# Files are cached by URL hash so the ~400 MiB of downloads happen once, not
+# on every push.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  real-gguf-checkpoints:
+    name: Real GGUF Checkpoints (SmolLM2, Qwen2.5-MoE, TinyLlama)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Orthodox C++20 Engine, Tools & Gate Suites
+        run: make clean && make -j$(nproc)
+
+      - name: Cache real GGUF checkpoints
+        uses: actions/cache@v4
+        with:
+          path: models-real
+          key: real-gguf-v1-${{ runner.os }}
+
+      - name: Download real GGUF checkpoints (Hugging Face)
+        run: |
+          mkdir -p models-real
+          fetch() {  # url dest
+            local url="$1" dest="$2"
+            if [[ -s "${dest}" ]]; then
+              echo "[real-gguf] cached: ${dest}"
+              return 0
+            fi
+            echo "[real-gguf] downloading $(basename "${dest}") ..."
+            curl -fL --retry 4 --retry-delay 3 --retry-all-errors -o "${dest}.part" "${url}"
+            mv "${dest}.part" "${dest}"
+          }
+
+          # Dense, 135M params, Qwen-style tokenizer + Q8_0/Q4_K mix.
+          fetch "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
+                "models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+          # Dense, 0.5B, exercises a different arch registration than SmolLM2.
+          fetch "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
+                "models-real/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          # MoE with routed experts: exercises ExpertIndex, expert leases and the
+          # routed-expert digest on real 3-D ffn_{gate,up,down}_exps tensors.
+          fetch "https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF/resolve/main/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf" \
+                "models-real/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf"
+
+          ls -la models-real
+
+      - name: Report on-disk quant-type coverage per checkpoint
+        run: |
+          # Fails the job if a checkpoint does not parse, so a silent skip cannot
+          # masquerade as a pass.
+          for f in models-real/*.gguf; do
+            echo "=== ${f} ==="
+            ./build/bin/moksha --model "${f}" --plan
+          done
+
+      - name: Run real-checkpoint regression gates
+        run: ./scripts/run_real_gguf_gates.sh --models-dir models-real
+
+      - name: Determinism on a real checkpoint (greedy decode is bit-reproducible)
+        run: |
+          M="models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+          ./build/bin/moksha --model "$M" --prompt "The capital of France is" \
+            --max-tokens 24 --temp 0.0 --seed 7 --regime resident > /tmp/r1.txt 2>&1
+          ./build/bin/moksha --model "$M" --prompt "The capital of France is" \
+            --max-tokens 24 --temp 0.0 --seed 7 --regime resident > /tmp/r2.txt 2>&1
+          if ! diff -u /tmp/r1.txt /tmp/r2.txt; then
+            echo "[real-gguf] FAIL: real-checkpoint greedy decode was not reproducible"
+            exit 1
+          fi
+          echo "[real-gguf] PASS: real-checkpoint greedy decode is bit-reproducible"
+
+      - name: RESIDENT == PAGED_ASYNC parity on a real checkpoint
+        run: |
+          M="models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+          ./build/bin/moksha --model "$M" --prompt "Once upon a time" \
+            --max-tokens 24 --temp 0.0 --seed 11 --regime resident > /tmp/res.txt 2>&1
+          ./build/bin/moksha --model "$M" --prompt "Once upon a time" \
+            --max-tokens 24 --temp 0.0 --seed 11 --regime paged --slot-frac 0.5 > /tmp/pag.txt 2>&1
+          # Compare the decoded text only (telemetry legitimately differs for I/O stats).
+          sed -n '1,/--- Moksha Telemetry ---/p' /tmp/res.txt > /tmp/res.txt.txt
+          sed -n '1,/--- Moksha Telemetry ---/p' /tmp/pag.txt > /tmp/pag.txt.txt
+          if ! diff -u /tmp/res.txt.txt /tmp/pag.txt.txt; then
+            echo "[real-gguf] FAIL: RESIDENT and PAGED_ASYNC disagreed on a real checkpoint"
+            exit 1
+          fi
+          echo "[real-gguf] PASS: RESIDENT == PAGED_ASYNC greedy text on a real checkpoint"
+
+      - name: Upload real-checkpoint telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-gguf-telemetry
+          path: |
+            /tmp/r1.txt
+            /tmp/res.txt
+            /tmp/pag.txt
+          if-no-files-found: warn
+          retention-days: 14

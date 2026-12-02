@@ -4,6 +4,32 @@
 
 namespace moksha {
 
+// The expert FFN geometry contract, checked against real ne[] metadata before any
+// slice is handed to a dequantizer or a mirror fill. See Gate K10.
+static bool validate_entry_geometry(const ExpertEntry& ent, const ModelHParams& hp) noexcept {
+    const uint64_t d_m  = hp.d_model;
+    const uint64_t n_ff = hp.n_ff_exp;
+    if (d_m == 0 || n_ff == 0) return false;
+
+    // up is mandatory; gate is optional (RELU2 / no-gate MoE).
+    for (int s = 0; s < 3; ++s) {
+        const ExpertSlice& sl = ent.slices[s];
+        if (sl.byte_len == 0) {
+            if (s == 1 || s == 2) return false; // up/down must exist
+            continue;                            // gate may legitimately be absent
+        }
+        const uint64_t want_rows = (s == 2) ? d_m : n_ff;
+        const uint64_t want_cols = (s == 2) ? n_ff : d_m;
+        if (sl.rows != want_rows || sl.cols != want_cols) return false;
+
+        // Byte length must equal the declared geometry, so a stale/ragged tensor is rejected.
+        const size_t expect = ggml_row_bytes(sl.type, static_cast<size_t>(want_cols)) *
+                              static_cast<size_t>(want_rows);
+        if (expect != sl.byte_len) return false;
+    }
+    return true;
+}
+
 bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticArena& arena) noexcept {
     close_sidecar();
     if (!hp.is_moe()) return true;
@@ -21,11 +47,14 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
     const uint64_t fsize  = gguf.file().file_size;
     char tname[96];
 
-    auto init_slice = [fsize](uint64_t foff, uint32_t blen, GgmlType t) noexcept -> ExpertSlice {
+    auto init_slice = [fsize](uint64_t foff, uint32_t blen, GgmlType t, uint32_t rows,
+                              uint32_t cols) noexcept -> ExpertSlice {
         ExpertSlice sl{};
         sl.file_offset = foff;
         sl.byte_len    = blen;
         sl.type        = t;
+        sl.rows        = rows;
+        sl.cols        = cols;
         if (blen > 0) {
             sl.aligned_off = foff & ~uint64_t(kSectorSize - 1);
             sl.lead_pad    = static_cast<uint16_t>(foff - sl.aligned_off);
@@ -69,27 +98,39 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
             if (packed_3d) {
                 if (has_gate_) {
                     const uint32_t gb = static_cast<uint32_t>(tg_3d->byte_size / n_experts_);
-                    ent.slices[0]     = init_slice(tg_3d->abs_offset + static_cast<uint64_t>(e) * gb, gb, tg_3d->type);
+                    ent.slices[0]     = init_slice(tg_3d->abs_offset + static_cast<uint64_t>(e) * gb, gb, tg_3d->type,
+                                                   static_cast<uint32_t>(tg_3d->ne[1]), static_cast<uint32_t>(tg_3d->ne[0]));
                 }
                 const uint32_t ub = static_cast<uint32_t>(tu_3d->byte_size / n_experts_);
                 const uint32_t db = static_cast<uint32_t>(td_3d->byte_size / n_experts_);
-                ent.slices[1]     = init_slice(tu_3d->abs_offset + static_cast<uint64_t>(e) * ub, ub, tu_3d->type);
-                ent.slices[2]     = init_slice(td_3d->abs_offset + static_cast<uint64_t>(e) * db, db, td_3d->type);
+                ent.slices[1]     = init_slice(tu_3d->abs_offset + static_cast<uint64_t>(e) * ub, ub, tu_3d->type,
+                                               static_cast<uint32_t>(tu_3d->ne[1]), static_cast<uint32_t>(tu_3d->ne[0]));
+                ent.slices[2]     = init_slice(td_3d->abs_offset + static_cast<uint64_t>(e) * db, db, td_3d->type,
+                                               static_cast<uint32_t>(td_3d->ne[1]), static_cast<uint32_t>(td_3d->ne[0]));
             } else {
                 if (has_gate_) {
                     std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.%u.weight", l, e);
                     const GgufTensorInfo* tg = gguf.find_tensor(tname);
                     if (!tg) return false;
-                    ent.slices[0] = init_slice(tg->abs_offset, static_cast<uint32_t>(tg->byte_size), tg->type);
+                    ent.slices[0] = init_slice(tg->abs_offset, static_cast<uint32_t>(tg->byte_size), tg->type,
+                                               static_cast<uint32_t>(tg->ne[1]), static_cast<uint32_t>(tg->ne[0]));
                 }
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.%u.weight", l, e);
                 const GgufTensorInfo* tu = gguf.find_tensor(tname);
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.%u.weight", l, e);
                 const GgufTensorInfo* td = gguf.find_tensor(tname);
                 if (!tu || !td) return false;
-                ent.slices[1] = init_slice(tu->abs_offset, static_cast<uint32_t>(tu->byte_size), tu->type);
-                ent.slices[2] = init_slice(td->abs_offset, static_cast<uint32_t>(td->byte_size), td->type);
+                ent.slices[1] = init_slice(tu->abs_offset, static_cast<uint32_t>(tu->byte_size), tu->type,
+                                           static_cast<uint32_t>(tu->ne[1]), static_cast<uint32_t>(tu->ne[0]));
+                ent.slices[2] = init_slice(td->abs_offset, static_cast<uint32_t>(td->byte_size), td->type,
+                                           static_cast<uint32_t>(td->ne[1]), static_cast<uint32_t>(td->ne[0]));
             }
+
+            // K10 geometry contract: every consumer (entry dequant, mirror dequant, device
+            // dispatch) assumes gate/up are [n_ff][d_model] and down is [d_model][n_ff].
+            // ne[] is innermost-first, so rows=ne[1] and cols=ne[0]. A transposing or ragged
+            // arch must fail here rather than silently producing garbage downstream.
+            if (!validate_entry_geometry(ent, hp)) return false;
 
             for (int s = 0; s < 3; ++s) {
                 const size_t full_env = align_up(
