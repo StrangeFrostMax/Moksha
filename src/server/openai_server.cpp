@@ -23,7 +23,6 @@ namespace {
 // Request-side scratch: everything a handler needs that must outlive parsing.
 // ---------------------------------------------------------------------------
 constexpr uint32_t kMaxMessages = 512;
-constexpr size_t   kMaxPromptTokens = 4u * 1024u * 1024u;
 
 const char* base_name(const char* path) noexcept {
     if (!path) return "moksha";
