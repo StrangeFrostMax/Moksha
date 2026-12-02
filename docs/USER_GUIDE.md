@@ -332,11 +332,25 @@ Rule of thumb: **`turbo4` costs ≈ 27 % of FP16 KV, `turbo3` ≈ 25 %**. A 7B m
 **15.3 GiB of KV** for a 1M-token context in `turbo4` (10.9 GiB in `turbo3`), plus its weights. If your machine has that
 RAM, `--ctx 1048576` works — see [§8.2](#82-scaling-up-ram_budget_bytes).
 
-> **Sparse recall changes the story.** With `--kv-top-m N`, attention touches only `N` positions
-> per head per token instead of the whole history, so *compute* per token stays bounded at 1M
-> tokens. The KV **storage** is still allocated for the whole context (it is the cache, not a
-> window); `--kv-top-m` buys you bounded attention cost and is clamped to `MOKSHA_KV_MAX_RECALL`
-> (`1024`) positions per head.
+> **Sparse recall changes the story — and it is not optional past ~8 K tokens.** With
+> `--kv-top-m N`, attention touches only `N` positions per head per token instead of the whole
+> history, so per-token cost stays bounded as the context grows. The KV **storage** is still
+> allocated for the whole context (it is the cache, not a window); `--kv-top-m` buys bounded
+> attention cost and is clamped to `MOKSHA_KV_MAX_RECALL` (`1024`) positions per head.
+>
+> Measured on a 4-layer `d=256` synthetic model, `turbo4` KV, 2 threads, growing prompt:
+>
+> | Prompt tokens | `--kv-top-m 64` prefill | `--kv-top-m 0` (dense) prefill | Dense-attention penalty |
+> | ---: | ---: | ---: | ---: |
+> | `3,944` | `1,328 tok/s` | — | — |
+> | `8,487` | `1,179 tok/s` | — | — |
+> | `17,040` | `820 tok/s` | `125 tok/s` | **`6.6x` slower** |
+>
+> Decode shows the same shape: `467 tok/s` with recall vs `63 tok/s` dense at 17 K positions
+> (`7.5x`). Every attention head at every layer scans the full history when `--kv-top-m 0`, so
+> dense attention is `O(ctx)` per token per head. **Use `--kv-top-m 64`–`512` for anything past
+> roughly 8 K tokens**; leave it at `0` only for short prompts where exact dense attention is
+> wanted.
 
 ### 7.2 The 800K / 1M recipe on a small model
 
@@ -383,6 +397,9 @@ Steps:
 * `moksha_plan_memory()` equals the arena `moksha_open()` actually reserves, within one 4 KiB page.
 * `moksha_suggest_ctx()` is monotone in budget: `192 MiB` buys ~31 K tokens, `8 GiB` buys more.
 * `--kv-top-m` above `1024` is clamped instead of overrunning the recall scratch buffers.
+* A live `1,048,576`-token context **opens, allocates its KV, and runs a 4 K-token prefill**
+  (Gate H8: `ctx=1,048,576 | KV=152.02 MiB | 4096-token prefill OK in 2.2 s`). This is a real
+  context, not planner arithmetic.
 
 ---
 

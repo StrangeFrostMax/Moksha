@@ -5,6 +5,7 @@
 #include "include/moksha.h"
 #include "src/kv/kv_cache.h"
 #include "src/vm/engine.h"
+#include "src/pal/pal.h"
 #include "tests/synthetic_gguf.h"
 
 #include <cmath>
@@ -380,6 +381,60 @@ int main() {
         }
 
         (void)std::remove(loop_path.c_str());
+    }
+
+    // ---------------------------------------------------------------------------------
+    // H8: a 1,048,576-token context opens, allocates its full KV, and serves a prompt
+    // end to end. This is the actual 1M-context claim: not just arithmetic on top of
+    // estimate_arena_bytes(), but a live moksha_context_t with a 1M-position KV cache.
+    // ---------------------------------------------------------------------------------
+    {
+        moksha::test::SynthModelSpec spec{};
+        spec.arch        = "qwen3";
+        spec.n_layers    = 2;
+        spec.d_model     = 128;
+        spec.n_heads     = 2;
+        spec.n_kv_heads  = 1;
+        spec.v_head_dim  = 64;
+        spec.n_ff        = 256;
+        spec.n_experts   = 0;
+        spec.weight_type = moksha::GgmlType::Q4_0;
+        const std::string capped = moksha::test::temp_file_path("moksha_gateH_1m.gguf");
+        if (moksha::test::write_synthetic_model_gguf(capped.c_str(), spec)) {
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime        = MOKSHA_IO_RESIDENT;
+            cfg.kv_mode          = MOKSHA_KV_TURBO4;
+            cfg.max_seq_len      = 1048576u;
+            cfg.enable_speculative = false;
+            cfg.n_compute_threads  = 2;
+
+            moksha_context_t* c1m = nullptr;
+            const moksha_status_t st = moksha_open(capped.c_str(), &cfg, &c1m);
+            CHECK(st == MOKSHA_OK, "a 1,048,576-token context must open when RAM allows");
+            if (st == MOKSHA_OK && c1m) {
+                CHECK(moksha_max_context(c1m) == 1048576u, "1M context must be reported verbatim");
+                const uint64_t live_kv = moksha_kv_bytes(c1m);
+                CHECK(live_kv > 0, "1M context must allocate a non-empty KV cache");
+
+                // A 4K-token prompt must run through that context unchanged.
+                constexpr uint32_t kPrompt = 4096;
+                std::vector<int32_t> big(kPrompt, 12);
+                big[0] = moksha_bos_token(c1m);
+                std::vector<float> lgt(static_cast<size_t>(moksha_vocab_size(c1m)));
+                const uint64_t t0 = moksha::pal::monotonic_ns();
+                CHECK(moksha_prefill(c1m, big.data(), kPrompt, lgt.data()) == MOKSHA_OK,
+                      "4K-token prefill inside a 1M-token context failed");
+                const double ms = double(moksha::pal::monotonic_ns() - t0) * 1e-6;
+                for (float v : lgt) CHECK(std::isfinite(v), "1M-context logits must be finite");
+                std::printf("  [H8] ctx=1,048,576 live: KV=%.2f MiB | %u-token prefill OK in %.1f ms "
+                            "(%.0f tok/s)\n",
+                            double(live_kv) / (1024.0 * 1024.0), kPrompt, ms,
+                            1000.0 * double(kPrompt) / (ms + 1e-9));
+                moksha_close(c1m);
+            }
+        }
+        (void)std::remove(capped.c_str());
     }
 
     (void)std::remove(gguf_path.c_str());
