@@ -563,6 +563,92 @@ int main() {
         // case would be vacuous. Covering it needs a synthetic tensor of, say,
         // head_dim elements; that belongs with the fixture, not this gate.
 
+        // H7f: speculative verification must stay lossless under depth recurrence.
+        //
+        // Each (physical layer, loop pass) keeps its own Secant surrogate, and the fix
+        // for the secant overrun changed WHICH surrogate a pass reads. A drafter that
+        // proposed tokens using a different linearization than the target verified them
+        // with would still produce plausible text while silently violating the
+        // losslessness guarantee -- so assert token-for-token equality against exact
+        // single-step greedy at depth, not just "it runs".
+        {
+            moksha::test::SynthModelSpec mspec{};
+            mspec.arch             = "qwen3moe";
+            mspec.n_layers         = 4;
+            mspec.d_model          = 256;
+            mspec.n_heads          = 4;
+            mspec.n_kv_heads       = 2;
+            mspec.n_ff             = 512;
+            mspec.n_experts        = 8;
+            mspec.n_experts_used   = 2;
+            mspec.n_shared_experts = 1;
+            mspec.weight_type      = moksha::GgmlType::Q4_K;
+            mspec.expert_type      = moksha::GgmlType::Q4_0;
+            const std::string mpath = moksha::test::temp_file_path("moksha_gateH_specloop.gguf");
+            CHECK(moksha::test::write_synthetic_model_gguf(mpath.c_str(), mspec),
+                  "write synthetic spec-loop GGUF failed");
+
+            const int32_t mprompt[10] = {1, 7, 13, 21, 34, 55, 89, 144, 233, 377};
+
+            auto trajectory = [&](uint32_t loops, bool spec, std::vector<int32_t>* out) -> bool {
+                moksha_config_t cfg;
+                moksha_default_config(&cfg);
+                cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+                cfg.expert_slot_fraction = 0.35f;
+                cfg.n_logical_experts    = 4;
+                cfg.routing_beta         = 0.05f;
+                cfg.enable_speculative   = spec;
+                cfg.max_draft_tokens     = 4;
+                cfg.n_compute_threads    = 2;
+                cfg.loop_count           = loops;
+                cfg.max_seq_len          = 256;
+                moksha_context_t* c = nullptr;
+                if (moksha_open(mpath.c_str(), &cfg, &c) != MOKSHA_OK) return false;
+                std::vector<float> lg(mspec.n_vocab);
+                if (moksha_prefill(c, mprompt, 10, lg.data()) != MOKSHA_OK) {
+                    moksha_close(c);
+                    return false;
+                }
+                moksha_sample_params_t sp;
+                moksha_default_sample_params(&sp);
+                sp.temperature = 0.0f;
+                int32_t cur = moksha_sample(c, lg.data(), &sp, nullptr, 0);
+                while (out->size() < 8) {
+                    if (spec) {
+                        int32_t acc[8];
+                        const int32_t n = moksha_decode_speculative(c, cur, &sp, acc, 8);
+                        if (n < 1) { moksha_close(c); return false; }
+                        for (int32_t i = 0; i < n && out->size() < 8; ++i) {
+                            cur = acc[i];
+                            out->push_back(cur);
+                        }
+                    } else {
+                        if (moksha_decode_step(c, cur, lg.data()) != MOKSHA_OK) {
+                            moksha_close(c);
+                            return false;
+                        }
+                        cur = moksha_sample(c, lg.data(), &sp, nullptr, 0);
+                        out->push_back(cur);
+                    }
+                }
+                moksha_close(c);
+                return true;
+            };
+
+            for (uint32_t loops : {1u, 2u, 8u, 32u}) {
+                std::vector<int32_t> exact, spec;
+                CHECK(trajectory(loops, false, &exact), "exact trajectory failed");
+                CHECK(trajectory(loops, true, &spec), "speculative trajectory failed");
+                CHECK(exact.size() == 8 && spec.size() == 8, "short trajectory");
+                CHECK(exact == spec,
+                      "speculative verification diverged from exact greedy under loop depth: "
+                      "the drafter and the target disagree about a (layer, pass) surrogate");
+            }
+            std::printf("  [H7f] speculative == exact greedy at loops=1,2,8,32 (4-layer MoE, "
+                        "streamed, 8 tokens each)\n");
+            (void)std::remove(mpath.c_str());
+        }
+
         (void)std::remove(loop_path.c_str());
     }
 

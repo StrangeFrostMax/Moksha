@@ -146,7 +146,42 @@ fails with `secant_slot() produced a ring outside the allocation`.
 
 ---
 
-## 7. Corrected claims in the docs
+## 7. Re-verification after the fix
+
+The bug corrupted live scratch, so anything looped needed re-measuring rather than assuming.
+All measured on the same 4-layer synthetic model used by `Gate H`:
+
+| Property | Result after fix |
+| :--- | :--- |
+| `loop=3` determinism | **identical** logits across runs |
+| `loop=1` vs `loop=3` | differs, `4` vs `12` effective passes (recurrence is not a no-op) |
+| Non-finite values at depth | none at `loop_count` up to 32 |
+| Partial stack (`--loop 2 --loop-layers 2 --loop-renorm`) | `6` effective passes, as specified |
+| Speculative vs exact greedy | **token-for-token identical** at `loops = 1, 2, 8, 32` |
+| `--plan` vs `--loop` | 125.51 MiB (`--loop 1`) → 126.48 MiB (`--loop 32`) — scales, no longer under-reports |
+
+**Speculative losslessness was the real risk.** The fix changed which Secant surrogate a given
+pass reads, and each `(layer, pass)` holds its own. A drafter proposing from a different
+linearization than the target verifies with would produce plausible text while silently breaking
+the guarantee. It does not: the trajectories are identical at every depth tested. `Gate H7f` asserts
+this permanently, and it was confirmed to have teeth by breaking the acceptance logic in
+`moksha_decode_speculative` (accept the draft even when the target disagrees) — H7f fails,
+`Gate B` still passes, which is exactly why H7f had to be added separately.
+
+A first attempt at this measurement *reported* a divergence at `loops = 1`. That was the harness,
+not the engine: at `pass = 0` the old and new key are byte-identical
+(`0 * kMaxLayers + layer == 0 * n_layers + layer`), so the fix cannot affect it. The harness was
+pushing the first sampled token into the trajectory where `Gate B` does not. Worth recording
+because "loops=1 broke too" would have been a very convincing false alarm.
+
+Measured prefill scaling (`RESIDENT`, 6 tokens, best of 3): `x1 = 0.64–0.91 ms`,
+`x3 = 1.56–2.10 ms`, `x8 = 4.01–4.40 ms`. The spread between runs on identical input is ±40%, so
+these support "scales roughly linearly", not a precise multiplier. The throughput claims in the
+docs were already stated at that granularity and remain unchanged.
+
+---
+
+## 8. Corrected claims in the docs
 
 * **"Identical RAM at 3× depth"** was asserted by comparing `arena_bytes_capacity`, which is
   derived from the *model*, not the loop count — so the check could not fail for the reason it
@@ -154,6 +189,11 @@ fails with `secant_slot() produced a ring outside the allocation`.
   instructions`), because the compiler unrolls the loop into explicit `BytecodeInst` ops. Weights
   and KV are genuinely shared; program text is not. The claim is now "no per-pass parameter or KV
   memory", with the growth pinned to an exact constant.
+* **"Identical disk footprint"** — also dropped. The DrafterCapture log directory is not
+  depth-dependent, but the measured byte counts differ between runs (16,784 B at `--loop 1` vs
+  18,144 B at `--loop 8`) because a deeper model accepts a different number of drafted tokens per
+  step. This is a property of the *trajectory*, not a per-pass cost, so the docs now claim only
+  what is structural: no extra parameters, no extra KV, no extra I/O planning.
 * **Missing loop-scale tensor** was already a hard error — correct, unchanged. The diagnostic is
   now specific instead of `"missing or wrong shape"`: it names the tensor and distinguishes
   `not found in GGUF` from `has N elements, expected at least d_model=M`.

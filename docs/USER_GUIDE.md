@@ -507,8 +507,16 @@ It searches up to `--ctx` if you passed one, otherwise up to 1M tokens.
 ## 10. Looped Transformer mode
 
 A **Looped Transformer** re-executes the same block stack several times per token instead of
-adding parameters. Moksha implements this as a first-class engine option: identical RAM and
-identical disk footprint, deeper effective network per token.
+adding parameters. Moksha implements this as a first-class engine option: **no extra parameters,
+no extra KV, deeper effective network per token**.
+
+Precisely: weights, expert slots and KV are fully shared across passes, so the dominant cost is
+untouched. What *does* grow is bookkeeping — the unrolled bytecode program (`512 B` per extra
+pass, §10.3) and one RAM-Spine Secant surrogate per `(layer, pass)` (§10.2). That is why `--plan`
+reports a slightly larger arena at higher `--loop`: 125.51 MiB at `--loop 1`, 126.48 MiB at
+`--loop 32` on a 4-layer test model. Earlier revisions of this guide claimed "identical RAM and
+identical disk footprint"; that was wrong, and `--plan` under-reported it until the secant sizing
+bug in §10.4 was fixed.
 
 ### 10.1 Flags
 
@@ -546,8 +554,9 @@ logits = LM_head(output_norm(h))
 
 * Effective depth per token = `N × S + (L − S)`; reported by `moksha_effective_layers()` and
   `--plan`'s `Loop unroll` field, plus the CLI telemetry header (`layer passes/token`).
-* The tape is compiled once at `open()`; looping costs no extra arena, no extra weights, no extra
-  I/O planning.
+* The tape is compiled once at `open()`. Looping costs **no extra weights and no extra I/O
+  planning**; the arena grows only by the unrolled program (§10.3) and one Secant ring per
+  `(layer, pass)` — reported correctly by `--plan` since the §10.4 fix.
 * Each `(physical layer, loop pass)` pair keeps its **own** RAM-Spine secant surrogate, so
   speculative drafting stays 0-byte-I/O under recurrence.
 * A declared `--loop-mid` / `--loop-last` tensor that is missing or not a `[d_model]` F32 vector is
