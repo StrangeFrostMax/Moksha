@@ -732,6 +732,94 @@ bool test_gateG5_wave2_microkernels() {
 
 } // namespace
 
+
+// ---------------------------------------------------------------------------
+// [Gate G6] Raw-copy (one-plane) Dense .moksha.bp sidecar.
+//
+// Gate G2 only ever packs Q4_0/Q4_K, which take the two-plane split path. A
+// checkpoint whose FFN tensors are any other type is stored in the sidecar as a
+// raw contiguous copy (entry_flags == 0). That path was broken: the sidecar read
+// buffer was sized only from two-plane entries, so for a raw-copy sidecar it was
+// never allocated, dispatch_ord bailed on !sw.bp_raw, and the FFN weights were
+// never loaded at all -- producing confident, fluent-looking garbage with no
+// error reported. Found by running a real Q5_0/Q8_0 dense checkpoint; G2's
+// Q4_K-only fixture could not see it. This gate locks the fix.
+// ---------------------------------------------------------------------------
+static bool test_gateG6_dense_rawcopy_sidecar(const std::string& gguf_path) {
+    std::printf("[Gate G6] Testing Raw-Copy (one-plane) Dense .moksha.bp Sidecar Parity...\n");
+
+    const int32_t prompt[5] = {1, 8, 14, 22, 31};
+    const moksha_sample_params_t sp = make_greedy_sp(7);
+    std::vector<float> logits_res(4200), logits_bp(4200);
+
+    moksha_config_t cfg{};
+    moksha_default_config(&cfg);
+    cfg.io_regime          = MOKSHA_IO_RESIDENT;
+    cfg.kv_mode            = MOKSHA_KV_FP16;
+    cfg.enable_speculative = false;
+    cfg.max_seq_len        = 128;
+    cfg.n_compute_threads  = 2;
+
+    moksha_context_t* c_res = nullptr;
+    if (moksha_open(gguf_path.c_str(), &cfg, &c_res) != MOKSHA_OK || !c_res) {
+        std::fprintf(stderr, "  [FAIL] G6 moksha_open(RESIDENT) failed: %s\n", moksha_last_error(nullptr));
+        return false;
+    }
+    (void)moksha_prefill(c_res, prompt, 5, logits_res.data());
+    const int32_t tok0 = moksha_sample(c_res, logits_res.data(), &sp, nullptr, 0);
+    (void)moksha_decode_step(c_res, tok0, logits_res.data());
+    moksha_close(c_res);
+
+    const std::string bp_path = temp_file_path("gateG6_rawcopy.moksha.bp");
+    bool any_two_plane = true;
+    if (!build_bitplane_sidecar(gguf_path.c_str(), bp_path.c_str(), true, &any_two_plane)) {
+        std::fprintf(stderr, "  [FAIL] G6 build_bitplane_sidecar failed\n");
+        return false;
+    }
+    // The whole point of this gate: the sidecar must be the raw-copy variant.
+    if (any_two_plane) {
+        std::fprintf(stderr, "  [FAIL] G6 fixture unexpectedly produced a two-plane sidecar; "
+                             "this gate would not exercise the raw-copy path\n");
+        std::remove(bp_path.c_str());
+        return false;
+    }
+
+    // Full raw-copy sidecar must be bit-identical to RESIDENT.
+    moksha_config_t cfg_bp = cfg;
+    cfg_bp.io_regime               = MOKSHA_IO_PAGED_ASYNC;
+    cfg_bp.expert_slot_fraction    = 0.25f;
+    cfg_bp.bitplane_sidecar_path   = bp_path.c_str();
+    cfg_bp.bitplane_tail_threshold = 0.0f;
+
+    moksha_context_t* c_bp = nullptr;
+    if (moksha_open(gguf_path.c_str(), &cfg_bp, &c_bp) != MOKSHA_OK || !c_bp) {
+        std::fprintf(stderr, "  [FAIL] G6 moksha_open(raw-copy .moksha.bp) failed: %s\n",
+                     moksha_last_error(nullptr));
+        std::remove(bp_path.c_str());
+        return false;
+    }
+    (void)moksha_prefill(c_bp, prompt, 5, logits_bp.data());
+    (void)moksha_decode_step(c_bp, tok0, logits_bp.data());
+    moksha_stats_t st{};
+    moksha_get_stats(c_bp, &st);
+    moksha_close(c_bp);
+    std::remove(bp_path.c_str());
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < logits_res.size(); ++i) {
+        const float e = std::fabs(logits_res[i] - logits_bp[i]);
+        if (e > max_err) max_err = e;
+    }
+    if (max_err > 0.0f) {
+        std::fprintf(stderr, "  [FAIL] G6 raw-copy sidecar drifted from RESIDENT (max_err=%.8f)\n", max_err);
+        return false;
+    }
+    std::printf("  [G6] raw-copy (one-plane) dense sidecar: logits bit-identical to RESIDENT "
+                "(max_err=%.1e, cold_bytes=%llu)\n",
+                static_cast<double>(max_err), static_cast<unsigned long long>(st.cold_bytes_read));
+    return true;
+}
+
 int main() {
     std::printf("=== MOKSHA GATE G: DENSE STREAMING, 1-EXTENT BITPLANES & RAM-SPINE SUITE ===\n");
 
@@ -758,6 +846,28 @@ int main() {
     ok &= test_gateG2_dense_bitplane_sidecar(dense_q4k_path);
     ok &= test_gateG3_ram_spine_zero_io_and_spec_parity(dense_q4k_path);
     ok &= test_gateG4_swa_gdn_speculative_ring_wrap();
+
+    // Gate G6 fixture: dense FFN in Q5_0, which the sidecar stores as a raw copy
+    // (only Q4_0/Q4_K get the two-plane split).
+    {
+        const std::string raw_path = temp_file_path("gateG6_dense6_q5_0.gguf");
+        SynthModelSpec rs{};
+        rs.arch           = "llama";
+        rs.n_vocab        = 4200;
+        rs.n_layers       = 6;
+        rs.d_model        = 256;
+        rs.n_heads        = 4;
+        rs.n_kv_heads     = 2;
+        rs.n_ff           = 512;
+        rs.n_experts      = 0;
+        rs.weight_type    = GgmlType::Q5_0;
+        if (!write_synthetic_model_gguf(raw_path.c_str(), rs)) {
+            std::fprintf(stderr, "[FAIL] Could not synthesize %s\n", raw_path.c_str());
+            return 1;
+        }
+        ok &= test_gateG6_dense_rawcopy_sidecar(raw_path);
+        std::remove(raw_path.c_str());
+    }
     ok &= test_gateG5_wave2_microkernels();
 
     std::remove(dense_q4k_path.c_str());
