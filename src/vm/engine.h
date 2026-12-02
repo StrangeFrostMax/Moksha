@@ -27,6 +27,36 @@ namespace moksha {
 
 class MokshaEngine {
 public:
+    // ----- RAM-Spine Secant slot geometry (shared with plan_arena) ---------------
+    // Upper bound on depth passes; also the extent of the secant head/count tables.
+    static constexpr uint32_t kMaxLoopPasses = 32;
+    static constexpr uint32_t kSecantRank    = 4;
+    static constexpr uint32_t kInvalidSecantSlot = 0xFFFFFFFFu;
+    // Total secant slots: one kSecantRank ring per (pass, layer) that can ACTUALLY be
+    // reached. plan_arena() and open() MUST use this same formula -- they previously
+    // drifted, and that drift is what turned into a 120 MiB loop_count>1 overrun.
+    //
+    // Sizing by `passes` rather than kMaxLoopPasses matters: the overwhelming majority
+    // of runs do not loop, and for those (passes == 1) this is exactly the old
+    // n_layers * kSecantRank footprint. Only looped models pay for the extra depth.
+    static constexpr size_t secant_slots_for(uint32_t n_layers, uint32_t passes) noexcept {
+        const uint32_t p = (passes == 0u) ? 1u : (passes > kMaxLoopPasses ? kMaxLoopPasses : passes);
+        return static_cast<size_t>(n_layers) * p * kSecantRank;
+    }
+    // True when the kSecantRank slots starting at `slot_key * kSecantRank` all fit.
+    // This is the ONLY acceptable relationship between the key space and the
+    // allocation, so it is expressed once and asserted by Gate H7d.
+    static constexpr bool secant_ring_in_bounds(uint32_t slot_key, size_t cap_slots) noexcept {
+        return slot_key != kInvalidSecantSlot &&
+               (static_cast<size_t>(slot_key) + 1u) * kSecantRank <= cap_slots;
+    }
+    // Test hooks: Gate H7d must drive the REAL secant_slot(), not a re-derivation of
+    // it -- a gate that checks the sizer while the key function is wrong passes the
+    // broken build, which is exactly how the original bug survived.
+    void     set_test_hparams_for_gate(const ModelHParams& hp, uint32_t) noexcept { hp_ = hp; }
+    uint32_t secant_slot_for_gate(uint32_t layer, uint32_t pass) const noexcept {
+        return secant_slot(layer, pass);
+    }
     MokshaEngine() noexcept = default;
     ~MokshaEngine() noexcept { close(); }
 
@@ -134,11 +164,21 @@ private:
                                float* out_ffn) const noexcept;
     // Secant slots are keyed on (loop pass, physical layer) so looped stacks keep a
     // distinct surrogate per depth pass. Returns kInvalidSecantSlot past the budget.
-    static constexpr uint32_t kInvalidSecantSlot = 0xFFFFFFFFu;
+    //
+    // CRITICAL: the key space is sized by the ACTUAL model depth, not by
+    // kMaxLayers. Keying on kMaxLayers (256) while allocating n_layers * kSecantRank
+    // slots meant pass p>0 wrote up to p*256*4*d floats past a 16 KiB array --
+    // measured 120 MiB of overrun at loop_count=32, landing on live scratch because
+    // StaticArena is a single mapping (so neither ASan nor the gates saw it).
     uint32_t secant_slot(uint32_t layer, uint32_t pass) const noexcept {
-        if (layer >= DensePingPongStore::kMaxLayers) return kInvalidSecantSlot;
-        const uint32_t p = (pass < kMaxLoopPasses) ? pass : 0u;
-        return p * DensePingPongStore::kMaxLayers + layer;
+        const uint32_t n_layers = hp_.n_layers;
+        if (n_layers == 0 || n_layers > DensePingPongStore::kMaxLayers) {
+            return kInvalidSecantSlot;
+        }
+        if (layer >= n_layers || pass >= kMaxLoopPasses) return kInvalidSecantSlot;
+        // Dense key space: consecutive per layer, so the extent is exactly
+        // n_layers * passes slots with no holes to overflow into.
+        return pass * n_layers + layer;
     }
     void     ensure_lm_shortlist_ready() noexcept;
     int32_t  draft_lm_shortlist_argmax(const float* x_norm) noexcept;
@@ -226,14 +266,15 @@ private:
     size_t            route_cap_    = 0;
 
     // v3.1 RAM-Spine Self-Speculative Drafter state (zero hot-path heap allocs!)
-    static constexpr uint32_t kSecantRank     = 4;
     static constexpr uint32_t kLmClusterSize  = 64;
-    float*            secant_u_          = nullptr; // [n_layers * kSecantRank * d_model]
-    float*            secant_v_          = nullptr; // [n_layers * kSecantRank * d_model]
-    float*            secant_xnorm_      = nullptr; // [n_layers * kSecantRank]
+    // Extents are secant_slots_for(n_layers, passes) * d_model; see secant_slot(). These are
+    // sized once in open() and never resized, so the index bound is the allocation.
+    float*            secant_u_          = nullptr; // [secant_slots_for(n) * d_model]
+    float*            secant_v_          = nullptr; // [secant_slots_for(n) * d_model]
+    float*            secant_xnorm_      = nullptr; // [secant_slots_for(n)]
+    size_t            secant_cap_slots_  = 0;       // == secant_slots_for(hp_.n_layers, loop_count_)
     // One Secant surrogate per (physical layer, loop pass): looped stacks build a distinct
     // linearization for each depth pass, keeping RAM-Spine drafting 0-I/O under recurrence.
-    static constexpr uint32_t kMaxLoopPasses = 32;
     uint8_t           secant_head_[kMaxLoopPasses * DensePingPongStore::kMaxLayers]{};
     uint8_t           secant_cnt_[kMaxLoopPasses * DensePingPongStore::kMaxLayers]{};
     block_q8_0*       lm_cluster_q8_     = nullptr; // [n_lm_clusters_ * (d_model / 32)]

@@ -439,29 +439,53 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     out_bindings->loop_span   = loop_span;
     out_bindings->loop_renorm = (loop_cfg != nullptr) && loop_cfg->loop_renorm;
 
-    if (loop_cfg && loop_cfg->loop_last_weight_name && loop_cfg->loop_last_weight_name[0]) {
-        out_bindings->loop_final_w_f32 =
-            bind_vec_f32(gguf, hp, kernels, loop_cfg->loop_last_weight_name, hp.d_model, arena);
-        if (!out_bindings->loop_final_w_f32) {
+    // A loop-scale tensor the caller explicitly named must exist with the right shape.
+    // Silently ignoring it would run loop_count passes with unmodified residuals while
+    // the user believes they enabled loop scaling -- a wrong answer, not a degraded one.
+    // The diagnostic distinguishes the two failure modes and states the expected size.
+    auto bind_loop_modifier = [&](const char* name, const char* which,
+                                  const float** out_ptr) -> bool {
+        const GgufTensorInfo* ti = gguf.find_tensor(name);
+        if (!ti || ti->byte_size == 0) {
             if (err_buf && err_cap) {
-                std::snprintf(err_buf, err_cap, "Loop modifier tensor '%s' missing or wrong shape",
-                              loop_cfg->loop_last_weight_name);
+                std::snprintf(err_buf, err_cap,
+                              "Loop %s modifier tensor '%s' not found in GGUF", which, name);
             }
             return false;
         }
+        const uint64_t elems = ti->ne[0] * ((ti->n_dims >= 2) ? ti->ne[1] : 1ULL);
+        if (elems < static_cast<uint64_t>(hp.d_model)) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap,
+                              "Loop %s modifier tensor '%s' has %llu elements, expected at least "
+                              "d_model=%u", which, name, static_cast<unsigned long long>(elems),
+                              hp.d_model);
+            }
+            return false;
+        }
+        *out_ptr = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+        if (!*out_ptr) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap,
+                              "Loop %s modifier tensor '%s' could not be bound (unsupported type "
+                              "or arena exhausted)", which, name);
+            }
+            return false;
+        }
+        return true;
+    };
 
+    if (loop_cfg && loop_cfg->loop_last_weight_name && loop_cfg->loop_last_weight_name[0]) {
+        if (!bind_loop_modifier(loop_cfg->loop_last_weight_name, "final",
+                                &out_bindings->loop_final_w_f32)) {
+            return false;
+        }
     }
     if (loop_cfg && loop_cfg->loop_mid_weight_name && loop_cfg->loop_mid_weight_name[0]) {
-        out_bindings->loop_mid_w_f32 =
-            bind_vec_f32(gguf, hp, kernels, loop_cfg->loop_mid_weight_name, hp.d_model, arena);
-        if (!out_bindings->loop_mid_w_f32) {
-            if (err_buf && err_cap) {
-                std::snprintf(err_buf, err_cap, "Loop modifier tensor '%s' missing or wrong shape",
-                              loop_cfg->loop_mid_weight_name);
-            }
+        if (!bind_loop_modifier(loop_cfg->loop_mid_weight_name, "mid",
+                                &out_bindings->loop_mid_w_f32)) {
             return false;
         }
-
     }
 
     // Layers [loop_span .. n_layers) run once, after the looped segment.
