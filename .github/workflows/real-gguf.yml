@@ -122,8 +122,50 @@ jobs:
             ./build/bin/moksha --model "${MOE_DEST}" --plan
           fi
 
-      - name: Run real-checkpoint regression harness
-        run: ./scripts/run_real_gguf_gates.sh --models-dir models-real
+      - name: Run real-checkpoint regression harness (per model, crash-diagnosable)
+        run: |
+          set -uo pipefail
+          # Run each checkpoint separately so a crash identifies its model, and
+          # surface captured output as a check-run annotation on failure. The raw
+          # job log is served from a storage host that some environments cannot
+          # read, so the annotation is the reliable diagnostic channel.
+          rc=0
+          failed_models=""
+          shopt -s nullglob
+          for f in models-real/*.gguf; do
+            base="$(basename "${f}")"
+            d="$(mktemp -d)"
+            mkdir -p "${d}/one"
+            ln -s "$(readlink -f "${f}")" "${d}/one/${base}"
+            echo "::group::[real-gguf] ${base}"
+            echo "[real-gguf] size: $(stat -c%s "${f}") B  free RAM: $(free -m | awk '/^Mem:/{print $7}') MiB"
+            ./scripts/run_real_gguf_gates.sh --models-dir "${d}/one" > "${d}/out.txt" 2>&1
+            code=$?
+            if [[ ${code} -eq 0 ]]; then
+              echo "[real-gguf] PASS ${base}"
+            else
+              echo "[real-gguf] FAIL rc=${code} ${base}"
+              tail -n 40 "${d}/out.txt" || true
+              rc=1
+              failed_models="${failed_models} ${base}(rc=${code})"
+            fi
+            echo "::endgroup::"
+            rm -rf "${d}"
+          done
+          if [[ ${rc} -ne 0 ]]; then
+            echo "::error title=Real-checkpoint harness failure::Failed:${failed_models} -- see the job log for the captured harness output; rc=139 is SIGSEGV, rc=137 is OOM-kill."
+            exit 1
+          fi
+          echo "[real-gguf] PASS: every real checkpoint cleared the harness"
+
+      - name: Runner memory and limits report
+        if: always()
+        run: |
+          free -m || true
+          nproc || true
+          ulimit -a || true
+          # Distinguish OOM (exit 137 / oom-kill) from a genuine segfault (139).
+          (dmesg 2>/dev/null | tail -n 20) || echo "[real-gguf] dmesg not readable"
 
       - name: Greedy decode is bit-reproducible on a real checkpoint
         run: |
