@@ -595,6 +595,89 @@ int main() {
                     "(%zu routed bytes)\n", r_cpu.size());
     }
 
+    // ------------------------------------------------------------------
+    // [K10] Expert FFN geometry contract (ne[] validated before dequant).
+    //
+    // dequantize_expert_into_mirror assumes gate/up are [n_ff][d_model] and down
+    // is [d_model][n_ff]. That assumption used to be unvalidated: a transposing
+    // arch would have silently produced garbage. ExpertIndex::init now checks
+    // rows=ne[1]/cols=ne[0] (and the implied byte length) for every slice and
+    // rejects the checkpoint. This block proves the contract holds on a correct
+    // fixture and that both a transposed and a ragged tensor are refused.
+    // ------------------------------------------------------------------
+    {
+        const std::string kpath = moksha::test::temp_file_path("moksha_gateK_geometry.gguf");
+        moksha::test::SynthModelSpec kspec{};
+        kspec.arch           = "qwen3moe";
+        kspec.n_layers       = 2;
+        kspec.d_model        = 128;
+        kspec.n_heads        = 4;
+        kspec.n_kv_heads     = 2;
+        kspec.n_ff           = 256;
+        kspec.n_ff_exp       = 192;   // deliberately != d_model so a transpose is detectable
+        kspec.n_experts      = 4;
+        kspec.n_experts_used = 2;
+        kspec.weight_type    = moksha::GgmlType::Q4_K;
+        kspec.expert_type    = moksha::GgmlType::Q4_0;
+        CHECK(moksha::test::write_synthetic_model_gguf(kpath.c_str(), kspec), "write K10 GGUF failed");
+
+        moksha::GgufReader rd;
+        CHECK(rd.open(kpath.c_str(), true, false), "open K10 GGUF failed");
+        moksha::ModelHParams khp{};
+        CHECK(moksha::parse_model_hparams(rd, &khp), "parse K10 hparams failed");
+        CHECK(khp.is_moe(), "K10 fixture is not MoE");
+
+        // (a) Correct geometry is accepted, and the convention is the one the
+        //     dequantizer assumes: up is [n_ff][d_model] => rows=n_ff, cols=d_model;
+        //     down is [d_model][n_ff] => rows=d_model, cols=n_ff.
+        {
+            moksha::StaticArena res;
+            CHECK(res.init(256u << 20), "K10 arena init failed");
+            moksha::ExpertIndex idx;
+            CHECK(idx.init(rd, khp, res), "K10 correct-geometry fixture was rejected");
+            const moksha::ExpertEntry& e = idx.entry(0, 0);
+            CHECK(e.slices[1].rows == khp.n_ff_exp && e.slices[1].cols == khp.d_model,
+                  "K10: up is not [n_ff][d_model]");
+            CHECK(e.slices[2].rows == khp.d_model && e.slices[2].cols == khp.n_ff_exp,
+                  "K10: down is not [d_model][n_ff]");
+            std::printf("  [K10] geometry contract holds: up=[%u][%u] down=[%u][%u] (n_ff=%u d_model=%u)\n",
+                        e.slices[1].rows, e.slices[1].cols, e.slices[2].rows, e.slices[2].cols,
+                        khp.n_ff_exp, khp.d_model);
+        }
+
+        // (b) A transposed expert tensor must be refused, not silently misread.
+        {
+            moksha::test::SynthModelSpec tspec = kspec;
+            tspec.transpose_expert_tensors = true;   // up/down emitted as [d_model][n_ff]
+            const std::string tpath = moksha::test::temp_file_path("moksha_gateK_transposed.gguf");
+            CHECK(moksha::test::write_synthetic_model_gguf(tpath.c_str(), tspec),
+                  "write K10 transposed GGUF failed");
+            moksha::GgufReader trd;
+            CHECK(trd.open(tpath.c_str(), true, false), "open K10 transposed GGUF failed");
+            moksha::ModelHParams thp{};
+            CHECK(moksha::parse_model_hparams(trd, &thp), "parse K10 transposed hparams failed");
+            moksha::StaticArena tres;
+            CHECK(tres.init(256u << 20), "K10 transposed arena init failed");
+            moksha::ExpertIndex tidx;
+            const bool accepted = tidx.init(trd, thp, tres);
+            CHECK(!accepted, "K10: a transposed expert tensor was accepted");
+            std::printf("  [K10] transposed expert tensor refused by the geometry contract\n");
+        }
+
+        // (c) A ragged (geometry/byte-length disagreeing) tensor must be refused.
+        //     Emulate by lying about n_ff_exp in the hparams the index is built with.
+        {
+            moksha::ModelHParams rhp = khp;
+            rhp.n_ff_exp = khp.n_ff_exp * 2;   // declares geometry the bytes cannot satisfy
+            moksha::StaticArena rres;
+            CHECK(rres.init(256u << 20), "K10 ragged arena init failed");
+            moksha::ExpertIndex ridx;
+            const bool accepted = ridx.init(rd, rhp, rres);
+            CHECK(!accepted, "K10: a ragged expert tensor was accepted");
+            std::printf("  [K10] ragged expert tensor refused by the geometry contract\n");
+        }
+    }
+
     std::printf("=== ALL GATE K VULKAN-EXPERT-AFFINITY TESTS PASSED ===\n");
     std::printf("NOTE: the device dispatch is MOKSHA_TODO_VULKAN_EXPERT -- see "
                 "docs/VULKAN_EXPERT_AFFINITY_TODO.md\n");

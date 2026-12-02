@@ -88,9 +88,14 @@ and the lease is about to drop, so the copy needs no second disk read and cannot
       fully mirrored or not mirrored at all, never half-filled.
 - [x] **`Gate K9`** proves the mirror is bit-identical to an independent `dequant_row` of the same
       GGUF, and catches a mis-strided read (verified by injecting a one-row shift).
-- [ ] Still open: validate the row/col convention against `ne[0]`/`ne[1]` per arch — the current
-      code assumes `[n_ff][d_model]` for gate/up and `[d_model][n_ff]` for down, which matches every
-      supported family but would silently produce garbage for a transposing arch.
+- [x] **Geometry contract validated against `ne[]` (Gate K10).** `ExpertSlice` now carries
+      `rows`/`cols` taken from the real tensor metadata (`rows = ne[1]`, `cols = ne[0]`), and
+      `ExpertIndex::init()` rejects any slice whose `rows`/`cols` or implied byte length disagree
+      with the assumed `[n_ff][d_model]` (gate/up) / `[d_model][n_ff]` (down) convention. A
+      transposing or ragged arch now fails at load instead of silently producing garbage.
+      Verified on a real MoE checkpoint (`ffn_gate_exps`/`ffn_up_exps` = `ne=[768,2048,2]`,
+      `ffn_down_exps` = `ne=[2048,768,2]`, i.e. exactly this convention), and Gate K10 proves the
+      guard has teeth: with the check disabled, the transposed fixture is accepted and K10 fails.
 
 ### 3.2 Give the mirror a descriptor (blocks all device work — still open)
 

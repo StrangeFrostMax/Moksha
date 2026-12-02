@@ -397,6 +397,10 @@ struct SynthModelSpec {
     uint32_t    n_null_experts     = 0;
     float       router_prob_thresh = 0.0f;
     float       router_top_p       = 0.0f;
+    // Test-only fault injection: emit ffn_up_exps / ffn_down_exps with ne[] swapped
+    // (a transposing arch). Used by Gate K10 to prove the geometry contract rejects it.
+    bool        transpose_expert_tensors = false;
+
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
     GgmlType    weight_type        = GgmlType::Q4_K;
@@ -627,11 +631,17 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             }
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.n_ff_exp * s.d_model, 0x8000ULL + l, 0.08f);
-            b.add_tensor_3d_experts(tname, s.d_model, s.n_ff_exp, s.n_experts, s.expert_type, w.data());
+            b.add_tensor_3d_experts(tname,
+                                    s.transpose_expert_tensors ? s.n_ff_exp : s.d_model,
+                                    s.transpose_expert_tensors ? s.d_model : s.n_ff_exp,
+                                    s.n_experts, s.expert_type, w.data());
 
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down_exps.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.d_model * s.n_ff_exp, 0x9000ULL + l, 0.08f);
-            b.add_tensor_3d_experts(tname, s.n_ff_exp, s.d_model, s.n_experts, s.expert_type, w.data());
+            b.add_tensor_3d_experts(tname,
+                                    s.transpose_expert_tensors ? s.d_model : s.n_ff_exp,
+                                    s.transpose_expert_tensors ? s.n_ff_exp : s.d_model,
+                                    s.n_experts, s.expert_type, w.data());
         } else {
             if (!s.relu2_ffn) {
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.weight", l);
