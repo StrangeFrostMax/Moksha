@@ -15,7 +15,7 @@
 #   ./scripts/run_real_gguf_gates.sh --download smollm2 --models-dir ./models
 #   ./scripts/run_real_gguf_gates.sh --download phi-mini-moe --models-dir ./models
 #
-# Presets: smollm2 | qwen2.5-0.5b | phi-mini-moe | tinyllama
+# Presets: smollm2 | qwen2.5-0.5b | phi-mini-moe
 #   ./scripts/run_real_gguf_gates.sh --selftest
 # ============================================================================
 set -euo pipefail
@@ -156,13 +156,9 @@ if [[ -n "${DOWNLOAD_PRESET}" ]]; then
             URL="https://huggingface.co/gabriellarson/Phi-mini-MoE-instruct-GGUF/resolve/main/Phi-mini-MoE-instruct-Q4_K_M.gguf"
             DEST="${MODELS_DIR}/Phi-mini-MoE-instruct-Q4_K_M.gguf"
             ;;
-        tinyllama)
-            URL="https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
-            DEST="${MODELS_DIR}/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
-            ;;
         *)
             echo "[moksha-gates] Unknown --download preset '${DOWNLOAD_PRESET}'" >&2
-            echo "  known presets: smollm2 | qwen2.5-0.5b | phi-mini-moe | tinyllama" >&2
+            echo "  known presets: smollm2 | qwen2.5-0.5b | phi-mini-moe" >&2
             exit 1
             ;;
     esac
