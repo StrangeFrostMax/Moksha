@@ -118,7 +118,8 @@ struct ModelBindings {
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const KernelTable& kernels, bool build_ard_track_c,
                             StaticArena& arena, ModelBindings* out_bindings,
-                            char* err_buf, size_t err_cap) noexcept;
+                            char* err_buf, size_t err_cap,
+                            const bool* stream_dense_ffn = nullptr) noexcept;
 
 } // namespace moksha
 

@@ -275,6 +275,41 @@ MOKSHA_KV_AVX2 float avx2_dot_roto4(const block_q8_0* q_q8, const BlockRoto4* k_
     return total;
 }
 
+MOKSHA_KV_AVX2 float avx2_dot_turbo4(const block_q8_0* q_q8, const uint8_t* k_t4, uint32_t nb) noexcept {
+    uint16_t sig_h = 0;
+    std::memcpy(&sig_h, k_t4, sizeof(uint16_t));
+    const float sigma = fp16_to_fp32(sig_h) * kLloydMax4_S8Scale;
+    const uint8_t* nibbles = k_t4 + sizeof(uint16_t);
+
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kLloydMax4_S8));
+    const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    float total = 0.0f;
+
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float dq     = fp16_to_fp32(q_q8[b].d);
+        const __m128i q16  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nibbles + b * 16));
+        const __m128i qlo  = _mm_and_si128(q16, _mm_set1_epi8(0x0F));
+        const __m128i qhi  = _mm_and_si128(_mm_srli_epi16(q16, 4), _mm_set1_epi8(0x0F));
+        const __m256i idx  = _mm256_set_m128i(qhi, qlo);
+
+        const __m256i k_s8 = _mm256_shuffle_epi8(lut256, idx);
+        const __m256i q_s8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_q8[b].qs));
+
+        const __m256i ak   = _mm256_abs_epi8(k_s8);
+        const __m256i sq   = _mm256_sign_epi8(q_s8, k_s8);
+        const __m256i p32  = _mm256_madd_epi16(_mm256_maddubs_epi16(ak, sq), ones16);
+
+        __m128i hi = _mm256_extracti128_si256(p32, 1);
+        __m128i lo = _mm256_castsi256_si128(p32);
+        __m128i s  = _mm_add_epi32(lo, hi);
+        s          = _mm_hadd_epi32(s, s);
+        s          = _mm_hadd_epi32(s, s);
+        total += dq * static_cast<float>(_mm_cvtsi128_si32(s));
+    }
+    return total * sigma;
+}
+
 MOKSHA_KV_AVX2 float avx2_dot_roto3(const block_q8_0* q_q8, const BlockRoto3* k_r3, uint32_t nb) noexcept {
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kLloydMax3_S8));
     const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
@@ -421,6 +456,7 @@ size_t kv_vec_bytes(moksha_kv_mode_t mode, uint32_t head_dim) noexcept {
     }
     switch (mode) {
         case MOKSHA_KV_ROTO4:  return (head_dim / 32) * sizeof(BlockRoto4);
+        case MOKSHA_KV_TURBO4: return sizeof(uint16_t) + (head_dim / 2);
         case MOKSHA_KV_ROTO3:  return (head_dim / 32) * sizeof(BlockRoto3);
         case MOKSHA_KV_TURBO3: return sizeof(float) + (head_dim * 3) / 8 + sizeof(uint16_t) + (head_dim / 8);
         default:               return static_cast<size_t>(head_dim) * sizeof(uint16_t);
@@ -472,6 +508,27 @@ void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
         auto* out = static_cast<uint16_t*>(dst);
         for (uint32_t i = 0; i < head_dim; ++i) out[i] = fp32_to_fp16(r_vec[i]);
+        return;
+    }
+
+    if (mode == MOKSHA_KV_TURBO4) {
+        auto* bytes = static_cast<uint8_t*>(dst);
+        float sq    = 0.0f;
+        for (uint32_t i = 0; i < head_dim; ++i) sq += r_vec[i] * r_vec[i];
+        const uint16_t sig_h = fp32_to_fp16(std::sqrt(sq / static_cast<float>(head_dim)));
+        std::memcpy(bytes, &sig_h, sizeof(uint16_t));
+        const float r_sig  = fp16_to_fp32(sig_h);
+        const float inv_s  = (r_sig > 1e-12f) ? (1.0f / r_sig) : 0.0f;
+        uint8_t* nibbles   = bytes + sizeof(uint16_t);
+        for (uint32_t b = 0; b < head_dim / 32; ++b) {
+            const float* rb = r_vec + b * 32;
+            uint8_t* nb_out = nibbles + b * 16;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t i0 = quant_lloyd4(rb[j] * inv_s);
+                const uint8_t i1 = quant_lloyd4(rb[j + 16] * inv_s);
+                nb_out[j]        = static_cast<uint8_t>(i0 | (i1 << 4));
+            }
+        }
         return;
     }
 
@@ -559,6 +616,23 @@ void decode_rotated_kv(moksha_kv_mode_t mode, const void* src, uint32_t head_dim
         return;
     }
 
+    if (mode == MOKSHA_KV_TURBO4) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        uint16_t sig_h    = 0;
+        std::memcpy(&sig_h, bytes, sizeof(uint16_t));
+        const float s          = fp16_to_fp32(sig_h);
+        const uint8_t* nibbles = bytes + sizeof(uint16_t);
+        for (uint32_t b = 0; b < head_dim / 32; ++b) {
+            const uint8_t* nb = nibbles + b * 16;
+            float* dst        = r_out + b * 32;
+            for (int j = 0; j < 16; ++j) {
+                dst[j]      = s * kLloydMax4_F32[nb[j] & 0x0F];
+                dst[j + 16] = s * kLloydMax4_F32[nb[j] >> 4];
+            }
+        }
+        return;
+    }
+
     if (mode == MOKSHA_KV_ROTO4) {
         const auto* in = static_cast<const BlockRoto4*>(src);
         for (uint32_t b = 0; b < head_dim / 32; ++b) {
@@ -616,6 +690,9 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
     if (detect_cpu_features().has_avx2) {
         if (q_rot_q8 && mode == MOKSHA_KV_ROTO4) {
             return avx2_dot_roto4(q_rot_q8, static_cast<const BlockRoto4*>(k_compressed), head_dim / 32);
+        }
+        if (q_rot_q8 && mode == MOKSHA_KV_TURBO4) {
+            return avx2_dot_turbo4(q_rot_q8, static_cast<const uint8_t*>(k_compressed), head_dim / 32);
         }
         if (q_rot_q8 && mode == MOKSHA_KV_ROTO3) {
             return avx2_dot_roto3(q_rot_q8, static_cast<const BlockRoto3*>(k_compressed), head_dim / 32);

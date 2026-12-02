@@ -16,9 +16,9 @@ void print_usage(const char* prog) {
         "  --threads <N>         Compute threads (0 = auto physical P+E cores)\n"
         "  --io-threads <N>      Async disk I/O worker threads (default: 2)\n"
         "  --ram-mb <MB>         Hard static arena budget in MiB (0 = auto)\n"
-        "  --kv <mode>           KV mode: fp16 | roto4 | roto3 | turbo3 (default: roto4)\n"
-        "  --regime <mode>       MoE I/O regime: auto | resident | paged (default: auto)\n"
-        "  --slot-frac <0..1>    Fraction of experts kept in P-arena (default: 0 = auto)\n"
+        "  --kv <mode>           KV mode: fp16 | roto4 | turbo4 | roto3 | turbo3 (default: roto4)\n"
+        "  --regime <mode>       MoE/Dense I/O regime: auto | resident | paged (default: auto)\n"
+        "  --slot-frac <0..1>    Fraction of experts / Dense FFN layers in RAM (default: 0 = auto)\n"
         "  --routing-beta <f>    PSR LogicalCache L cache-bias bonus (default: 0.0 = exact)\n"
         "  --ard <mode>          ARD v0.2: off | exact | cert | gate | ucb (default: exact)\n"
         "  --ard-eps <float>     ARD omission tolerance (default: 0.015)\n"
@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(m, "roto4"))  cfg.kv_mode = MOKSHA_KV_ROTO4;
             else if (!std::strcmp(m, "roto3"))  cfg.kv_mode = MOKSHA_KV_ROTO3;
             else if (!std::strcmp(m, "turbo3")) cfg.kv_mode = MOKSHA_KV_TURBO3;
+            else if (!std::strcmp(m, "turbo4")) cfg.kv_mode = MOKSHA_KV_TURBO4;
             else {
                 std::fprintf(stderr, "[moksha] Unknown --kv mode: %s\n", m);
                 return 1;

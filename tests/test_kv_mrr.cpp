@@ -1,11 +1,14 @@
+#include "include/moksha.h"
 #include "src/core/arena.h"
 #include "src/core/threadpool.h"
 #include "src/kernels/dispatch.h"
 #include "src/kv/kv_cache.h"
 #include "src/kv/turbo_roto_kv.h"
+#include "tests/synthetic_gguf.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #define CHECK(cond, msg)                                                                           \
@@ -168,12 +171,13 @@ int main() {
         return true;
     };
 
-    std::vector<float> ref_fp16, out_r4, out_r3, out_t3;
-    size_t b_fp16 = 0, b_r4 = 0, b_r3 = 0, b_t3 = 0;
-    double mrr_fp16 = 0.0, mrr_r4 = 0.0, mrr_r3 = 0.0, mrr_t3 = 0.0;
+    std::vector<float> ref_fp16, out_r4, out_t4, out_r3, out_t3;
+    size_t b_fp16 = 0, b_r4 = 0, b_t4 = 0, b_r3 = 0, b_t3 = 0;
+    double mrr_fp16 = 0.0, mrr_r4 = 0.0, mrr_t4 = 0.0, mrr_r3 = 0.0, mrr_t3 = 0.0;
 
     CHECK(eval_mode(MOKSHA_KV_FP16,   ref_fp16, &b_fp16, &mrr_fp16), "FP16 eval");
     CHECK(eval_mode(MOKSHA_KV_ROTO4,  out_r4,   &b_r4,   &mrr_r4),   "ROTO4 eval");
+    CHECK(eval_mode(MOKSHA_KV_TURBO4, out_t4,   &b_t4,   &mrr_t4),   "TURBO4 eval");
     CHECK(eval_mode(MOKSHA_KV_ROTO3,  out_r3,   &b_r3,   &mrr_r3),   "ROTO3 eval");
     CHECK(eval_mode(MOKSHA_KV_TURBO3, out_t3,   &b_t3,   &mrr_t3),   "TURBO3 eval");
 
@@ -188,21 +192,103 @@ int main() {
     };
 
     const float cos_r4 = global_cos(out_r4);
+    const float cos_t4 = global_cos(out_t4);
     const float cos_r3 = global_cos(out_r3);
     const float cos_t3 = global_cos(out_t3);
 
     std::printf("  [KV] FP16   : %6zu B (1.00x) | Needle MRR = %.4f\n", b_fp16, mrr_fp16);
     std::printf("  [KV] ROTO4  : %6zu B (%.2fx) | Needle MRR = %.4f | cos_vs_fp16 = %.6f\n",
                 b_r4, double(b_fp16) / double(b_r4), mrr_r4, cos_r4);
+    std::printf("  [KV] TURBO4 : %6zu B (%.2fx) | Needle MRR = %.4f | cos_vs_fp16 = %.6f (Per-Head Sigma + 4b Lloyd-Max)\n",
+                b_t4, double(b_fp16) / double(b_t4), mrr_t4, cos_t4);
     std::printf("  [KV] ROTO3  : %6zu B (%.2fx) | Needle MRR = %.4f | cos_vs_fp16 = %.6f\n",
                 b_r3, double(b_fp16) / double(b_r3), mrr_r3, cos_r3);
     std::printf("  [KV] TURBO3 : %6zu B (%.2fx) | Needle MRR = %.4f | cos_vs_fp16 = %.6f\n",
                 b_t3, double(b_fp16) / double(b_t3), mrr_t3, cos_t3);
 
     // Note: Max (1960) 3-bit Gaussian Lloyd-Max theoretical ceiling is sqrt(1 - 0.03454) = 0.98258!
+    CHECK(b_t4 < b_r4, "TURBO4 must consume strictly fewer bytes than symmetric ROTO4");
     CHECK(mrr_r4 >= 0.99 && cos_r4 > 0.99f,  "ROTO4 Needle MRR / cosine below threshold");
+    CHECK(mrr_t4 >= 0.99 && cos_t4 > 0.982f, "TURBO4 Needle MRR / cosine below threshold");
     CHECK(mrr_r3 >= 0.99 && cos_r3 > 0.980f, "ROTO3 Needle MRR / cosine below 3-bit theoretical bound");
     CHECK(mrr_t3 >= 0.99 && cos_t3 > 0.980f, "TURBO3 Needle MRR / cosine below 3-bit theoretical bound");
+
+    // 3. End-to-End Dense Ping-Pong Streaming (32B Unaligned GGUF!) + TURBO4 KV Gate B Parity!
+    {
+        const std::string dense_path = moksha::test::temp_file_path("moksha_dense_unaligned32.gguf");
+        moksha::test::SynthModelSpec dspec{};
+        dspec.arch              = "qwen3";
+        dspec.n_layers          = 8;
+        dspec.d_model           = 256;
+        dspec.n_heads           = 4;
+        dspec.n_kv_heads        = 2;
+        dspec.head_dim_override = 64;
+        dspec.n_ff              = 768;
+        dspec.n_experts         = 0; // Pure Dense LLM!
+        dspec.include_qk_norm   = true;
+        dspec.include_mtp       = true;
+        dspec.weight_type       = moksha::GgmlType::Q4_K;
+        dspec.file_alignment    = 32; // Exercise 32B unaligned community GGUF envelope + lead_pad!
+        CHECK(moksha::test::write_synthetic_model_gguf(dense_path.c_str(), dspec),
+              "write unaligned 32B Dense GGUF failed");
+
+        const int32_t prompt[8] = {1, 14, 29, 43, 58, 72, 86, 101};
+        auto run_dense = [&](moksha_io_regime_t reg, float frac, moksha_kv_mode_t kvm,
+                             std::vector<float>& out_lgt, moksha_stats_t* out_st) -> bool {
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime            = reg;
+            cfg.expert_slot_fraction = frac;
+            cfg.kv_mode              = kvm;
+            cfg.max_seq_len          = 512;
+
+            moksha_context_t* ctx = nullptr;
+            if (moksha_open(dense_path.c_str(), &cfg, &ctx) != MOKSHA_OK) return false;
+            out_lgt.resize(moksha_vocab_size(ctx));
+            if (moksha_prefill(ctx, prompt, 8, out_lgt.data()) != MOKSHA_OK) {
+                moksha_close(ctx);
+                return false;
+            }
+            moksha_sample_params_t sp;
+            moksha_default_sample_params(&sp);
+            sp.temperature = 0.0f;
+            int32_t accepted[8];
+            int32_t cur = moksha_sample(ctx, out_lgt.data(), &sp, nullptr, 0);
+            for (int step = 0; step < 4; ++step) {
+                const int32_t n_acc = moksha_decode_speculative(ctx, cur, &sp, accepted, 8);
+                if (n_acc <= 0) { moksha_close(ctx); return false; }
+                cur = accepted[n_acc - 1];
+            }
+            if (moksha_decode_step(ctx, cur, out_lgt.data()) != MOKSHA_OK) {
+                moksha_close(ctx);
+                return false;
+            }
+            moksha_get_stats(ctx, out_st);
+            moksha_close(ctx);
+            return true;
+        };
+
+        std::vector<float> lgt_reg, lgt_pp25, lgt_pp0;
+        moksha_stats_t st_reg{}, st_pp25{}, st_pp0{};
+        CHECK(run_dense(MOKSHA_IO_PAGED_ASYNC, 1.0f,   MOKSHA_KV_TURBO4, lgt_reg,  &st_reg),  "Dense regular arena");
+        CHECK(run_dense(MOKSHA_IO_PAGED_ASYNC, 0.25f,  MOKSHA_KV_TURBO4, lgt_pp25, &st_pp25), "Dense Ping-Pong 25%");
+        CHECK(run_dense(MOKSHA_IO_PAGED_ASYNC, 0.005f, MOKSHA_KV_TURBO4, lgt_pp0,  &st_pp0),  "Dense Ping-Pong 0%");
+
+        CHECK(std::memcmp(lgt_reg.data(), lgt_pp25.data(), lgt_reg.size() * sizeof(float)) == 0,
+              "Dense Ping-Pong (25% pinned) vs Regular must have 0-BYTE LOGIT DIFF!");
+        CHECK(std::memcmp(lgt_reg.data(), lgt_pp0.data(), lgt_reg.size() * sizeof(float)) == 0,
+              "Dense Ping-Pong (0% pinned) vs Regular must have 0-BYTE LOGIT DIFF!");
+        CHECK(st_pp25.arena_bytes_used < st_reg.arena_bytes_used &&
+              st_pp0.arena_bytes_used  < st_pp25.arena_bytes_used &&
+              st_pp0.cold_bytes_read   > 0,
+              "Dense Ping-Pong must strictly reduce StaticArena RAM footprint and stream cold FFN bytes!");
+
+        std::printf("  [PASS] Dense Ping-Pong (32B unaligned GGUF + TURBO4): Regular=%llu KB -> 25%%=%llu KB -> 0%%=%llu KB | 0-BYTE LOGIT DIFF!\n",
+                    static_cast<unsigned long long>(st_reg.arena_bytes_used / 1024),
+                    static_cast<unsigned long long>(st_pp25.arena_bytes_used / 1024),
+                    static_cast<unsigned long long>(st_pp0.arena_bytes_used / 1024));
+        (void)std::remove(dense_path.c_str());
+    }
 
     pool.shutdown();
     std::printf("=== ALL KV COMPRESSION FIDELITY & NEEDLE MRR GATES PASSED ===\n");

@@ -1,18 +1,447 @@
 #include "include/moksha.h"
 #include "src/core/topology.h"
 #include "src/kernels/dispatch.h"
+#include "src/kv/kv_cache.h"
 #include "src/pal/pal.h"
 #include "tests/synthetic_gguf.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+namespace {
+
+const char* kv_name(moksha_kv_mode_t m) noexcept {
+    switch (m) {
+        case MOKSHA_KV_FP16:   return "FP16  ";
+        case MOKSHA_KV_ROTO4:  return "ROTO4 ";
+        case MOKSHA_KV_TURBO4: return "TURBO4";
+        case MOKSHA_KV_ROTO3:  return "ROTO3 ";
+        case MOKSHA_KV_TURBO3: return "TURBO3";
+        default:               return "UNKN  ";
+    }
+}
+
+float cosine_sim(const std::vector<float>& a, const std::vector<float>& b) noexcept {
+    if (a.size() != b.size() || a.empty()) return 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return static_cast<float>(dot / (std::sqrt(na * nb) + 1e-12));
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) noexcept {
+    if (a.size() != b.size() || a.empty()) return 999.0f;
+    float mx = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+uint32_t probe_max_ctx_under_budget(const char* path, float slot_frac, moksha_kv_mode_t kvm,
+                                    uint64_t budget_bytes) noexcept {
+    uint32_t best = 0;
+    for (uint32_t ctx = 512; ctx <= 131072; ctx *= 2) {
+        moksha_config_t cfg;
+        moksha_default_config(&cfg);
+        cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+        cfg.expert_slot_fraction = slot_frac;
+        cfg.kv_mode              = kvm;
+        cfg.max_seq_len          = ctx;
+        cfg.ram_budget_bytes     = budget_bytes;
+
+        moksha_context_t* mctx = nullptr;
+        if (moksha_open(path, &cfg, &mctx) == MOKSHA_OK) {
+            best = ctx;
+            moksha_close(mctx);
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
+int run_eval_matrix() {
+    std::printf("\n========================================================================================\n");
+    std::printf("  MOKSHA EMPIRICAL EVALUATION: DENSE & MOE x (REGULAR vs STREAMED) x (KV OPTIMIZATIONS)\n");
+    std::printf("========================================================================================\n");
+
+    const std::string dense_path = moksha::test::temp_file_path("moksha_eval_dense.gguf");
+    const std::string moe_path   = moksha::test::temp_file_path("moksha_eval_moe.gguf");
+
+    // ------------------------------------------------------------------------
+    // 1. Synthesize Live Dense Model (Qwen3 GQA geometry: 12 layers, d=512, d_head=128, n_ff=1536)
+    // ------------------------------------------------------------------------
+    moksha::test::SynthModelSpec dspec{};
+    dspec.arch              = "qwen3";
+    dspec.n_layers          = 12;
+    dspec.d_model           = 512;
+    dspec.n_heads           = 4;
+    dspec.n_kv_heads        = 2;
+    dspec.head_dim_override = 128;
+    dspec.n_ff              = 1536;
+    dspec.n_experts         = 0;
+    dspec.include_qk_norm   = true;
+    dspec.weight_type       = moksha::GgmlType::Q4_K;
+    if (!moksha::test::write_synthetic_model_gguf(dense_path.c_str(), dspec)) {
+        std::fprintf(stderr, "Failed to write Dense eval GGUF\n");
+        return 1;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Synthesize Live MoE Model (Qwen3-MoE geometry: 8 layers, 16 experts Top-2, d=512, d_head=128)
+    // ------------------------------------------------------------------------
+    moksha::test::SynthModelSpec mspec{};
+    mspec.arch              = "qwen3moe";
+    mspec.n_layers          = 8;
+    mspec.d_model           = 512;
+    mspec.n_heads           = 4;
+    mspec.n_kv_heads        = 2;
+    mspec.head_dim_override = 128;
+    mspec.n_ff              = 1024;
+    mspec.n_ff_exp          = 768;
+    mspec.n_experts         = 16;
+    mspec.n_experts_used    = 2;
+    mspec.n_shared_experts  = 1;
+    mspec.include_qk_norm   = true;
+    mspec.weight_type       = moksha::GgmlType::Q4_K;
+    mspec.expert_type       = moksha::GgmlType::Q4_0;
+    if (!moksha::test::write_synthetic_model_gguf(moe_path.c_str(), mspec)) {
+        std::fprintf(stderr, "Failed to write MoE eval GGUF\n");
+        (void)std::remove(dense_path.c_str());
+        return 1;
+    }
+
+    moksha::pal::FileHandle fh_d{}, fh_m{};
+    (void)moksha::pal::file_open(dense_path.c_str(), false, false, &fh_d);
+    (void)moksha::pal::file_open(moe_path.c_str(), false, false, &fh_m);
+    const double dense_gguf_mb = double(fh_d.file_size) / (1024.0 * 1024.0);
+    const double moe_gguf_mb   = double(fh_m.file_size) / (1024.0 * 1024.0);
+    moksha::pal::file_close(&fh_d);
+    moksha::pal::file_close(&fh_m);
+
+    std::printf("\n--- [A] LIVE DENSE MODEL (12L Qwen3 GQA, d=512, d_head=128, Q4_K, GGUF=%.2f MiB, ctx=16384) ---\n",
+                dense_gguf_mb);
+    std::printf("  %-24s | %-6s | %10s | %10s | %9s | %10s | %9s | %8s\n",
+                "Weight Loading Mode", "KV", "Arena Used", "Cold Read", "Hit/Miss", "MaxErr/R4", "Cos/FP16", "Decode");
+    std::printf("  -------------------------+--------+------------+------------+-----------+------------+-----------+---------\n");
+
+    const int32_t prompt[16] = {1, 15, 29, 43, 57, 71, 85, 99, 113, 127, 141, 155, 169, 183, 197, 211};
+    std::vector<float> dense_ref_fp16;
+    std::vector<float> dense_ref_by_kv[5];
+    uint64_t reg_fp16_arena = 0;
+
+    struct WeightCfg {
+        const char* label;
+        float       frac;
+    };
+    const WeightCfg w_cfgs[] = {
+        {"Regular (100% Resident)", 1.00f},
+        {"Ping-Pong (50% Pinned) ", 0.50f},
+        {"Ping-Pong (25% Pinned) ", 0.25f},
+        {"Ping-Pong ( 0% Pure 2S)", 0.005f}
+    };
+    const moksha_kv_mode_t kv_modes[] = {
+        MOKSHA_KV_FP16, MOKSHA_KV_ROTO4, MOKSHA_KV_TURBO4, MOKSHA_KV_ROTO3, MOKSHA_KV_TURBO3
+    };
+
+    for (const auto& wc : w_cfgs) {
+        for (moksha_kv_mode_t kvm : kv_modes) {
+            // Print full KV sweep on Regular & 25%-Pinned, and key endpoints (FP16/ROTO4/TURBO4) on 50%/0%
+            if ((wc.frac == 0.50f || wc.frac == 0.005f) &&
+                (kvm == MOKSHA_KV_ROTO3 || kvm == MOKSHA_KV_TURBO3)) {
+                continue;
+            }
+
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+            cfg.expert_slot_fraction = wc.frac;
+            cfg.kv_mode              = kvm;
+            cfg.max_seq_len          = 16384;
+
+            moksha_context_t* ctx = nullptr;
+            if (moksha_open(dense_path.c_str(), &cfg, &ctx) != MOKSHA_OK) {
+                std::fprintf(stderr, "moksha_open failed on dense config\n");
+                return 1;
+            }
+            std::vector<float> lgt(moksha_vocab_size(ctx));
+            (void)moksha_prefill(ctx, prompt, 16, lgt.data());
+            for (int s = 0; s < 8; ++s) {
+                (void)moksha_decode_step(ctx, 25 + s * 7, lgt.data());
+            }
+            moksha_stats_t st{};
+            moksha_get_stats(ctx, &st);
+            moksha_close(ctx);
+
+            if (wc.frac == 1.00f) {
+                dense_ref_by_kv[static_cast<int>(kvm)] = lgt;
+                if (kvm == MOKSHA_KV_FP16) {
+                    dense_ref_fp16 = lgt;
+                    reg_fp16_arena = st.arena_bytes_used;
+                }
+            }
+
+            const float err_same_kv = max_abs_diff(lgt, dense_ref_by_kv[static_cast<int>(kvm)]);
+            const float cos_fp16    = cosine_sim(lgt, dense_ref_fp16);
+            const double tps        = 1000.0 * double(st.decode_tokens) / (st.decode_ms + 1e-9);
+            char hm[32];
+            std::snprintf(hm, sizeof(hm), "%llu/%llu",
+                          static_cast<unsigned long long>(st.physical_slot_hits),
+                          static_cast<unsigned long long>(st.physical_slot_misses));
+
+            std::printf("  %-24s | %-6s | %7.2f MB | %7.2f MB | %9s | %10.2e | %9.6f | %5.1f t/s\n",
+                        wc.label, kv_name(kvm),
+                        double(st.arena_bytes_used) / (1024.0 * 1024.0),
+                        double(st.cold_bytes_read) / (1024.0 * 1024.0),
+                        hm, err_same_kv, cos_fp16, tps);
+        }
+    }
+
+    // Live Dense Context-Length Expansion under Tight RAM Budget!
+    // Set hard budget = 80% of Regular+FP16@16K so Regular+FP16@16K OOMs!
+    const uint64_t tight_dense_budget = (reg_fp16_arena * 82) / 100;
+    std::printf("\n  [Live Dense Tight-RAM Context-Length Test @ Hard Cap = %.2f MiB]:\n",
+                double(tight_dense_budget) / (1024.0 * 1024.0));
+    std::printf("    * Regular Dense (100%%) + FP16   -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 1.00f, MOKSHA_KV_FP16, tight_dense_budget));
+    std::printf("    * Regular Dense (100%%) + ROTO4  -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 1.00f, MOKSHA_KV_ROTO4, tight_dense_budget));
+    std::printf("    * Regular Dense (100%%) + TURBO4 -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 1.00f, MOKSHA_KV_TURBO4, tight_dense_budget));
+    std::printf("    * Ping-Pong (25%% Pin)  + FP16   -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 0.25f, MOKSHA_KV_FP16, tight_dense_budget));
+    std::printf("    * Ping-Pong (25%% Pin)  + ROTO4  -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 0.25f, MOKSHA_KV_ROTO4, tight_dense_budget));
+    std::printf("    * Ping-Pong (25%% Pin)  + TURBO4 -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 0.25f, MOKSHA_KV_TURBO4, tight_dense_budget));
+    std::printf("    * Ping-Pong ( 0%% Pin)  + TURBO4 -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(dense_path.c_str(), 0.005f, MOKSHA_KV_TURBO4, tight_dense_budget));
+
+    // ------------------------------------------------------------------------
+    // 3. Live Sparse MoE Model Evaluation (8L x 16E Top-2, GGUF, ctx=16384)
+    // ------------------------------------------------------------------------
+    std::printf("\n--- [B] LIVE SPARSE MOE MODEL (8L x 16E Top-2, d=512, d_head=128, GGUF=%.2f MiB, ctx=16384) ---\n",
+                moe_gguf_mb);
+    std::printf("  %-24s | %-6s | %10s | %10s | %9s | %10s | %9s | %8s\n",
+                "MoE Residency Mode", "KV", "Arena Used", "Cold Read", "Hit/Miss", "MaxErr/KV", "Cos/FP16", "Decode");
+    std::printf("  -------------------------+--------+------------+------------+-----------+------------+-----------+---------\n");
+
+    std::vector<float> moe_ref_fp16;
+    std::vector<float> moe_ref_by_kv[5];
+    uint64_t moe_reg_fp16_arena = 0;
+
+    const WeightCfg m_cfgs[] = {
+        {"Regular (100% Experts) ", 1.00f},
+        {"Paged   ( 25% Experts) ", 0.25f}
+    };
+
+    for (const auto& mc : m_cfgs) {
+        for (moksha_kv_mode_t kvm : kv_modes) {
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+            cfg.expert_slot_fraction = mc.frac;
+            cfg.kv_mode              = kvm;
+            cfg.max_seq_len          = 16384;
+
+            moksha_context_t* ctx = nullptr;
+            if (moksha_open(moe_path.c_str(), &cfg, &ctx) != MOKSHA_OK) {
+                std::fprintf(stderr, "moksha_open failed on MoE config\n");
+                return 1;
+            }
+            std::vector<float> lgt(moksha_vocab_size(ctx));
+            (void)moksha_prefill(ctx, prompt, 16, lgt.data());
+            for (int s = 0; s < 8; ++s) {
+                (void)moksha_decode_step(ctx, 25 + s * 7, lgt.data());
+            }
+            moksha_stats_t st{};
+            moksha_get_stats(ctx, &st);
+            moksha_close(ctx);
+
+            if (mc.frac == 1.00f) {
+                moe_ref_by_kv[static_cast<int>(kvm)] = lgt;
+                if (kvm == MOKSHA_KV_FP16) {
+                    moe_ref_fp16       = lgt;
+                    moe_reg_fp16_arena = st.arena_bytes_used;
+                }
+            }
+
+            const float err_same_kv = max_abs_diff(lgt, moe_ref_by_kv[static_cast<int>(kvm)]);
+            const float cos_fp16    = cosine_sim(lgt, moe_ref_fp16);
+            const double tps        = 1000.0 * double(st.decode_tokens) / (st.decode_ms + 1e-9);
+            char hm[32];
+            std::snprintf(hm, sizeof(hm), "%llu/%llu",
+                          static_cast<unsigned long long>(st.physical_slot_hits),
+                          static_cast<unsigned long long>(st.physical_slot_misses));
+
+            std::printf("  %-24s | %-6s | %7.2f MB | %7.2f MB | %9s | %10.2e | %9.6f | %5.1f t/s\n",
+                        mc.label, kv_name(kvm),
+                        double(st.arena_bytes_used) / (1024.0 * 1024.0),
+                        double(st.cold_bytes_read) / (1024.0 * 1024.0),
+                        hm, err_same_kv, cos_fp16, tps);
+        }
+    }
+
+    const uint64_t tight_moe_budget = (moe_reg_fp16_arena * 68) / 100;
+    std::printf("\n  [Live MoE Tight-RAM Context-Length Test @ Hard Cap = %.2f MiB]:\n",
+                double(tight_moe_budget) / (1024.0 * 1024.0));
+    std::printf("    * Regular MoE (100%%) + FP16   -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(moe_path.c_str(), 1.00f, MOKSHA_KV_FP16, tight_moe_budget));
+    std::printf("    * Paged MoE   ( 25%%) + FP16   -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(moe_path.c_str(), 0.25f, MOKSHA_KV_FP16, tight_moe_budget));
+    std::printf("    * Paged MoE   ( 25%%) + ROTO4  -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(moe_path.c_str(), 0.25f, MOKSHA_KV_ROTO4, tight_moe_budget));
+    std::printf("    * Paged MoE   ( 25%%) + TURBO4 -> max_seq_len = %6u tokens\n",
+                probe_max_ctx_under_budget(moe_path.c_str(), 0.25f, MOKSHA_KV_TURBO4, tight_moe_budget));
+
+    // ------------------------------------------------------------------------
+    // 4. Exact Production-Scale KvCache::estimate_arena_bytes + Weight Tables!
+    // ------------------------------------------------------------------------
+    std::printf("\n--- [C] PRODUCTION-SCALE MEMORY & MAX-CONTEXT PROJECTIONS (KvCache::estimate_arena_bytes) ---\n");
+    {
+        // Qwen3-8B / Llama-3.1-8B Dense Q4_K_M: 32L, d=4096, n_ff=14336, GQA 32/8, d_head=128
+        // Non-FFN backbone (emb + lm_head + attn) ~ 1.68 GiB; 32 Dense FFN layers ~ 3.15 GiB (98.4 MiB/layer)
+        moksha::ModelHParams hp8{};
+        hp8.n_layers   = 32;
+        hp8.d_model    = 4096;
+        hp8.n_heads    = 32;
+        hp8.n_kv_heads = 8;
+        hp8.head_dim   = 128;
+        hp8.n_ff       = 14336;
+        const double fixed_8b_gib  = 1.68;
+        const double ffn_8b_gib    = 3.15;
+        const double slot2_8b_gib  = 2.0 * (3.15 / 32.0);
+
+        std::printf("\n  [1] 8B Dense Q4_K_M (32L, GQA 8x128, Total Weights = 4.83 GiB: 1.68 GiB Attn/Emb + 3.15 GiB FFN):\n");
+        std::printf("      %-26s | %9s | %9s | %9s | %9s | %14s\n",
+                    "Configuration", "ctx=4K", "ctx=32K", "ctx=64K", "ctx=128K", "Max Ctx in 6GB");
+        std::printf("      ---------------------------+-----------+-----------+-----------+-----------+----------------\n");
+
+        struct PRow { const char* name; double w_gib; moksha_kv_mode_t kv; };
+        const PRow rows8[] = {
+            {"Regular + FP16 KV",          fixed_8b_gib + ffn_8b_gib,                  MOKSHA_KV_FP16},
+            {"Regular + ROTO4 KV",         fixed_8b_gib + ffn_8b_gib,                  MOKSHA_KV_ROTO4},
+            {"Regular + TURBO4 KV",        fixed_8b_gib + ffn_8b_gib,                  MOKSHA_KV_TURBO4},
+            {"Ping-Pong (25% Pin) + FP16", fixed_8b_gib + 0.25 * ffn_8b_gib + slot2_8b_gib, MOKSHA_KV_FP16},
+            {"Ping-Pong (25% Pin) + ROTO4",fixed_8b_gib + 0.25 * ffn_8b_gib + slot2_8b_gib, MOKSHA_KV_ROTO4},
+            {"Ping-Pong (25% Pin) + TURBO4",fixed_8b_gib+ 0.25 * ffn_8b_gib + slot2_8b_gib, MOKSHA_KV_TURBO4},
+            {"Ping-Pong ( 0% Pin) + TURBO4",fixed_8b_gib+ slot2_8b_gib,                     MOKSHA_KV_TURBO4},
+        };
+        for (const auto& r : rows8) {
+            auto tot_gib = [&](uint32_t c) {
+                const double kv_g = double(moksha::KvCache::estimate_arena_bytes(hp8, c, r.kv)) / double(1ULL << 30);
+                return r.w_gib + kv_g + 0.12; // +120 MiB scratch
+            };
+            uint32_t max_c = 0;
+            for (uint32_t c = 1024; c <= 524288; c *= 2) {
+                if (tot_gib(c) <= 6.0) max_c = c;
+            }
+            std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %9uK tok\n",
+                        r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), max_c / 1024);
+        }
+
+        // Qwen3-14B Dense Q4_K_M: 40L, d=5120, n_ff=17408, GQA 40/8, d_head=128
+        moksha::ModelHParams hp14{};
+        hp14.n_layers   = 40;
+        hp14.d_model    = 5120;
+        hp14.n_heads    = 40;
+        hp14.n_kv_heads = 8;
+        hp14.head_dim   = 128;
+        hp14.n_ff       = 17408;
+        const double fixed_14b_gib = 2.45;
+        const double ffn_14b_gib   = 6.15;
+        const double slot2_14b_gib = 2.0 * (6.15 / 40.0);
+
+        std::printf("\n  [2] 14B Dense Q4_K_M (40L, GQA 8x128, Total Weights = 8.60 GiB: 2.45 GiB Attn/Emb + 6.15 GiB FFN):\n");
+        std::printf("      %-26s | %9s | %9s | %9s | %9s | %14s\n",
+                    "Configuration", "ctx=4K", "ctx=32K", "ctx=64K", "ctx=128K", "Max Ctx in 8GB");
+        std::printf("      ---------------------------+-----------+-----------+-----------+-----------+----------------\n");
+        const PRow rows14[] = {
+            {"Regular + FP16 KV",           fixed_14b_gib + ffn_14b_gib,                       MOKSHA_KV_FP16},
+            {"Regular + TURBO4 KV",         fixed_14b_gib + ffn_14b_gib,                       MOKSHA_KV_TURBO4},
+            {"Ping-Pong (25% Pin) + FP16",  fixed_14b_gib + 0.25 * ffn_14b_gib + slot2_14b_gib,MOKSHA_KV_FP16},
+            {"Ping-Pong (25% Pin) + ROTO4", fixed_14b_gib + 0.25 * ffn_14b_gib + slot2_14b_gib,MOKSHA_KV_ROTO4},
+            {"Ping-Pong (25% Pin) + TURBO4",fixed_14b_gib + 0.25 * ffn_14b_gib + slot2_14b_gib,MOKSHA_KV_TURBO4},
+            {"Ping-Pong ( 0% Pin) + TURBO4",fixed_14b_gib + slot2_14b_gib,                     MOKSHA_KV_TURBO4},
+        };
+        for (const auto& r : rows14) {
+            auto tot_gib = [&](uint32_t c) {
+                const double kv_g = double(moksha::KvCache::estimate_arena_bytes(hp14, c, r.kv)) / double(1ULL << 30);
+                return r.w_gib + kv_g + 0.15;
+            };
+            uint32_t max_c = 0;
+            for (uint32_t c = 1024; c <= 524288; c *= 2) {
+                if (tot_gib(c) <= 8.0) max_c = c;
+            }
+            if (max_c == 0) {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %14s\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), "OOM (>8 GB)");
+            } else {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %9uK tok\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), max_c / 1024);
+            }
+        }
+
+        // Qwen3-30B-A3B MoE Q4_K: 48L, 128E Top-8, GQA 32/4, d_head=128 (Weights ~ 16.8 GiB: 1.5 GiB Trunk + 15.3 GiB Experts)
+        moksha::ModelHParams hp30{};
+        hp30.n_layers   = 48;
+        hp30.d_model    = 2048;
+        hp30.n_heads    = 32;
+        hp30.n_kv_heads = 4;
+        hp30.head_dim   = 128;
+        const double fixed_30b_gib = 1.50;
+        const double exp_30b_gib   = 15.30;
+
+        std::printf("\n  [3] 30B-A3B MoE Q4_K (48L x 128E Top-8, GQA 4x128, Total = 16.80 GiB: 1.50 GiB Trunk + 15.30 GiB Exp):\n");
+        std::printf("      %-26s | %9s | %9s | %9s | %9s | %14s\n",
+                    "Configuration", "ctx=4K", "ctx=32K", "ctx=64K", "ctx=128K", "Max Ctx in 10GB");
+        std::printf("      ---------------------------+-----------+-----------+-----------+-----------+----------------\n");
+        const PRow rows30[] = {
+            {"Regular MoE (100%) + FP16",   fixed_30b_gib + exp_30b_gib,        MOKSHA_KV_FP16},
+            {"Paged MoE (25% Exp) + FP16",  fixed_30b_gib + 0.25 * exp_30b_gib, MOKSHA_KV_FP16},
+            {"Paged MoE (25% Exp) + ROTO4", fixed_30b_gib + 0.25 * exp_30b_gib, MOKSHA_KV_ROTO4},
+            {"Paged MoE (25% Exp) + TURBO4",fixed_30b_gib + 0.25 * exp_30b_gib, MOKSHA_KV_TURBO4},
+            {"Paged MoE (25% Exp) + TURBO3",fixed_30b_gib + 0.25 * exp_30b_gib, MOKSHA_KV_TURBO3},
+        };
+        for (const auto& r : rows30) {
+            auto tot_gib = [&](uint32_t c) {
+                const double kv_g = double(moksha::KvCache::estimate_arena_bytes(hp30, c, r.kv)) / double(1ULL << 30);
+                return r.w_gib + kv_g + 0.20;
+            };
+            uint32_t max_c = 0;
+            for (uint32_t c = 1024; c <= 524288; c *= 2) {
+                if (tot_gib(c) <= 10.0) max_c = c;
+            }
+            if (max_c == 0) {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %14s\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), "OOM (>10 GB)");
+            } else {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %9uK tok\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), max_c / 1024);
+            }
+        }
+    }
+
+    (void)std::remove(dense_path.c_str());
+    (void)std::remove(moe_path.c_str());
+    return 0;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
     const char* emit_path  = nullptr;
     bool use_synthetic     = false;
+    bool eval_matrix       = false;
     uint32_t prompt_len    = 32;
     uint32_t gen_len       = 32;
 
@@ -23,11 +452,17 @@ int main(int argc, char** argv) {
             emit_path = argv[++i];
         } else if (!std::strcmp(argv[i], "--synthetic")) {
             use_synthetic = true;
+        } else if (!std::strcmp(argv[i], "--eval-matrix")) {
+            eval_matrix = true;
         } else if (!std::strcmp(argv[i], "--pp") && i + 1 < argc) {
             prompt_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(argv[i], "--tg") && i + 1 < argc) {
             gen_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
+    }
+
+    if (eval_matrix) {
+        return run_eval_matrix();
     }
 
     if (emit_path) {
@@ -53,7 +488,6 @@ int main(int argc, char** argv) {
     std::printf("  ISA     : AVX2=%d FMA3=%d F16C=%d BMI2=%d AVX_VNNI(VEX256)=%d | Kernel=%s\n",
                 cpu.has_avx2, cpu.has_fma3, cpu.has_f16c, cpu.has_bmi2, cpu.has_avx_vnni, kt.backend_name);
 
-    // 1. Microkernel Q4_K / IQ4_NL GEMV Bandwidth Benchmark
     {
         constexpr size_t K = 2048;
         constexpr size_t M = 512;
@@ -66,7 +500,6 @@ int main(int argc, char** argv) {
         std::vector<moksha::block_q8_K> xq(K / 256);
         kt.quantize_q8_K(xf.data(), xq.data(), K, nullptr, nullptr);
 
-        // Warmup
         for (int w = 0; w < 10; ++w) {
             kt.gemv_rows(moksha::GgmlType::Q4_K, wq.data(), xf.data(), xq.data(), nullptr, yf.data(), M, K, 0ULL, false);
         }
@@ -75,7 +508,7 @@ int main(int argc, char** argv) {
         for (int it = 0; it < kIters; ++it) {
             kt.gemv_rows(moksha::GgmlType::Q4_K, wq.data(), xf.data(), xq.data(), nullptr, yf.data(), M, K, 0ULL, false);
         }
-        const double sec = double(moksha::pal::monotonic_ns() - t0) * 1e-9;
+        const double sec  = double(moksha::pal::monotonic_ns() - t0) * 1e-9;
         const double gbps = (double(M * rb) * double(kIters)) / (sec * 1e9);
         const double gops = (2.0 * double(M * K) * double(kIters)) / (sec * 1e9);
         std::printf("  Q4_K GEMV (1 thread): %.2f GB/s effective weight BW | %.2f GFLOP/s\n", gbps, gops);
@@ -102,7 +535,7 @@ int main(int argc, char** argv) {
         moksha_default_config(&cfg);
         cfg.io_regime            = reg;
         cfg.expert_slot_fraction = (reg == MOKSHA_IO_PAGED_ASYNC) ? 0.35f : 1.0f;
-        cfg.kv_mode              = MOKSHA_KV_ROTO4;
+        cfg.kv_mode              = MOKSHA_KV_TURBO4;
 
         moksha_context_t* ctx = nullptr;
         if (moksha_open(model_path, &cfg, &ctx) != MOKSHA_OK) {

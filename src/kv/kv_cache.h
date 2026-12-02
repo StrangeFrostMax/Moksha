@@ -42,7 +42,7 @@ public:
 
     uint32_t            seq_len() const noexcept { return cur_pos_; }
     uint32_t            max_seq_len() const noexcept { return max_seq_len_; }
-    moksha_kv_mode_t    mode() const noexcept { return k_mode_; }
+    moksha_kv_mode_t    mode() const noexcept { return requested_mode_; }
     size_t              footprint_bytes() const noexcept { return kv_bytes_total_; }
     const KvFetchIndex& fetch_index() const noexcept { return fetch_idx_; }
 
@@ -101,6 +101,7 @@ private:
     }
 
     ModelHParams     hp_{};
+    moksha_kv_mode_t requested_mode_    = MOKSHA_KV_ROTO4;
     moksha_kv_mode_t k_mode_            = MOKSHA_KV_ROTO4;
     moksha_kv_mode_t v_mode_            = MOKSHA_KV_ROTO4;
     bool             use_exact_islands_ = false;

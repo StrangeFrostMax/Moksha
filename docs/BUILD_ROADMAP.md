@@ -77,6 +77,7 @@ Moksha/
     ├── test_gateD_phase2_tasks.cpp  # SPIR-V 1.3 UMA, Adaptive Bitplane P0/P1, Sub-Linear KVFetch & CI Gates
     ├── test_gateE_prism_qwen35.cpp  # PrismML Bonsai 1-bit/2-bit/ternary, Hadamard v2, Qwen 3.5 & NextN MTP
     ├── test_gateF_hardening.cpp     # Security, RFC 8439 AEAD, >64-panel ARD, odd-dim KV & adversarial gates
+    ├── test_gateG_dense_streaming.cpp # Unified Dense Ping-Pong, Split-Plane, RAM-Spine & L-Spine gates (v3.1)
     └── test_kv_mrr.cpp              # SWA ring + MRR INT4 demotion + KVFetch verbatim recall test
 ```
 
@@ -116,3 +117,13 @@ Moksha/
 - Implement `src/kernels/vulkan/` dynamic loader (`dlopen`/`LoadLibrary`, zero build-time Vulkan SDK requirement) + pre-assembled SPIR-V 1.3 subgroup compute GEMM (`vk_spirv_gemm.h`) + `VK_EXT_external_memory_host` zero-copy binding over `StaticArena` + empirical `COPE` CPU-vs-iGPU crossover calibration.
 - Implement `tools/moksha_pack.cpp` `.moksha.bp` 2-bit MSB + 2-bit LSB sidecar transcoder (supporting both 3-matrix SwiGLU and 2-matrix gate-less `ReLU²` MoEs) + adaptive cold-tail Plane-0 streaming and on-demand Plane-1 LSB upgrade (`bitplane_tail_threshold`).
 - Implement sub-linear 64-bit POPCNT `KVFetch` sparse long-context recall (`kv_sparse_top_m`), multi-platform GitHub Actions CI matrix (`.github/workflows/ci.yml`), and `scripts/run_real_gguf_gates.sh`.
+
+### Phase 6 — PrismML Bonsai Ultra-Low-Bit, Qwen 3.5 / `NextN` & Security Hardening (`Gates E & F` — Completed)
+- Implement all 5 PrismML Bonsai formats (`Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`, `PTQ1_0`), online block-FWHT Hadamard v2 (`tied_output`, `gdn_v_grouped`), Qwen 3.5 MoE + `NextN` MTP verification (`test_gateE_prism_qwen35`).
+- Harden GGUF / `.moksha.bp` bounds & weight-sensitive `quant_hash`, upgrade Drafter Refresh v3.1 to **RFC 8439 ChaCha20-Poly1305 AEAD** with `mlock` per-shard ephemeral DEKs + volatile crypto-shredding, expand `ArdPanelMask` beyond 64 panels (`kMaxArdPanels = 320`), add multi-resolution exact-FP16 sink/local KV tiers, and pass full `-fsanitize=address,undefined` CI (`test_gateF_hardening`).
+
+### Phase 7 — Unified Information-Proportional Dense & MoE Execution (`DENSE_STREAMING_SPEC.md` v3.1 — Next)
+- Implement `DensePingPongStore` (`4096B` `O_DIRECT`/`IoRing` unaligned GGUF envelope, mixed `GgmlType types[3]`, hybrid-safe stream ordinals, Cross-Step Keep-Busy prefetching, and `16 GB` **Split-Plane `Plane-0` Residency**).
+- Implement Unified Zero-I/O `RAM-Spine` Speculation: Dense Damped `(Q_l, P_l)` Online Secant Subspace (`r = 16`, Good-Broyden collinear guard + Tikhonov shrinkage + Pythagorean norm rescaling) with `B <= 16` Compute-Bubble Token-Tree verification, and MoE `INV-2`-compliant `LogicalCache L`-Spine drafting with `SpecFit` `B = 1..6` EWMA batch control.
+- Implement Two-Stage `LM_head` (`4,096`-token deterministic draft shortlist $S_t$ + verify-time L1-tiled GEMM & exact $\ell_1$ `Plane-0` interval pruning) and soft-aged (`>> 1` / 32 steps) post-prefill `PhysicalStore P` specialization.
+- Extend `moksha-pack` with `--dense-panels [--permute-ffn]` (segregated `[All P0]`/`[All P1]` extents, Panel-0 super-weight quarantine, round-robin balanced spherical $k$-means, pre-baked FWHT-256 `u8` ARD sketches, Two-Stage Cross-Layer Lookahead screening, and INT8 `block_q8_K::bsums` `+1.5`-midpoint kernels) and verify **`test_gateG_dense_streaming`**.

@@ -55,10 +55,10 @@ int main() {
             CHECK(fg2 != nullptr, "r+b g2");
             (void)std::fseek(fg2, static_cast<long>(r1.tensors()[0].abs_offset), SEEK_SET);
             uint32_t w = 0;
-            (void)std::fread(&w, sizeof(w), 1, fg2);
+            CHECK(std::fread(&w, sizeof(w), 1, fg2) == 1, "fread g2");
             w ^= 0xA5A55A5Au;
             (void)std::fseek(fg2, static_cast<long>(r1.tensors()[0].abs_offset), SEEK_SET);
-            (void)std::fwrite(&w, sizeof(w), 1, fg2);
+            CHECK(std::fwrite(&w, sizeof(w), 1, fg2) == 1, "fwrite g2");
             std::fclose(fg2);
         }
 
@@ -104,10 +104,10 @@ int main() {
             CHECK(fbp != nullptr, "r+b bp1");
             (void)std::fseek(fbp, sizeof(moksha::BitplaneFileHeader) + 4, SEEK_SET);
             uint8_t b = 0;
-            (void)std::fread(&b, 1, 1, fbp);
+            CHECK(std::fread(&b, 1, 1, fbp) == 1, "fread bp1");
             b ^= 0x7Fu;
             (void)std::fseek(fbp, -1, SEEK_CUR);
-            (void)std::fwrite(&b, 1, 1, fbp);
+            CHECK(std::fwrite(&b, 1, 1, fbp) == 1, "fwrite bp1");
             std::fclose(fbp);
         }
         CHECK(moksha_open(g1.c_str(), &cfg, &bad_ctx) != MOKSHA_OK,
@@ -158,10 +158,10 @@ int main() {
             CHECK(fe != nullptr, "r+b shard_000000.enc");
             (void)std::fseek(fe, -8, SEEK_END); // Flip bit in Poly1305 tag / ciphertext tail
             uint8_t b = 0;
-            (void)std::fread(&b, 1, 1, fe);
+            CHECK(std::fread(&b, 1, 1, fe) == 1, "fread enc");
             b ^= 0x01u;
             (void)std::fseek(fe, -1, SEEK_CUR);
-            (void)std::fwrite(&b, 1, 1, fe);
+            CHECK(std::fwrite(&b, 1, 1, fe) == 1, "fwrite enc");
             std::fclose(fe);
         }
         CHECK(!moksha::DrafterCapture::read_and_decrypt_segment(log_dir.c_str(), 0, 0, &meta),
@@ -173,10 +173,10 @@ int main() {
             CHECK(fe != nullptr, "r+b restore shard_000000.enc");
             (void)std::fseek(fe, -8, SEEK_END);
             uint8_t b = 0;
-            (void)std::fread(&b, 1, 1, fe);
+            CHECK(std::fread(&b, 1, 1, fe) == 1, "fread enc restore");
             b ^= 0x01u;
             (void)std::fseek(fe, -1, SEEK_CUR);
-            (void)std::fwrite(&b, 1, 1, fe);
+            CHECK(std::fwrite(&b, 1, 1, fe) == 1, "fwrite enc restore");
             std::fclose(fe);
         }
         CHECK(moksha::DrafterCapture::read_and_decrypt_segment(log_dir.c_str(), 0, 0, &meta),

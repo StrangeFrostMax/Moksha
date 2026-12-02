@@ -12,6 +12,7 @@
 #include "src/kernels/dispatch.h"
 #include "src/kernels/vulkan/vk_loader.h"
 #include "src/kv/kv_cache.h"
+#include "src/moe/dense_pingpong_store.h"
 #include "src/moe/expert_index.h"
 #include "src/moe/logical_cache.h"
 #include "src/moe/moe_exec.h"
@@ -131,10 +132,11 @@ private:
     ThreadPool        pool_;
     ModelBindings     bindings_{};
 
-    ExpertIndex       expert_idx_;
-    LogicalCache      logical_cache_;
-    PhysicalStore     physical_store_;
-    MoeWorkspace      moe_ws_{};
+    ExpertIndex        expert_idx_;
+    LogicalCache       logical_cache_;
+    PhysicalStore      physical_store_;
+    DensePingPongStore dense_store_;
+    MoeWorkspace       moe_ws_{};
 
     KvCache           kv_;
     ArdController     ard_;

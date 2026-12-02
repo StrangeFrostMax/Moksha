@@ -209,7 +209,7 @@ public:
         }
 
         uint64_t written_rel = 0;
-        std::vector<uint8_t> pad(static_cast<size_t>(alignment), 0);
+        std::vector<uint8_t> pad(static_cast<size_t>(alignment > 4096 ? alignment : 4096), 0);
         for (size_t i = 0; i < tensors_.size(); ++i) {
             if (rel_offs[i] > written_rel) {
                 const size_t gap = static_cast<size_t>(rel_offs[i] - written_rel);
@@ -401,6 +401,7 @@ struct SynthModelSpec {
     bool        include_mtp        = false;
     GgmlType    weight_type        = GgmlType::Q4_K;
     GgmlType    expert_type        = GgmlType::Q4_0;
+    uint64_t    file_alignment     = 4096;
 };
 
 inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s) {
@@ -652,7 +653,7 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         }
     }
 
-    return b.write_to_file(path, 4096);
+    return b.write_to_file(path, s.file_alignment ? s.file_alignment : 4096);
 }
 
 } // namespace moksha::test

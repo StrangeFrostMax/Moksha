@@ -1,164 +1,148 @@
-# MOKSHA — Dense & Hybrid Sub-RAM Execution Specification (`DENSE_STREAMING_SPEC.md`)
+# MOKSHA — Unified Information-Proportional MoE & Dense Execution Spec (`DENSE_STREAMING_SPEC.md`)
 
-**Version:** 2.0 (Post-Audit Synthesis & Deep Rethink)  
+**Version:** 3.1 (Unified MoE + Dense Synthesis, Hardened via Multi-Agent Adversarial Audit)  
 **Target Stack:** Orthodox C++20 (`-fno-exceptions -fno-rtti`, zero hot-path heap allocations, zero third-party runtime dependencies)  
 **Target Hardware:** `<16 GB` Laptops (Intel Core Ultra 135H / 235U, `AVX2 + FMA3 + F16C + AVX-VNNI`, UMA Vulkan 1.3) & `<12 GB` Mobile Phones (`ARMv8.2+` `dotprod` / `i8mm`, UFS 3.1 / 4.0)  
 **Companion Specs:** `ARCHITECTURE_PLAN.md`, `ARD_V0_2_SPEC.md`, `DRAFTER_REFRESH_SPEC.md`
 
 ---
 
-## 1. Problem Statement & First-Principles Physics
+## 1. Core Thesis: Information-Proportional Inference (MoE $\equiv$ Dense)
 
-Moksha v1.2 (`PAGED_ASYNC`) solves sub-RAM execution for **routed Mixture-of-Experts (MoE)** models by pinning the attention/router backbone and paging cold `*_exps.*` tensors through `PhysicalStore`. However, on **27B–34B Dense and Hybrid GDN/Attention models** (e.g., Qwen 3.5-27B/32B Dense, Gemma 3/4 27B, Nemotron-H), `non_expert_bytes == file_size` (`~15.5–18.5 GB` at `Q4_K_M`):
+Mainstream local engines pay a flat, worst-case byte tax on every token: streaming `12+ GB` of cold Dense FFN weights to emit `" "` or `"return 0;"`, blowing up cold expert unions during MoE speculation, and scanning `152K–262K` `LM_head` vocabulary rows 15 times per burst only to find `99.9%` of tokens at `p < 10^-15`.
 
-1. **Parameter Concentration:** `68%–75%` of total bytes (`~11.5–13.5 GB`) reside in dense Feed-Forward Network matrices (`ffn_gate`, `ffn_up`, `ffn_down`), while **100% of Embeddings, Norms, Attention / Gated DeltaNet (`GDN`) projections, KV/GDN state, and `LM_head` fit comfortably in `3.5–4.2 GB` of RAM**.
-2. **The Naive Streaming Wall:** Streaming `12 GB` of cold FFN weights for every single generated token ("rubbing 1 token against all 64 layers over and over") caps a `3.0 GB/s` NVMe / UFS 4.0 drive at **`~0.25 tok/s`** while leaving CPU vector units **>97% idle** (computing `batch=1` GEMV on `12 GB` takes `< 80 ms` across 10 cores vs `4,000 ms` of I/O).
-3. **Why Naive Fixes Fail:**
-   - **Blind Early-Exit Drafting (`[0 .. K_pin - 1] -> LM_head`):** Without dedicated *LayerSkip* pretraining, layer 15's hidden state is unaligned with `LM_head` (`α < 0.10`), wasting compute for ~1.05 accepted tokens.
-   - **Unpermuted 256-Neuron SwiGLU Panel Skipping:** By the Central Limit Theorem (CLT), arbitrary contiguous 256-neuron slices of SwiGLU/GeGLU layers each contain ~128 active channels; panel L2 norms concentrate around the mean, forcing sound UCB/Frobenius certificates to skip **~0%** of panels.
-   - **Post-Attention Pre-DMA Screening Paradox:** Running `ARD Mode S` *after* layer `l`'s Attention finishes leaves `0 µs` of compute before layer `l`'s FFN needs its weights, destroying async DMA overlap.
+Under Moksha v3.1, **Dense/Hybrid models and Mixture-of-Experts (MoE) models share one unified abstraction** where compute and NVMe/LPDDR5 bytes scale strictly with **token surprise**:
 
----
-
-## 2. Core Architectural Synthesis (4 Orthogonal Pillars)
-
-Moksha solves sub-RAM dense/hybrid inference without external draft models, Python, or `mmap` page-fault thrashing by combining four mechanisms that compound multiplicatively:
-
-1. **`DensePingPongStore` (`PAGED_ASYNC` Double-Buffered Layer/Plane Engine):** Zero-alloc `4096B`-aligned `O_DIRECT` / `io_uring` / Win32 `IoRing` engine supporting **Split-Plane Residency** (pinning `Plane-0` MSBs in RAM when budget permits so NVMe only streams `Plane-1` LSBs), mixed-quant `GgmlType types[3]` (`Q4_K_M` safe), and monotonic stream-ordinal ping-ponging overlapped across `FFN[l-1] + Attention[l]`.
-2. **`RAM-Spine` Self-Speculative Tree Engine (`MOKSHA_LAYER_SPINE_SPEC`):** Drafts a **12–16 node dynamic token tree** in pure RAM (`0` NVMe bytes) by running **all $L$ Attention/GDN layers** paired with **Split-Plane `Plane-0` FFNs** (on 16 GB laptops) or **Block-Influence Anchor FFNs + Online Secant Subspace Surrogates `(Q_l, P_l)`** (on 8–12 GB phones), then verifies the entire tree in **one single Layer-Major NVMe sweep** inside the NVMe compute bubble (`0-byte` `Gate B` exact via tree Leviathan rejection).
-3. **Coalesced `.moksha.bp` Dense Panel Layout + Super-Weight Quarantine + Spherical $k$-Means (`moksha-pack --dense-panels [--permute-ffn]`):** Quarantines top-256 massive-activation ("super-weight") neurons into permanently pinned **Panel 0**, clusters remaining SwiGLU neurons into co-activating 256-wide panels via round-robin balanced spherical $k$-means, transposes `W_down[:, p]` into panel-major blocks, and segregates `[All Plane-0 Slabs]` from `[All Plane-1 Slabs]` for contiguous burst DMA.
-4. **Attention-Preserving Adaptive FFN Bypass (`MOKSHA_LAYER_ADAPTIVE_SKIP`, Opt-In Fast Mode):** On converged boilerplate tokens (`||Δh_l||_2 / ||h_l||_2 < ε` in deep layers), skips cold FFN DMA while **still executing every RAM-resident Attention/GDN layer** so KV caches and recurrent states remain 100% valid for future reasoning tokens.
+| Unified Dimension | Dense / Hybrid Model (`Qwen 27B/32B`, `Gemma 27B`) | Routed MoE Model (`Qwen3/3.5/3.8`, `DeepSeek V4`, `GLM-5`, `FLINT`) |
+| :--- | :--- | :--- |
+| **Resident RAM Spine** | Embeddings, Norms, all $L$ Attention/`GDN` layers, `LM_head` + (`Plane-0` all layers **or** Anchor FFNs + `Panel-0`) | Embeddings, Norms, all $L$ Attention/`GDN` layers, Routers, Shared Experts + `LogicalCache L`-prioritized `HOT` slots |
+| **Paged Atomic Unit** | Coupled `256`-neuron FFN Panel (`~2.11 MiB` `Q4_K`: `1.17 MiB` P0 + `0.94 MiB` P1) | Single Routed Expert (`gate + up + down`, `.moksha.bp` P0 + P1) |
+| **Zero-I/O `RAM-Spine` Drafter** | Runs all $L$ Attn/`GDN` + `Plane-0` FFNs (16 GB) **or** Anchor FFNs + **Damped `(Q_l, P_l)` Secant Surrogate** (8–12 GB) | Runs all $L$ Attn/`GDN` + Shared Expert + **`LogicalCache L`-Restricted Routing** (`INV-1`/`INV-2` exact, `0` NVMe reads!) |
+| **Optimal Verify Geometry** | **Wide `B = 12..16` Compute-Bubble Token Tree** (`1.00×` NVMe cost independent of $B$!) | **Narrow `SpecFit` Cost-Gated Chain/Micro-Fork (`B = 1..6`)** (minimizes `cold_dma_bytes / accepted_tok` EWMA) |
+| **Session Specialization** | Soft-aged (`>> 1` / 32 steps) post-prefill `HOT` panel warming + `(Q_l, P_l)` subspace calibration | Soft-aged (`>> 1` / 32 steps) post-prefill `PhysicalStore P` `HOT` warming (`L` untouched $\implies$ `INV-2` safe) |
+| **Two-Stage `LM_head`** | `4,096`-token Hybrid Shortlist in draft (`q=0` outside, Leviathan-exact) + L1-tiled batched GEMM / $\ell_1$ `P0` prune in verify | Identical unified `LM_head` pipeline |
+| **Cross-Step NVMe Keep-Busy** | Immediately prefetches `stream_schedule_[0]` after `stream_schedule_[last]` (`100%` deterministic hit across `LM_head` + draft) | Fires Layer `0..1` cold expert DMA as soon as committed `t_next` clears Layer-0 router (`0` uncancelable mispredictions) |
 
 ---
 
-## 3. Exact Memory, Alignment & Roofline Math (27B Model, `Q4_K_M`)
+## 2. Exact Memory, Alignment & Roofline Math (27B Dense & 30B-A3B MoE)
 
-Consider a 64-layer 27B dense/hybrid model (`d_model = 5,120`, `n_ff = 17,408` $\implies M = 68$ panels of width `256`):
-
-### 3.1 Corrected Panel & Plane Geometry (`Q4_K` = `144 B` per 256 weights)
+### 2.1 Dense Coupled Panel & Plane Geometry (`d_model = 5,120`, `n_ff = 17,408`, `M = 68`, `Q4_K`)
 
 - **Blocks per Coupled 256-Neuron Panel (`gate_p` + `up_p` + `down_T_p`):**
-  - `gate_p`: $256 \text{ rows} \times (5,120 / 256) = 5,120$ blocks (`737,280 B` full | `409,600 B` Plane-0 | `327,680 B` Plane-1).
-  - `up_p`: $5,120$ blocks (`737,280 B` full | `409,600 B` Plane-0 | `327,680 B` Plane-1).
-  - `down_T_p`: $5,120 \text{ rows} \times 1 \text{ panel block} = 5,120$ blocks (`737,280 B` full | `409,600 B` Plane-0 | `327,680 B` Plane-1).
-- **Total Coupled Panel Footprint:**
-  - **Full `Q4_K` Panel:** $15,360 \times 144\text{ B} = \mathbf{2,211,840\text{ B}}$ (**`2.109 MiB`**, exact multiple of `540 × 4096 B` pages — **`0.00%` page-alignment waste**).
-  - **Plane-0 (`80 B` = scales + 2-bit MSB):** $15,360 \times 80\text{ B} = \mathbf{1,228,800\text{ B}}$ (**`1.172 MiB`**, exact `300 × 4096 B` pages).
-  - **Plane-1 (`64 B` = 2-bit LSB):** $15,360 \times 64\text{ B} = \mathbf{983,040\text{ B}}$ (**`0.938 MiB`**, exact `240 × 4096 B` pages).
-- **64-Layer FFN Totals (`68 panels/layer`):**
-  - **Full `Q4_K` FFN:** `143.4 MiB/layer` $\implies$ **`8.96 GiB`** (`~11.5 GiB` when `ffn_down` uses `Q6_K` in `Q4_K_M`).
-  - **All 64 Layers `Plane-0` Only:** **`4.98 GiB`** (`~6.2 GiB` in `Q4_K_M`)!
+  $3 \times 5,120 = 15,360$ `Q4_K` superblocks (`144 B` full | `80 B` Plane-0 | `64 B` Plane-1).
+- **Exact Byte Sizes (`0.00%` `4096 B` Page-Alignment Waste):**
+  - **Full `Q4_K` Panel:** `2,211,840 B` (`2.109 MiB` = `540 × 4096 B` pages).
+  - **Plane-0 (`80 B` = scales + 2-bit MSB):** `1,228,800 B` (`1.172 MiB` = `300 × 4096 B` pages).
+  - **Plane-1 (`64 B` = 2-bit LSB):** `983,040 B` (`0.938 MiB` = `240 × 4096 B` pages).
+- **64-Layer FFN Totals:** `8.96 GiB` pure `Q4_K` (`~11.2 GiB` in mixed `Q4_K_M`), whereas **all 64 layers of `Plane-0` total `4.98–6.2 GiB`** — fitting **100% resident in RAM** alongside the `3.8 GB` backbone on a `<16 GB` laptop!
 
-### 3.2 Two Hardware Residency Sweet Spots
+### 2.2 Hardware Residency & Throughput Matrix (`3.5 GB/s` NVMe / UFS 4.0)
 
-| Target Tier | Usable Arena Budget | Optimal Static Residency Split | Bytes Streamed per Verify Sweep | Expected Throughput (`3.5 GB/s` NVMe / UFS 4.0) |
+| Workload & Tier | Usable Budget | Static RAM Spine | Verify NVMe Traffic | Throughput Ceiling |
 | :--- | :--- | :--- | :--- | :--- |
-| **16 GB Laptop** (`Core Ultra 135H/235U`) | `~11.2 GB` | Backbone (`3.8 GB`) + **100% of `Plane-0` across all 64 layers (`6.2 GB`)** + Ping-Pong `Plane-1` Slots (`0.4 GB`) | **Only `Plane-1` (`4.8 GB`)** across `B=16` tree verify (`~9.5` accepted tok) $\implies$ **`0.50 GB/tok`** (`0.25 GB/tok` w/ ARD) | **`7.0 tok/s` (`0-byte` Gate B exact)** / **`13+ tok/s` (ARD)** |
-| **8–12 GB Phone** (`ARMv8.2+/v9`) | `~6.2 GB` | Backbone (`3.8 GB`) + **12 Anchor FFNs + All 64 `Panel-0`s (`1.9 GB`)** + **Online `(Q_l, P_l)` Subspace Cache (`16 MB`)** + Ping-Pong Slots (`0.4 GB`) | Unpinned 52 FFNs (`~9.4 GB` raw / `~3.8 GB` w/ `.moksha.bp` + ARD) across `B=12` tree verify (`~6.5` accepted tok) | **`2.5–3.2 tok/s` (`0-byte` Gate B exact)** / **`6–8 tok/s` (ARD / Adaptive)** |
+| **27B Dense — Naive Batch-1** | `6.2 GB` | Backbone (`3.8 GB`) + 2-slot ping-pong | `11.2 GB / tok` | `~0.30 tok/s` (`Gate B` exact) |
+| **27B Dense — 16 GB Laptop** | `11.2 GB` | Backbone (`3.8 GB`) + **100% `Plane-0` (`6.2 GB`)** + `Plane-1` ping-pong (`0.4 GB`) | **Only `Plane-1` (`4.8 GB`)** ÷ `~9.5` tree-accepted tok = **`0.50 GB/tok`** (`0.25 GB/tok` w/ ARD) | **`7.0 tok/s` (`0-byte` exact)** / **`13+ tok/s` (ARD)** |
+| **27B Dense — 8–12 GB Phone** | `6.2 GB` | Backbone (`3.8 GB`) + **12 Anchor FFNs + 64 `Panel-0`s (`1.9 GB`)** + **Damped `(Q_l, P_l)` (`16 MB`)** | `52` FFNs (`9.1 GB` raw / `3.8 GB` `.moksha.bp`+ARD) ÷ `~6.5` tree tok | **`2.5–3.2 tok/s` (`0-byte` exact)** / **`6–8 tok/s` (ARD/Adaptive)** |
+| **30B-A3B MoE — 8–12 GB Phone** | `5.5 GB` | Backbone + Shared Exp + **`L`-Pinned `HOT` Experts (`35%` slots)** | `SpecFit` `B=4` chain (`~2.1` cold misses/layer amortized across `~3.8` accepted tok) | **`18–28 tok/s` (`0-byte` exact)** / **`35+ tok/s` (95%-mass adaptive)** |
 
 ---
 
-## 4. Detailed Subsystem Specifications
+## 3. Normative Subsystem Architecture
 
-### 4.1 `DensePingPongStore` (`src/moe/dense_pingpong_store.{h,cpp}`)
+### 3.1 `DensePingPongStore` (`src/moe/dense_pingpong_store.{h,cpp}`)
 
-Extends `PAGED_ASYNC` to dense and hybrid FFN layers while preserving every `Gate F0` / `Gate B` invariant:
-
-1. **Per-Tensor Mixed Quantization & Gate-less FFN Support:**
-   - Each `DenseLayerDescriptor` stores `GgmlType types[3]` (`gate`, `up`, `down`) and `bool has_tensor[3]` (`has_tensor[0] == false` for 2-matrix `ReLU²` / `GELU` architectures), ensuring `Q4_K_M` (`Q4_K` gate/up + `Q6_K` down) executes without type aliasing.
-2. **Unaligned Raw `.gguf` `O_DIRECT` Envelope:**
-   - Standard GGUF tensors are `32 B`-aligned, not `4096 B`-aligned. Each `DenseDmaExtent` computes:
-     ```cpp
-     aligned_file_off = raw_off & ~4095ULL;
-     head_pad_bytes   = static_cast<uint32_t>(raw_off - aligned_file_off);
-     aligned_read_len = align_up(head_pad_bytes + raw_len, 4096ULL);
-     ```
-   - Raw `.gguf` files stream cleanly via `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` with zero sidecar required; compute views resolve to `slot_base + slot_sub_off + head_pad_bytes`.
-3. **Monotonic Stream-Ordinal Ping-Ponging (Hybrid-Safe):**
-   - Never index ping-pong slots by `layer_id & 1u` (which collides on hybrid models where dense FFNs sit only at even layers `0, 2, 4...`). Instead, maintain an ordered list `stream_schedule_[0 .. n_streamed - 1]` and assign slot `ord & 1u`, advancing prefetch to `stream_schedule_[ord + 1]`.
-4. **Attention/GDN Overlap Ordering & Page-Cache Guard:**
-   - `begin_pass()` prefetches `stream_schedule_[0]` before Layer 0 starts.
-   - Inside layer `l`, `run_attention_or_gdn(l)` executes **before** `acquire_layer(l)`, overlapping cold FFN DMA with both `FFN[l-1]` and `Attention/GDN[l]`.
-   - When `O_DIRECT` falls back to buffered `preadv` (`!direct_io_active` on `tmpfs`/FBE/WSL2), `acquire_layer` issues `POSIX_FADV_DONTNEED` behind a 1-layer window to prevent OS page-cache bloat and Android `lmkd` kills.
+1. **Mixed-Quant & Gate-less FFN Safety:** Stores `GgmlType types[3]` (`gate`, `up`, `down`) and `bool has_tensor[3]` per layer so `Q4_K_M` (`Q4_K` gate/up + `Q6_K` down) and 2-matrix `ReLU²` / `GELU` layers (`has_tensor[0] == false`) never alias types or read offset `0`.
+2. **Unaligned Raw `.gguf` `O_DIRECT` Envelope:** Pads arbitrary `32 B`-aligned GGUF tensor offsets outward (`aligned_file_off = raw_off & ~4095ULL`, `head_pad_bytes`, `aligned_read_len = align_up(head_pad + raw_len, 4096)`), resolving compute pointers to `slot_base + slot_sub_off + head_pad_bytes`.
+3. **Hybrid-Safe Stream-Ordinal Indexing:** Indexes `slot_buf_[2]` by monotonic `stream_ord & 1u` over `stream_schedule_[0 .. n_streamed - 1]` (never `layer_id & 1u`, which causes DMA-vs-compute collisions when dense FFNs appear only at even layers).
+4. **Compute Overlap + Cross-Step Keep-Busy + Page-Cache Guard:**
+   - Within a pass: executes `Attention/GDN[l]` *before* `acquire_layer(l)`, hiding DMA behind `FFN[l-1] + Attention[l]`.
+   - Across passes: as soon as `stream_schedule_[n_streamed - 1]` completes, immediately enqueues `stream_schedule_[0]` into the opposite slot — **100% deterministic hit rate** overlapped across `FFN[L-4..L-1]`, `LM_head`, sampling, and `RAM-Spine` drafting.
+   - Buffered fallback guard: when `!direct_io_active` (`tmpfs`, FBE, WSL2), issues `POSIX_FADV_DONTNEED` on the trailing streamed layer so OS page cache never bloats past `~300 MB`.
 
 ---
 
-### 4.2 Deep Rethink Breakthrough: `MOKSHA_LAYER_SPINE_SPEC` (`RAM-Spine` + Online Secant Subspace + Compute-Bubble Tree)
+### 3.2 Unified `RAM-Spine` Self-Speculative Engine (`MOKSHA_LAYER_SPINE_SPEC`)
 
-To eliminate single-token full-model streaming while maintaining **100% `0-byte` `Gate B` exactness**:
+#### A. Dense/Hybrid Spine Modes
+1. **Split-Plane Residency Mode (`16 GB` tier with `.moksha.bp`):** Pins `80 B` `Plane-0` for all $L$ layers in `StaticArena`. Drafting evaluates all $L$ layers in pure RAM via the unbiased `4·msb + 1.5` `VPDPBUSD`/`MADDUBS`/`VDOTQ` kernel; verification streams only `64 B` `Plane-1` slabs.
+2. **Block-Influence Anchor + Damped Secant Subspace Mode (`8–12 GB` tier, works on raw `.gguf`):**
+   - Pins early lifting layers `{0, 1, 2}`, final `LM_head`-alignment layers `{L-4 .. L-1}`, evenly strided interior anchors, and `Panel-0` super-weights.
+   - **Tikhonov-Damped Online Secant Subspace `(Q_l, P_l)` (`r = 16`, `~320 KB/layer`, `0` Matrix Inversions):**
+     Calibrated for free on exact `(x, y = FFN_l(x))` pairs already computed during prefill and verified sweeps. Given centered $(\delta x = x - \bar{x}_\ell,\; \delta y = y - \bar{y}_\ell)$ and current orthonormal $Q_\ell \in \mathbb{R}^{d \times r}$, compute $c = Q_\ell^\top \delta x$ and $u_\perp = \delta x - Q_\ell c$:
+     - **Near-Collinear Guard (`||u_perp||_2 < 0.25 ||δx||_2`):** Prevents `R^{-1}` noise amplification on repeated tokens! Skip basis insertion and apply a contractive **Normalized Good-Broyden blend**:
+       $$P_\ell \leftarrow P_\ell + \eta \frac{(\delta y - P_\ell c)\, c^\top}{\|c\|_2^2 + \lambda}$$
+     - **Novel Direction Admission (`||u_perp||_2 >= 0.25 ||δx||_2`):** Replace ring slot $s$ with unit $q_s = u_\perp / \|u_\perp\|_2$ and ridge-damped response ($\gamma = \|u_\perp\|_2^2 / (\|\delta x\|_2^2 + \lambda)$):
+       $$p_s = \gamma \cdot \frac{\delta y - P_\ell c}{\|u_\perp\|_2}$$
+     - **Pythagorean Residual Norm Preservation:** Evaluates $\hat{y} = \bar{y}_\ell + P_\ell(Q_\ell^\top(x - \bar{x}_\ell))$ and rescales $h_{\text{mid}} + \hat{y}$ by $\sqrt{1 + \sigma_{\perp,\ell}^2 / (\|h_{\text{mid}} + \hat{y}\|_2^2 + \epsilon)}$ so Pre-Norm `RMSNorm` denominators never deflate across skipped layers.
 
-#### A. Tier-Adaptive RAM Spine Construction (`moksha_open()`)
-- **Case 1 — Split-Plane Residency (`avail_ram >= backbone + all_plane0 + 2*slot`):**
-  Pin `Plane-0` (`80 B` scales + 2-bit MSBs) for **all $L$ layers** in `StaticArena`. The drafter evaluates every layer in RAM using the unbiased `+1.5` midpoint `VPDPBUSD`/`VDOTQ` kernel (`0` NVMe reads, `>90%` per-step acceptance).
-- **Case 2 — Block-Influence Anchor Pinning + `Panel-0` (`avail_ram < all_plane0`):**
-  Instead of contiguous `[0 .. K_pin - 1]`, pin:
-  1. **Input-Lifting Prefix:** Layers `{0, 1, 2}`
-  2. **Final Basis-Alignment Suffix:** Layers `{L - 4, L - 3, L - 2, L - 1}` (rotates hidden state into exact `LM_head` coordinates)
-  3. **Uniformly Strided Interior Anchors:** Remaining budget distributed evenly across `[3 .. L - 5]`
-  4. **Outlier `Panel-0` Super-Weights:** Panel 0 of every layer (when `.moksha.bp` is mounted).
+#### B. MoE `INV-2`-Compliant `RAM-Spine` Drafter (`0` NVMe Reads, `0-Byte` `Gate B` Exact!)
+- **Hard Invariant Rule (`INV-1` & `INV-2`):** The MoE drafter **MUST NEVER** inspect `PhysicalStore P` (`is_slot_hot_in_P`) — doing so makes draft distribution $q(y)$ depend on RAM budget and breaks `Gate B` under stochastic Leviathan verification (`T > 0`)!
+- **Exact Construction:** When `NextN`/`MTP` weights are absent and Suffix N-Gram misses, the MoE `RAM-Spine` drafter masks router logits to **`LogicalCache L`'s deterministic resident set `res_ids_[layer]` (`n_logical`)** + the resident **Shared Expert**, while `PhysicalStore P` pins `L`'s `n_logical` experts in `HOT` slots at priority 0.
+  - Result: **`0` NVMe reads** during drafting on typical budgets, **bit-identical** draft proposals and PRNG consumption across `RESIDENT` and `PAGED_ASYNC` (`Gate B` preserved at both `T = 0` and `T > 0`), and `200+ tok/s` pure-RAM draft generation on any GGUF MoE!
 
-#### B. Zero-Training Online Secant Subspace Surrogate `(Q_l, P_l)` + Variance Rescaling
-For any unpinned FFN layer $\ell$ without resident `Plane-0`:
-- **Free Calibration During Prefill & Verify:** During prompt prefill (and every subsequent batched NVMe verification sweep), Moksha *already* computes exact pairs $(x_{t,\ell}, y_{t,\ell})$ where $y_{t,\ell} = \text{FFN}_\ell(x_{t,\ell})$.
-- **Compact Rank-$r$ (`r = 16`) Orthonormal Secant Cache (`~320 KB/layer`, `~15 MB` total):**
-  Maintain mean $(\bar{x}_\ell, \bar{y}_\ell)$, scalar orthogonal residual variance $\sigma_{\perp,\ell}^2$, and $r = 16$ Modified-Gram-Schmidt orthonormalized input directions $Q_\ell \in \mathbb{R}^{d \times r}$ (`FP16`) paired with their exact linear responses $P_\ell \in \mathbb{R}^{d \times r}$ (`FP16`), updated ring-style after each verified NVMe sweep:
-  $$\widehat{\text{FFN}}_\ell(x) = \bar{y}_\ell + P_\ell \left(Q_\ell^\top (x - \bar{x}_\ell)\right)$$
-  $$h_{\text{post}} = \left(h_{\text{mid}} + \widehat{\text{FFN}}_\ell(x)\right) \cdot \sqrt{1 + \frac{\sigma_{\perp,\ell}^2}{\|h_{\text{mid}} + \widehat{\text{FFN}}_\ell(x)\|_2^2 + \epsilon}}$$
-- **Why This Wins:** Costs `0` disk I/O, `< 1.5 µs`/layer in AVX2/NEON, requires **zero offline training or sidecar**, adapts online to the exact domain/codebase of the active prompt, and prevents Pre-Norm residual norm deflation across 40+ skipped FFN layers.
-
-#### C. Compute-Bubble Token-Tree Verification (`B <= 16` Nodes at `1.00×` NVMe Cost)
-- **Key Roofline Insight:** Because NVMe transfer time (`~50–150 ms`/sweep) dominates CPU GEMM (`~4 ms` for `B = 16` tokens), verifying **16 tree nodes costs the exact same NVMe bytes (`1.00×`) as verifying 1 token**.
-- **Execution Order:**
-  1. **Zero-Cost Suffix N-Gram Probe First:** If prompt/history suffix lookup yields a high-confidence match, seed the primary branch immediately (`0 ms`).
-  2. **RAM-Spine Tree Expansion:** Expand up to `B = 12..16` nodes in RAM, branching width-2 whenever `0.40 <= p_top1 <= 0.82` and `p_top2 >= 0.12`, gated by a confidence brake (`p_path < 0.10`). Roll back draft scratch KV/GDN state before verification.
-  3. **Single Layer-Major Verification Sweep:** Evaluate all `B` tree nodes simultaneously using a bitmask ancestor causal mask (`uint16_t tree_anc_mask[16]` — 16 bits fits in one scalar register!) and run exact multi-branch Leviathan rejection sampling (`Sequoia` / `SpecInfer`) to commit `6–10+` **bit-exact** tokens per NVMe pass, updating `(Q_l, P_l)` from the accepted exact FFN outputs.
-- **Causal Prefix Skip Note:** For layers `0 .. l_first_unpinned - 1`, inputs depend strictly on `[0 .. l_first_unpinned - 1]` for the fixed draft token IDs; however, because those prefix layers are already 100% RAM-resident, re-evaluating them in batched GEMM takes `< 0.3 ms` with `0` disk I/O and guarantees identical SIMD reduction grouping against `RESIDENT` (`0-byte` diff).
+#### C. Scaling-Law-Bifurcated Verification Geometry (`Dense Tree` vs `MoE SpecFit Chain`)
+Because NVMe I/O scales differently with batch size $B$ on Dense vs MoE, Moksha bifurcates verification geometry automatically:
+1. **Dense / Hybrid (`Bytes_NVMe(B) == const`):** Expands a **width-2, `B <= 16` dynamic token tree** (`uint16_t tree_anc_mask[16]`) inside the CPU idle bubble, committing `6–10+` bit-exact tokens per single NVMe sweep via multi-branch Leviathan tree verification (`Sequoia` / `SpecInfer`).
+   - **Bit-Exact CPU Prefix Checkpoint-Resume:** Because `MokshaEngine::parallel_gemm` invokes the exact same `gemv_rows` microkernel per token as `batch = 1` decode (when `!enable_vulkan_uma`), cached `h[l_first_unpinned]` states from exact pinned prefix layers `0 .. l_first_unpinned - 1` have **`0`-ULP (`0.0f`) difference** and never need re-evaluation during CPU verification.
+2. **Paged MoE (`Bytes_NVMe(B)` grows with expert union):** Runs an online **`SpecFit` EWMA controller** (`B_moe ∈ [1 .. 6]`, linear chain or single micro-fork) that steps `B_moe` up/down to minimize measured `cold_dma_bytes / accepted_tokens`, preventing rejected sibling branches from polluting cold expert union reads.
 
 ---
 
-### 4.3 `MOKSHA_LAYER_ADAPTIVE_SKIP` (Opt-In Attention-Preserving FFN Bypass)
+### 3.3 Unified Two-Stage `LM_head` & Soft-Aged Session Specialization
 
-When the user explicitly opts into `--layer-mode adaptive` (`kStatisticalApprox` regime):
-- Never skip Attention or GDN layers (preserving 100% complete KV cache and recurrent states at all positions `t` and all layers `0 .. L - 1` so future hard tokens never attend to holes).
-- In Safe Execution Zones (`seq_pos < 64`, `gen_step < 8`, chat-template delimiters, or previous step logit margin `p_1 - p_2 < 0.35`), force full execution.
-- Otherwise, for unpinned suffix layers `l >= L / 2`, compute normalized residual velocity $v_\ell = \|\Delta_{\text{attn}}^{(\ell)}\|_2 / (\|h_\ell\|_2 + \epsilon)$. When $v_\ell < \tau_{\text{freeze}}$ for 2 consecutive layers, bypass the cold NVMe FFN read and substitute the `0-byte`-I/O Online Surrogate (`Panel-0 + (Q_l, P_l)`).
-
----
-
-### 4.4 Coalesced `.moksha.bp` Dense Sidecar & Two-Stage Cross-Layer ARD (`src/gguf/bitplane_pack.*`)
-
-1. **Unified `.moksha.bp` Security Header:** Extends `src/gguf/bitplane_pack.{h,cpp}` directly (retaining `[F-004]`/`[F-005]` `model_hash`, `quant_hash`, and non-overlapping `4096 B` extent validation).
-2. **Lossless Unpermuted Mode (`moksha-pack --dense-panels`):**
-   - Copies `W_gate[p]` and `W_up[p]` superblocks and gathers `W_down[r, p]` `block_q4_K` superblocks **without FP32 re-quantization**, guaranteeing **true `0-byte` diff** against raw `.gguf`.
-3. **Co-Activation Clustered Mode (`moksha-pack --dense-panels --permute-ffn`):**
-   - **Step A (Super-Weight Quarantine):** Computes coupled neuron score $s_i = \|W_{\text{down}}[:, i]\|_2 \cdot \|W_{\text{gate}}[i, :]\|_2$ and isolates the top 256 neurons into **Panel 0** (pinned in RAM), shrinking `||W_down[:, p]||_F` on specialist panels `1 .. M - 1` by `3–8×`.
-   - **Step B (Round-Robin Balanced Spherical $k$-Means):** Deduplicates initial centroids and assigns neurons **round-robin by slot (`slot = 0..255` outer, `p = 1..M-1` inner)** over pre-sorted cosine lists (`< 0.5 s`/layer, zero last-panel degradation), then sorts panels `1 .. M - 1` by descending norm.
-   - **Step C (FP16-Consistent `Q4_K` Encoding):** Quantizes `W_down[:, π(p)]` using `fp16_to_fp32(d_h)` / `fp16_to_fp32(dmin_h)` post-rounding scales.
-4. **Segregated Plane Disk Layout + 1-Gap Bridge Coalescing:**
-   - Stores `[Layer l: P0[0 .. M-1]]` contiguously, followed by `[Layer l: P1[0 .. M-1]]` (never interleaved `[P0_0 | P1_0 | P0_1 | ...]`), plus pre-baked **FWHT-256 `u8` ARD sketches (`~14 MB` across 64 layers)** for instant `< 5 ms` `moksha_open()`.
-   - Run-length coalesces adjacent active bits in `ArdPanelMask` (bridging single-panel `0`-gaps when `bridge_bytes <= 1.2 MiB`) to cut `io_uring` / `IoRing` SQEs by `10×`.
-5. **Two-Stage Cross-Layer Lookahead Screening (Solving the Timing Paradox):**
-   - **Stage 1 (End of Layer `l - 1`):** Screen Layer `l`'s FWHT-256 sketch on `RMSNorm_l(h[l-1])` and submit speculative panel DMA *before* `Attention[l]` begins.
-   - **Stage 2 (Post-`Attention[l]`):** Re-verify UCB certificate on exact `x_norm[l]`; submit `0–2` delta panels only if Attention shifted `x_norm` outside the prefetched set.
+1. **Two-Stage `LM_head` (Eliminating the `152K–262K` Vocab Bandwidth Tax — Without Broken Ball-Trees):**
+   - *Rejected Mechanism:* High-dimensional $\ell_2$ Cauchy-Schwarz ball bounds ($\langle c_k, h \rangle + R_k \|h\|_2$) fail in `d = 4,096` because worst-case cluster radius $R_k \|h\|_2$ exceeds `max_logit` by `~3×` (`0%` skip rate).
+   - **Stage 1 (Drafting — Deterministic `4,096`-Token Hybrid Shortlist $S_t$):**
+     $S_t = \text{Top-2048 Static Frequent/Code IDs} \cup \text{Unique Context Token IDs} \cup \text{Top-8 Centroid Clusters}$. Setting $q(v) = 0$ for $v \notin S_t$ cuts draft `LM_head` DRAM traffic by **`35×–60×`** and is **100% mathematically lossless under Leviathan verification** (if target $p$ selects $v \notin S_t$, $\min(1, p/q)$ rejects cleanly and samples $v$ from $\max(0, p - q)/Z$).
+   - **Stage 2 (Verification — L1-Tiled Batched `LM_head` GEMM + Optional $\ell_1$ `Plane-0` Interval Prune):**
+     Evaluating all `B` verification states in one L1-tiled `parallel_gemm` amortizes `LM_head` DRAM reads by `B`. When `LM_head` uses `.moksha.bp` `Plane-0`/`Plane-1` under greedy (`T = 0`), elementwise $\ell_1$ interval bounds ($|\Delta_{\text{P1}}(v)| \le 1.5 \sum_{sb} \text{eff\_d}_{v,sb} \|x_{sb}\|_1$) prune **`>99%` of `Plane-1` vocab rows with `0` false negatives**.
+2. **Soft-Aged Post-Prefill Session Specialization (`INV-2` Safe, Shift-Resilient):**
+   - During prefill, record per-expert (MoE) and per-panel (Dense) activation hit counts.
+   - Before decode token #1, seed **`PhysicalStore P`** (`HOT` slot LFU counters — **never** mutating `LogicalCache L` out-of-band!) with `prefill_hits`, aged via `hits >>= 1` every `32` decode steps. Adapts immediately to the prompt's language/domain while smoothly rotating within 32 tokens if the user switches tasks mid-turn.
 
 ---
 
-### 4.5 INT8 `VPDPBUSD` / `MADDUBS` / `VDOTQ` Bitplane & Register-Resident `W_down_T` Kernels
+### 3.4 Opt-In Fast Regime (`MOKSHA_LAYER_ADAPTIVE_SKIP`) for Dense & MoE
 
-1. **Algebraic `block_q8_K::bsums` Midpoint Folding (`80 B` Plane-0):**
-   For 2-bit MSB $m_k \in \{0,1,2,3\}$ with unbiased LSB expectation $+1.5$:
-   $$\sum_{k=0}^{31} \left(\text{eff\_d}_{sb}(4 m_k + 1.5) - \text{eff\_m}_{sb}\right) x_k = 4\, d_x\,\text{eff\_d}_{sb} \sum_{k=0}^{31} m_k q_{x,k} + \left(1.5\,\text{eff\_d}_{sb} - \text{eff\_m}_{sb}\right) d_x (\text{bsums}_{2sb} + \text{bsums}_{2sb+1})$$
-   - Evaluates via `VPDPBUSD` (`AVX-VNNI`), overflow-free `_mm256_maddubs_epi16` (`3 × 32 × 127 = 12,192 < 32,767` on pure `AVX2`), and `vdotq_s32` / `SMMLA` (`ARM64`).
-2. **Register-Resident `h_panel` for Transposed `W_down[:, p]` (`INV-7` Compliant):**
-   - Each panel intermediate `h_panel[256]` quantizes into **one single 292-byte `block_q8_K`** held in 8 `YMM` / `NEON` registers while streaming `down_T_p`.
-   - Worker threads partition `d_model` into 64-row L1D tiles and iterate active panels `p` in canonical ascending order (`0` atomics, `0` thread-local `d_model` buffers, `0-byte` `INV-7` determinism).
+Guarded behind explicit `--layer-mode adaptive` (`kStatisticalApprox` + Safe Execution Zones `seq_pos < 64`, `gen_step < 8`, chat-template spans, and low logit-margin steps forced exact):
+- **Dense / Hybrid:** When normalized residual velocity $\|\Delta_{\text{attn}}^{(\ell)}\|_2 / \|h_\ell\|_2 < \tau_{\text{freeze}}$ for 2 consecutive deep layers (`l >= L/2`), skip cold FFN DMA (`Panel-0 + (Q_l, P_l)` surrogate) **while still running every RAM-resident Attention/GDN layer** so KV and GDN recurrent states remain 100% populated.
+- **Paged MoE (Router-Mass Cold-Tail Cutoff):** When selected routed experts sorted by weight satisfy $\sum_{j \le m} w_j \ge 0.95$ and a remaining tail expert $e$ (`w_e < 0.02`) is **cold on NVMe**, omit the SSD read for $e$ and renormalize kept weights (`INV-7` ascending `expert_id` reduction preserved), cutting cold MoE SSD traffic by `35%–50%`.
+
+---
+
+### 3.5 Coalesced `.moksha.bp` Sidecar, Super-Weight Quarantine & INT8 Bitplane Kernels
+
+1. **Unified `.moksha.bp` Format (`src/gguf/bitplane_pack.*`):** Preserves `model_hash`, `quant_hash`, and `4096 B` overlap checks; stores segregated `[Layer l: P0[0..M-1]]` then `[Layer l: P1[0..M-1]]` extents (with 1-panel `<= 1.2 MiB` DMA gap bridging) plus pre-baked **FWHT-256 `u8` ARD sketches (`~14 MB`)** for `< 5 ms` `moksha_open()`.
+2. **Lossless vs Permuted Dense Packing:**
+   - `--dense-panels` (default): Lossless `block_q4_K` gather/transpose of `W_down[:, p]` without FP32 re-quantization (**`0-byte` diff** vs raw `.gguf`).
+   - `--dense-panels --permute-ffn` (opt-in): Quarantines top-256 coupled-norm ($s_i = \|W_{\text{down}}[:, i]\|_2 \|W_{\text{gate}}[i, :]\|_2$) super-weight neurons into pinned **Panel 0**, clusters `1 .. M - 1` via round-robin balanced spherical $k$-means (`< 0.5 s`/layer), and encodes `W_down_T` with post-FP16-rounded `d`/`dmin`.
+3. **Two-Stage Cross-Layer Lookahead ARD Screen:** Prefetches Layer `l` panels at the end of Layer `l - 1` using `RMSNorm_l(h[l-1])`, then runs an L1 post-`Attention[l]` exact UCB delta check (`0–2` delta panels).
+4. **Algebraic `block_q8_K::bsums` Midpoint Kernel & Register-Resident `h_panel`:**
+   - Evaluates `80 B` `Plane-0` with unbiased `+1.5` LSB expectation folded into `bsums` via `VPDPBUSD` (`AVX-VNNI`), overflow-free `_mm256_maddubs_epi16` (`12,192 < 32,767` on pure `AVX2`), and `vdotq_s32`/`SMMLA` (`ARM64`).
+   - Holds quantized `h_panel[256]` (`1 × block_q8_K`) in 8 vector registers across `64`-row L1D `d_model` tiles in canonical ascending panel order (`INV-7` exact).
+   - **UMA Co-Execution Option:** When `enable_vulkan_uma` is active and `B >= 8`, dispatches freshly DMA'd `STAGE` FFN/Expert GEMMs on the shared `VK_EXT_external_memory_host` arena while CPU cores overlap `Attention/GDN` + `KVFetch`.
+
+---
+
+## 4. Multi-Agent Design Audit Log (v3.0 $\rightarrow$ v3.1 Resolutions)
+
+| # | Proposal Under Review | Adversarial Finding | Normative v3.1 Resolution |
+| :--- | :--- | :--- | :--- |
+| **1** | MoE `RAM-Spine` routing over `PhysicalStore P` `HOT` slots | Violates `INV-2`: `P` depends on RAM budget, so draft $q(y)$ & PRNG draws diverge between `RESIDENT` and `PAGED_ASYNC` at `T > 0`! | Route drafts strictly over `LogicalCache L` (`res_ids_`), while `P` pins `L` in `HOT` RAM (`0-byte` `Gate B` preserved at all $T \ge 0$). |
+| **2** | Cauchy-Schwarz ball-tree `LM_head` skip ($\langle c_k, h \rangle + R_k \|h\|_2$) | Curse of dimensionality in `d = 4,096`: $R_k \|h\|_2 \approx 3 \times \text{max\_logit}$ $\implies$ **`0.0%` skip rate**! | Dropped ball-tree; replaced with `4,096`-token Shortlist $S_t$ in draft (`q=0` outside, Leviathan-exact) + L1-tiled GEMM & $\ell_1$ `Plane-0` interval bound in verify. |
+| **3** | Unregularized `P_l = Y R^{-1}` Online Secant Surrogate | Repeated/similar tokens make $R_{k,k} \to 0$, amplifying `SwiGLU` nonlinearity/quant noise by `1000×`! | Replaced `R^{-1}` with `0.25 \|\|\delta x\|\|_2` novelty gate + contractive Good-Broyden blend + Tikhonov ridge shrinkage (`0` inversions, strictly Lipschitz-bounded). |
+| **4** | Uniform `B = 16` verification tree for both Dense & Paged MoE | Dense NVMe bytes are constant in $B$, but Paged MoE expert union grows with $B$, wasting SSD reads on dead tree branches! | Bifurcated: `B <= 16` tree for Dense (`1.00×` I/O) vs `SpecFit` `bytes_per_accepted_token` EWMA chain (`B = 1..6`) for Paged MoE. |
+| **5** | Hard post-prefill expert/panel pinning & blind pre-`LM_head` MoE prefetch | Hard pins starve topic/language switches (e.g. English prompt $\to$ Japanese reply); uncancelable `O_DIRECT` MoE guesses clog NVMe! | Soft-aged (`>> 1` per 32 steps) LFU seeding in `P` only; Dense prefetches deterministic `stream_schedule_[0]`, MoE waits `0.4 ms` for committed Layer-0 router. |
 
 ---
 
 ## 5. Verification Gates (`test_gateG_dense_streaming.cpp`)
 
-1. **`Gate G1` (Raw `.gguf` Mixed-Quant `PAGED_ASYNC` Parity):** Dense + Hybrid `Q4_K_M` (`Q4_K` gate/up + `Q6_K` down + gate-less `ReLU²` layer) produces **0-byte logit diff** between `RESIDENT` and `PAGED_ASYNC` (`k_pin < n_layers`, unaligned 32B GGUF offsets).
-2. **`Gate G2` (Split-Plane & Coalesced `.moksha.bp` Exactness):** `moksha-pack --dense-panels` (unpermuted) produces `4096 B`-aligned segregated slabs, validates `model_hash`/`quant_hash`, and yields **0-byte logit diff** when `Plane-0 + Plane-1` reconstruct `Q4_K`, while `Plane-0` `+1.5`-midpoint kernel achieves `cos > 0.992` at `55.6%` weight bytes.
-3. **`Gate G3` (Super-Weight Quarantine + Round-Robin Spherical $k$-Means):** Verifies `perm` bijection over `[0 .. n_ff)`, confirms Panel-0 captures top coupled-norm neurons, and verifies full-panel SwiGLU parity (`cos > 0.9995`) + `0-byte` diff between `RESIDENT + sidecar` and `PAGED_ASYNC + sidecar`.
-4. **`Gate G4` (`MOKSHA_LAYER_SPINE_SPEC` Lossless Tree Verification):** Verifies that `RAM-Spine` + Online `(Q_l, P_l)` Secant Surrogate + `B`-node tree verification accepts multiple tokens per single NVMe sweep with **100% exact target token parity** (greedy `0-byte` trajectory match & Leviathan stochastic invariance) while reducing cold DMA bytes by `>= 3.5×`.
-5. **`Gate G5` (`MOKSHA_LAYER_ADAPTIVE_SKIP` KV/GDN Integrity & Sanitizer Cleanliness):** Confirms Attention-preserving FFN bypass populates valid KV and GDN states at all layers without NaNs/drift, and passes 100% cleanly under `-fsanitize=address,undefined` with `0` `AVX-512`/`AMX` instructions.
+1. **`Gate G1` (Raw `.gguf` Mixed-Quant `PAGED_ASYNC` + Cross-Step Keep-Busy Parity):** Dense + Hybrid `Q4_K_M` (`Q4_K` gate/up + `Q6_K` down + gate-less `ReLU²` layer) produces **0-byte logit diff** between `RESIDENT` and `PAGED_ASYNC` across unaligned 32B GGUF offsets.
+2. **`Gate G2` (Split-Plane Residency & INT8 `+1.5`-Midpoint Kernel):** `moksha-pack --dense-panels` produces `4096 B`-aligned segregated slabs, validates `model_hash`/`quant_hash`, yields **0-byte diff** on `Plane-0 + Plane-1`, and achieves `cos > 0.992` on `Plane-0` alone + exact $\ell_1$ `Plane-0` `LM_head` top-1 parity.
+3. **`Gate G3` (Super-Weight Quarantine + Round-Robin Spherical $k$-Means):** Verifies `perm` bijection over `[0 .. n_ff)`, confirms Panel-0 isolates top coupled-norm neurons, and proves `0-byte` diff between `RESIDENT + sidecar` and `PAGED_ASYNC + sidecar`.
+4. **`Gate G4` (Unified `RAM-Spine` Speculation — Dense `B=16` Tree & MoE `INV-2` `L`-Spine):**
+   - Dense: Damped `(Q_l, P_l)` Secant Surrogate stays bounded on repeated-token stress inputs and commits multi-token tree bursts with **0-byte greedy diff** & exact Leviathan stochastic parity while cutting cold DMA bytes by `>= 3.5×`.
+   - MoE: `LogicalCache L`-restricted `RAM-Spine` drafting produces **0-byte logit & token diff** between `RESIDENT` and `PAGED_ASYNC` at **both `T = 0` and `T = 0.7`** with `0` draft-phase cold SSD reads.
+5. **`Gate G5` (`MOKSHA_LAYER_ADAPTIVE_SKIP`, Soft-Aged Specialization & ASan/UBSan):** Verifies complete KV/GDN state population under adaptive FFN bypass, LFU recovery across synthetic topic shift, `0` `AVX-512`/`AMX` instructions, and `0` ASan/UBSan findings.

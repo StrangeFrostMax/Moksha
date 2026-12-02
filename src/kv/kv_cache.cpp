@@ -76,6 +76,7 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     const uint32_t vd = hp.eff_v_head_dim();
     if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
 
+    requested_mode_ = mode;
     k_mode_ = (kd % 32 == 0) ? mode : MOKSHA_KV_FP16;
     v_mode_ = (vd % 32 == 0) ? mode : MOKSHA_KV_FP16;
     use_exact_islands_ = (k_mode_ != MOKSHA_KV_FP16 || v_mode_ != MOKSHA_KV_FP16);

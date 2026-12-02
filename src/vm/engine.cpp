@@ -202,7 +202,29 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                         ? static_cast<size_t>(gguf_.file().file_size - total_expert_bytes)
                                         : static_cast<size_t>(gguf_.file().file_size);
 
-    size_t backbone_est = use_mmap ? (32ULL << 20) : (non_expert_bytes + (48ULL << 20));
+    // Plan Dense Ping-Pong streaming for Regime B (PAGED_ASYNC) so unpinned Dense FFN layers
+    // stay on NVMe and stream through 2 4096B-aligned Ping-Pong slots instead of StaticArena!
+    DensePingPongStore::Plan prelim_dplan = DensePingPongStore::compute_plan(
+        gguf_, hp_, MOKSHA_IO_RESIDENT, 1.0f, 0, 0);
+    const size_t fixed_non_dense_bytes =
+        (non_expert_bytes > prelim_dplan.total_dense_ffn_bytes)
+            ? (non_expert_bytes - prelim_dplan.total_dense_ffn_bytes)
+            : 0u;
+    const DensePingPongStore::Plan dplan = DensePingPongStore::compute_plan(
+        gguf_, hp_, eff_regime, cfg_.expert_slot_fraction, cfg_.ram_budget_bytes,
+        min_req + fixed_non_dense_bytes + (48ULL << 20));
+
+    size_t backbone_est = 0;
+    if (use_mmap) {
+        backbone_est = (32ULL << 20);
+    } else if (dplan.active) {
+        const size_t res_non_exp = (non_expert_bytes > dplan.streamed_ffn_bytes)
+                                       ? (non_expert_bytes - dplan.streamed_ffn_bytes)
+                                       : 0u;
+        backbone_est = res_non_exp + 2 * dplan.slot_stride_bytes + (48ULL << 20);
+    } else {
+        backbone_est = non_expert_bytes + (48ULL << 20);
+    }
     size_t moe_est      = 0;
     if (hp_.is_moe()) {
         if (!use_mmap || (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) ||
@@ -251,9 +273,25 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         return MOKSHA_ERR_BAD_GGUF;
     }
 
+    bool stream_dense_mask[DensePingPongStore::kMaxLayers]{};
+    if (dplan.active) {
+        for (uint32_t l = 0; l < hp_.n_layers && l < DensePingPongStore::kMaxLayers; ++l) {
+            stream_dense_mask[l] = dplan.is_dense_ffn[l] && !dplan.is_pinned[l];
+        }
+    }
+
     if (!compile_model_bytecode(gguf_, hp_, kernels_, cfg_.ard_mode == MOKSHA_ARD_STATEFUL_UCB,
-                                arena_, &bindings_, last_err_, sizeof(last_err_))) {
+                                arena_, &bindings_, last_err_, sizeof(last_err_),
+                                dplan.active ? stream_dense_mask : nullptr)) {
         return MOKSHA_ERR_BAD_GGUF;
+    }
+
+    if (dplan.active) {
+        const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
+        if (!dense_store_.init(gguf_, hp_, dplan, io_t, arena_)) {
+            std::snprintf(last_err_, sizeof(last_err_), "DensePingPongStore init failed");
+            return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
     }
 
     if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_, cfg_.kv_sparse_top_m)) {
@@ -413,6 +451,7 @@ void MokshaEngine::close() noexcept {
     tlog_.close();
     drafter_cap_.shutdown();
     pool_.shutdown();
+    dense_store_.shutdown();
     physical_store_.shutdown();
     expert_idx_.close_sidecar();
     shutdown_vulkan_uma(&vk_ctx_);
@@ -1262,6 +1301,9 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::LAYER_ATTN_BLOCK) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
+            if (dense_store_.enabled()) {
+                dense_store_.on_enter_layer_attn(lb.layer_idx);
+            }
             execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
 
@@ -1275,8 +1317,24 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
             kernels_.rmsnorm(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-            execute_dense_ffn(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, ffn_out_);
-            for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
+            if (dense_store_.is_streamed(lb.layer_idx)) {
+                LayerBindings eff_lb = lb;
+                if (dense_store_.acquire_layer(lb.layer_idx, &eff_lb.w_gate.ptr, &eff_lb.w_up.ptr,
+                                               &eff_lb.w_down.ptr, &stats_.physical_slot_hits,
+                                               &stats_.physical_slot_misses, &stats_.cold_bytes_read,
+                                               &stats_.io_stall_ms)) {
+                    execute_dense_ffn(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes,
+                                      eff_lb, h_norm_, h_l2, ffn_out_);
+                    dense_store_.release_layer(lb.layer_idx);
+                    for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
+                }
+            } else {
+                if (dense_store_.enabled() && dense_store_.is_pinned(lb.layer_idx)) {
+                    stats_.physical_slot_hits++;
+                }
+                execute_dense_ffn(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, ffn_out_);
+                for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
+            }
             continue;
         }
 
@@ -1315,6 +1373,10 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         }
 
         if (inst.op == OpCode::FINAL_LOGITS) {
+            if (dense_store_.enabled()) {
+                // Cross-Step Keep-Busy: stage stream_schedule_[0] across LM_head + sampling + drafting!
+                dense_store_.prefetch_first_streamed_layer();
+            }
             std::memcpy(h_pre_norm_, h_cur_, hp_.d_model * sizeof(float));
             kernels_.rmsnorm(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
             if (out_logits || (cfg_.drafter_log_dir && !cfg_.session_no_log)) {
@@ -1346,6 +1408,9 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
 
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         const LayerBindings& lb = bindings_.layers[l];
+        if (dense_store_.enabled()) {
+            dense_store_.on_enter_layer_attn(l);
+        }
 
         for (uint32_t b = 0; b < B; ++b) {
             float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
@@ -1357,15 +1422,31 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
         }
 
         if (!lb.is_moe) {
-            for (uint32_t b = 0; b < B; ++b) {
-                float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
-                const float h_l2 = vec_l2_norm(hb, hp_.d_model);
-                kernels_.rmsnorm(h_norm_, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-                const uint32_t saved_gs = gen_steps_;
-                gen_steps_ = saved_gs + b;
-                execute_dense_ffn(l, base_pos + b, /*is_prefill=*/false, lb, h_norm_, h_l2, ffn_out_);
-                gen_steps_ = saved_gs;
-                for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
+            LayerBindings eff_lb = lb;
+            bool leased = false;
+            if (dense_store_.is_streamed(l)) {
+                leased = dense_store_.acquire_layer(
+                    l, &eff_lb.w_gate.ptr, &eff_lb.w_up.ptr, &eff_lb.w_down.ptr,
+                    &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                    &stats_.cold_bytes_read, &stats_.io_stall_ms);
+            } else if (dense_store_.enabled() && dense_store_.is_pinned(l)) {
+                stats_.physical_slot_hits++;
+            }
+
+            if (!dense_store_.is_streamed(l) || leased) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+                    const float h_l2 = vec_l2_norm(hb, hp_.d_model);
+                    kernels_.rmsnorm(h_norm_, hb, eff_lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                    const uint32_t saved_gs = gen_steps_;
+                    gen_steps_ = saved_gs + b;
+                    execute_dense_ffn(l, base_pos + b, /*is_prefill=*/false, eff_lb, h_norm_, h_l2, ffn_out_);
+                    gen_steps_ = saved_gs;
+                    for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
+                }
+            }
+            if (leased) {
+                dense_store_.release_layer(l);
             }
         } else {
             for (uint32_t b = 0; b < B; ++b) {
@@ -1407,6 +1488,9 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
         }
     }
 
+    if (dense_store_.enabled()) {
+        dense_store_.prefetch_first_streamed_layer();
+    }
     for (uint32_t b = 0; b < B; ++b) {
         const float* hb  = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
         float* hn_dst    = spec_h_norm_ + static_cast<size_t>(b) * hp_.d_model;
@@ -1438,6 +1522,9 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
         const LayerBindings& lb = bindings_.layers[l];
+        if (dense_store_.enabled()) {
+            dense_store_.on_enter_layer_attn(l);
+        }
 
         // --------------------------------------------------------------------
         // 1. Batched Attention Block across all B tokens
@@ -1568,69 +1655,85 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
         // 2. Batched FFN Block (Dense or Layer-Major MoE) across all B tokens
         // --------------------------------------------------------------------
         if (!lb.is_moe) {
-            const uint32_t n_ff        = lb.w_up.rows;
-            const ActKind  act         = lb.w_gate.ptr ? hp_.act_kind : ActKind::RELU2;
-            const bool     need_up_q8k = ggml_uses_q8_K(lb.w_up.type) || (lb.w_gate.ptr && ggml_uses_q8_K(lb.w_gate.type));
-            const bool     need_up_q80 = ggml_uses_q8_0(lb.w_up.type) || (lb.w_gate.ptr && ggml_uses_q8_0(lb.w_gate.type));
-            const uint32_t dm_q8k      = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
-            const uint32_t dm_q80      = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
-
-            for (uint32_t b = 0; b < B; ++b) {
-                float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
-                kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.ffn_norm_f32, d_m, hp_.rms_eps);
-                if (lb.w_up.hadamard_fwd && hp_.hadamard.enabled) {
-                    prism_fwht_forward(xn, had_buf_, d_m, hp_.hadamard.block_size, hp_.hadamard.find_signs(d_m));
-                    std::memcpy(xn, had_buf_, d_m * sizeof(float));
-                }
-                if (dm_q8k && need_up_q8k) {
-                    kernels_.quantize_q8_K(xn, pf_q8k_ + static_cast<size_t>(b) * dm_q8k, d_m, nullptr, nullptr);
-                }
-                if (dm_q80 && need_up_q80) {
-                    kernels_.quantize_q8_0(xn, pf_q80_ + static_cast<size_t>(b) * dm_q80, d_m, nullptr);
-                }
+            LayerBindings eff_lb = lb;
+            bool leased = false;
+            if (dense_store_.is_streamed(l)) {
+                leased = dense_store_.acquire_layer(
+                    l, &eff_lb.w_gate.ptr, &eff_lb.w_up.ptr, &eff_lb.w_down.ptr,
+                    &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                    &stats_.cold_bytes_read, &stats_.io_stall_ms);
+            } else if (dense_store_.enabled() && dense_store_.is_pinned(l)) {
+                stats_.physical_slot_hits++;
             }
 
-            parallel_gemm_gate_up(lb.w_gate, lb.w_up, act, pf_ffn_in_, d_m,
-                                  pf_q8k_, pf_q80_, pf_ffn_gate_, pf_ffn_up_, n_ff, B);
+            if (!dense_store_.is_streamed(l) || leased) {
+                const uint32_t n_ff        = eff_lb.w_up.rows;
+                const ActKind  act         = eff_lb.w_gate.ptr ? hp_.act_kind : ActKind::RELU2;
+                const bool     need_up_q8k = ggml_uses_q8_K(eff_lb.w_up.type) || (eff_lb.w_gate.ptr && ggml_uses_q8_K(eff_lb.w_gate.type));
+                const bool     need_up_q80 = ggml_uses_q8_0(eff_lb.w_up.type) || (eff_lb.w_gate.ptr && ggml_uses_q8_0(eff_lb.w_gate.type));
+                const uint32_t dm_q8k      = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
+                const uint32_t dm_q80      = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
 
-            const uint32_t n_panels    = n_ff / 256;
-            const bool     use_skip    = (ard_.mode() != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) &&
-                                         (n_panels <= 64) && !lb.w_down.hadamard_fwd;
-            const bool     need_dn_q8k = ggml_uses_q8_K(lb.w_down.type);
-            const bool     need_dn_q80 = ggml_uses_q8_0(lb.w_down.type);
-            const uint32_t ff_q8k      = (n_ff % QK_K == 0) ? (n_ff / QK_K) : 0u;
-            const uint32_t ff_q80      = (n_ff % QK8_0 == 0) ? (n_ff / QK8_0) : 0u;
-            uint64_t       zmasks[kPrefillChunk] = {};
-
-            for (uint32_t b = 0; b < B; ++b) {
-                float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
-                if (lb.w_down.hadamard_fwd && hp_.hadamard.enabled) {
-                    prism_fwht_forward(mid_b, had_buf_, n_ff, hp_.hadamard.block_size,
-                                       hp_.hadamard.find_signs(n_ff));
-                    std::memcpy(mid_b, had_buf_, n_ff * sizeof(float));
-                }
-                if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
-                    kernels_.quantize_q8_K(mid_b, pf_q8k_ + static_cast<size_t>(b) * ff_q8k, n_ff,
-                                           use_skip ? &zmasks[b] : nullptr, nullptr);
-                }
-                if (ff_q80 && need_dn_q80) {
-                    kernels_.quantize_q8_0(mid_b, pf_q80_ + static_cast<size_t>(b) * ff_q80, n_ff,
-                                           (use_skip && !need_dn_q8k) ? &zmasks[b] : nullptr);
-                }
-                if (use_skip) {
-                    stats_.ard_panels_total += n_panels;
-                    for (uint32_t p = 0; p < n_panels; ++p) {
-                        stats_.ard_panels_omitted += ((zmasks[b] >> p) & 1ULL);
+                for (uint32_t b = 0; b < B; ++b) {
+                    float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
+                    kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m, eff_lb.ffn_norm_f32, d_m, hp_.rms_eps);
+                    if (eff_lb.w_up.hadamard_fwd && hp_.hadamard.enabled) {
+                        prism_fwht_forward(xn, had_buf_, d_m, hp_.hadamard.block_size, hp_.hadamard.find_signs(d_m));
+                        std::memcpy(xn, had_buf_, d_m * sizeof(float));
+                    }
+                    if (dm_q8k && need_up_q8k) {
+                        kernels_.quantize_q8_K(xn, pf_q8k_ + static_cast<size_t>(b) * dm_q8k, d_m, nullptr, nullptr);
+                    }
+                    if (dm_q80 && need_up_q80) {
+                        kernels_.quantize_q8_0(xn, pf_q80_ + static_cast<size_t>(b) * dm_q80, d_m, nullptr);
                     }
                 }
-            }
 
-            parallel_gemm(lb.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_, d_m, B,
-                          use_skip ? zmasks : nullptr);
-            for (uint32_t b = 0; b < B; ++b) {
-                float*       hb = pf_h_ + static_cast<size_t>(b) * d_m;
-                const float* ob = pf_ffn_out_ + static_cast<size_t>(b) * d_m;
-                for (uint32_t i = 0; i < d_m; ++i) hb[i] += ob[i];
+                parallel_gemm_gate_up(eff_lb.w_gate, eff_lb.w_up, act, pf_ffn_in_, d_m,
+                                      pf_q8k_, pf_q80_, pf_ffn_gate_, pf_ffn_up_, n_ff, B);
+
+                const uint32_t n_panels    = n_ff / 256;
+                const bool     use_skip    = (ard_.mode() != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) &&
+                                             (n_panels <= 64) && !eff_lb.w_down.hadamard_fwd;
+                const bool     need_dn_q8k = ggml_uses_q8_K(eff_lb.w_down.type);
+                const bool     need_dn_q80 = ggml_uses_q8_0(eff_lb.w_down.type);
+                const uint32_t ff_q8k      = (n_ff % QK_K == 0) ? (n_ff / QK_K) : 0u;
+                const uint32_t ff_q80      = (n_ff % QK8_0 == 0) ? (n_ff / QK8_0) : 0u;
+                uint64_t       zmasks[kPrefillChunk] = {};
+
+                for (uint32_t b = 0; b < B; ++b) {
+                    float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
+                    if (eff_lb.w_down.hadamard_fwd && hp_.hadamard.enabled) {
+                        prism_fwht_forward(mid_b, had_buf_, n_ff, hp_.hadamard.block_size,
+                                           hp_.hadamard.find_signs(n_ff));
+                        std::memcpy(mid_b, had_buf_, n_ff * sizeof(float));
+                    }
+                    if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
+                        kernels_.quantize_q8_K(mid_b, pf_q8k_ + static_cast<size_t>(b) * ff_q8k, n_ff,
+                                               use_skip ? &zmasks[b] : nullptr, nullptr);
+                    }
+                    if (ff_q80 && need_dn_q80) {
+                        kernels_.quantize_q8_0(mid_b, pf_q80_ + static_cast<size_t>(b) * ff_q80, n_ff,
+                                               (use_skip && !need_dn_q8k) ? &zmasks[b] : nullptr);
+                    }
+                    if (use_skip) {
+                        stats_.ard_panels_total += n_panels;
+                        for (uint32_t p = 0; p < n_panels; ++p) {
+                            stats_.ard_panels_omitted += ((zmasks[b] >> p) & 1ULL);
+                        }
+                    }
+                }
+
+                parallel_gemm(eff_lb.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_, d_m, B,
+                              use_skip ? zmasks : nullptr);
+                for (uint32_t b = 0; b < B; ++b) {
+                    float*       hb = pf_h_ + static_cast<size_t>(b) * d_m;
+                    const float* ob = pf_ffn_out_ + static_cast<size_t>(b) * d_m;
+                    for (uint32_t i = 0; i < d_m; ++i) hb[i] += ob[i];
+                }
+            }
+            if (leased) {
+                dense_store_.release_layer(l);
             }
         } else {
             float pf_h_l2[kPrefillChunk];
@@ -1736,6 +1839,9 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
             std::memcpy(h_pre_norm_, h_last, hp_.d_model * sizeof(float));
 
             if (offset + B == n_tokens) {
+                if (dense_store_.enabled()) {
+                    dense_store_.prefetch_first_streamed_layer();
+                }
                 kernels_.rmsnorm(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
                 float* dst_l = out_logits ? out_logits : logits_buf_;
                 const float* x_lm = prepare_act_for_weights(
@@ -1753,8 +1859,8 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
 
     stats_.prefill_tokens += n_tokens;
     stats_.prefill_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
-    if (physical_store_.consume_io_error()) {
-        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during MoE prefill");
+    if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
+        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during prefill");
         return MOKSHA_ERR_IO;
     }
     return MOKSHA_OK;
@@ -1771,8 +1877,8 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     }
 
     forward_single_token_internal(token_id, pos, /*policy_votes=*/true, out_logits);
-    if (physical_store_.consume_io_error()) {
-        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during MoE decode_step");
+    if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
+        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during decode_step");
         return MOKSHA_ERR_IO;
     }
     kv_.advance_pos(1);
@@ -1933,7 +2039,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             forward_nextn_step(pf_h_prev_ + hp_.d_model, input_token, nextn_kv_pos_++, nextn_h_, nullptr);
         }
         forward_single_token_internal(input_token, base_pos, /*policy_votes=*/true, logits_buf_);
-        if (physical_store_.consume_io_error()) {
+        if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
             std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during speculative decode");
             return MOKSHA_ERR_IO;
         }
@@ -1967,7 +2073,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
 
     // Single-pass Layer-Major verification across all B tokens (1 SSD load per expert!)
     forward_verify_batch_internal(batch_toks, B, base_pos);
-    if (physical_store_.consume_io_error()) {
+    if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
         (void)kv_.rollback_to(base_pos, 0);
         logical_cache_.restore_snapshot();
         ard_.restore_snapshot();
@@ -2147,7 +2253,7 @@ size_t MokshaEngine::export_route_trace(uint8_t* out_buf, size_t cap) const noex
 }
 
 uint64_t MokshaEngine::trim_memory(uint64_t target_free_bytes) noexcept {
-    return physical_store_.trim_memory(target_free_bytes);
+    return physical_store_.trim_memory(target_free_bytes) + dense_store_.trim_memory();
 }
 
 void MokshaEngine::reset_kv() noexcept {
