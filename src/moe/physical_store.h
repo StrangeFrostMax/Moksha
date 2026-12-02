@@ -4,6 +4,8 @@
 #include "include/moksha.h"
 #include "src/core/arena.h"
 #include "src/moe/expert_index.h"
+#include "src/moe/logical_cache.h"
+#include "src/moe/expert_policy.h"
 #include "src/pal/pal.h"
 
 namespace moksha {
@@ -37,7 +39,17 @@ public:
 
     bool init(const GgufReader& gguf, const ModelHParams& hp, const ExpertIndex& index,
               moksha_io_regime_t regime, float slot_fraction, uint32_t io_threads,
-              StaticArena& arena, float bitplane_tail_threshold = 0.0f) noexcept;
+              StaticArena& arena, float bitplane_tail_threshold = 0.0f,
+              const ExpertPolicyConfig* policy = nullptr) noexcept;
+
+    // Observation hook from the engine's routing step (activation heat + leases).
+    void observe_route(uint32_t layer, const SelectedExpert* sel, uint32_t k,
+                       uint32_t tick) noexcept;
+    const ExpertPolicy& policy() const noexcept { return policy_; }
+    uint32_t policy_tick() const noexcept { return policy_tick_; }
+    uint32_t policy_pins() const noexcept { return policy_pins_; }
+    void advance_policy_tick() noexcept { policy_tick_++; }
+    void reset_policy() noexcept { policy_.reset(); policy_tick_ = 1; }
     void shutdown() noexcept;
 
     uint64_t plane0_reads() const noexcept { return plane0_reads_; }
@@ -94,10 +106,15 @@ private:
         uint64_t  last_touch;
     };
 
-    void     unpack_sidecar_slot_if_needed(uint16_t s) noexcept;
+    void     unpack_sidecar_slot_if_needed(uint8_t* slot, const ExpertEntry& ent,
+                                          bool p0_only) noexcept;
     void     upgrade_slot_plane1_sync(uint16_t s, uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
     void     drain_completed_io(bool wait_at_least_one) noexcept;
     uint16_t alloc_victim_slot(bool for_stage_prefetch) noexcept;
+    // Smallest activation heat among currently evictable HOT slots (bound = +inf
+    // when nothing is evictable). Drives the admission comparison.
+    uint32_t min_evictable_heat() const noexcept;
+    bool     has_free_hot_slot() const noexcept;
     void     evict_slot(uint16_t s) noexcept;
 
     const GgufReader*  gguf_           = nullptr;
@@ -116,6 +133,8 @@ private:
 
     uint8_t*           slot_arena_     = nullptr;
     uint8_t*           bp_scratch_     = nullptr; // 4096B-aligned scratch for sidecar unpack
+    uint8_t*           bypass_buf_     = nullptr; // v1.6 admission-veto transient stream target
+    bool               plane0_only_active_ = false;
     uint16_t*          slot_table_     = nullptr;
     SlotMeta*          slots_          = nullptr;
     uint64_t           access_tick_    = 1;
@@ -123,6 +142,9 @@ private:
     float              bp_tail_thresh_ = 0.0f;
     uint64_t           plane0_reads_   = 0;
     uint64_t           plane1_upgrades_= 0;
+    ExpertPolicy       policy_{};
+    uint32_t           policy_tick_    = 1;
+    uint32_t           policy_pins_    = 0;
 };
 
 } // namespace moksha

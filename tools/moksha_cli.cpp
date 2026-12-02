@@ -40,6 +40,8 @@ void print_usage(const char* prog) {
         "  --ard <mode>          ARD v0.2: off | exact | cert | gate | ucb (default: exact)\n"
         "  --ard-eps <float>     ARD omission tolerance (default: 0.015)\n"
         "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall, 0 = dense (max %u)\n"
+        "  --expert-policy <m>   Adaptive expert residency (v1.6): csv of lease,victims,admission\n"
+        "  --expert-pins <K>     Pin the K hottest experts per MoE layer (0 = none)\n"
         "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
         "\n"
         "Speculative decoding\n"
@@ -298,6 +300,20 @@ int main(int argc, char** argv) {
                              "[moksha] --kv-top-m %u clamped to the recall-index cap of %u positions\n",
                              requested, MOKSHA_KV_MAX_RECALL);
             }
+        } else if (!std::strcmp(a, "--expert-policy") && i + 1 < argc) {
+            const char* m = argv[++i];
+            uint32_t mask = 0;
+            if (std::strstr(m, "lease")) mask |= 1u;
+            if (std::strstr(m, "victims") || std::strstr(m, "rank")) mask |= 2u;
+            if (std::strstr(m, "admission") || std::strstr(m, "admit")) mask |= 4u;
+            if (!std::strstr(m, "none") && mask == 0 && std::strcmp(m, "off") != 0) {
+                std::fprintf(stderr, "[moksha] --expert-policy: unknown selector '%s' "
+                                     "(use lease,victims,admission or none)\n", m);
+                return 1;
+            }
+            cfg.expert_policy_mask = mask;
+        } else if (!std::strcmp(a, "--expert-pins") && i + 1 < argc) {
+            cfg.expert_policy_pins = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--vulkan-uma")) {
             cfg.enable_vulkan_uma = true;
         } else if (!std::strcmp(a, "--telemetry") && i + 1 < argc) {
@@ -464,6 +480,20 @@ int main(int argc, char** argv) {
 
     moksha_stats_t st{};
     moksha_get_stats(ctx, &st);
+    // Reproducibility fingerprint: the SHA-256 of the raw route trace. Anyone can
+    // re-derive it from `moksha_export_route_trace()` output with sha256sum.
+    char     route_hex[65] = "none (no routed experts)";
+    { 
+        uint8_t dig[32];
+        if (moksha_route_digest(ctx, dig) == 32) {
+            static const char kHex[] = "0123456789abcdef";
+            for (size_t i = 0; i < 32; ++i) {
+                route_hex[i * 2 + 0] = kHex[(dig[i] >> 4) & 0xFu];
+                route_hex[i * 2 + 1] = kHex[dig[i] & 0xFu];
+            }
+            route_hex[64] = '\0';
+        }
+    }
     const double pf_tps  = (st.prefill_ms > 0.0) ? (1000.0 * double(st.prefill_tokens) / st.prefill_ms) : 0.0;
     const double dec_tps = (st.decode_ms > 0.0)  ? (1000.0 * double(st.decode_tokens)  / st.decode_ms)  : 0.0;
 
@@ -476,7 +506,10 @@ int main(int argc, char** argv) {
         "  MoE L/P Cache   : L hits %llu/%llu | P hits %llu, misses %llu | Cold I/O %.2f MiB\n"
         "  Bitplanes       : Plane-0 reads %llu | Plane-1 upgrades %llu\n"
         "  Speculation     : %llu verify steps | %llu accepted tokens\n"
-        "  ARD v0.2 Panels : %llu / %llu superblocks omitted\n",
+        "  ARD v0.2 Panels : %llu / %llu superblocks omitted\n"
+        "  Expert Policy   : leases reused %llu | heat-ranked victims %llu | "
+        "admission bypass %llu | pins %llu\n"
+        "  Route Digest    : %s\n",
         max_seq, double(moksha_kv_bytes(ctx)) / (1024.0 * 1024.0),
         moksha_effective_layers(ctx), cfg.loop_count ? cfg.loop_count : 1u,
         static_cast<unsigned long long>(st.prefill_tokens), st.prefill_ms, pf_tps,
@@ -493,7 +526,12 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(st.spec_verify_steps),
         static_cast<unsigned long long>(st.spec_accepted_tokens),
         static_cast<unsigned long long>(st.ard_panels_omitted),
-        static_cast<unsigned long long>(st.ard_panels_total));
+        static_cast<unsigned long long>(st.ard_panels_total),
+        static_cast<unsigned long long>(st.policy_lease_reuse),
+        static_cast<unsigned long long>(st.policy_balanced_picks),
+        static_cast<unsigned long long>(st.policy_admission_bypass),
+        static_cast<unsigned long long>(st.policy_pinned_experts),
+        route_hex);
 
     std::free(logits);
     std::free(recent);

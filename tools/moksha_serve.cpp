@@ -42,6 +42,8 @@ void print_usage(const char* prog) {
         "  --ram-gb <GB>          Static arena budget in GiB (fractions allowed)\n"
         "  --kv <mode>            fp16 | roto4 | turbo4 | roto3 | turbo3 (default: roto4)\n"
         "  --kv-top-m <N>         Sparse recall budget per head, 0 = dense (max %u)\n"
+        "  --expert-policy <csv>  lease,victims,admission (adaptive expert residency)\n"
+        "  --expert-pins <K>      Pin the K hottest experts per MoE layer\n"
         "  --regime <mode>        auto | resident | paged\n"
         "  --slot-frac <0..1>     Fraction of experts / Dense FFN layers pinned in RAM\n"
         "  --threads <N>          Compute threads (0 = auto physical cores)\n"
@@ -135,6 +137,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[moksha-serve] unknown --kv mode: %s\n", v);
                 return 1;
             }
+        } else if (!std::strcmp(a, "--expert-policy") && i + 1 < argc) {
+            const char* m = argv[++i];
+            uint32_t mask = 0;
+            if (std::strstr(m, "lease")) mask |= 1u;
+            if (std::strstr(m, "victims") || std::strstr(m, "rank")) mask |= 2u;
+            if (std::strstr(m, "admission") || std::strstr(m, "admit")) mask |= 4u;
+            cfg.expert_policy_mask = mask;
+        } else if (!std::strcmp(a, "--expert-pins") && i + 1 < argc) {
+            cfg.expert_policy_pins = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--kv-top-m")) {
             if (!next(&v)) return 1;
             cfg.kv_sparse_top_m = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));

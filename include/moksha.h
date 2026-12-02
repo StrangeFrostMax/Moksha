@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 #define MOKSHA_VERSION_MAJOR 1
-#define MOKSHA_VERSION_MINOR 5
+#define MOKSHA_VERSION_MINOR 6
 #define MOKSHA_VERSION_PATCH 0
 
 typedef enum moksha_status {
@@ -97,6 +97,21 @@ typedef struct moksha_config {
     bool               loop_renorm;            // Renorm between loops (default false)
     const char*        loop_last_weight;       // Optional GGUF tensor name (final-loop scale)
     const char*        loop_mid_weight;        // Optional GGUF tensor name (mid-loop scale)
+    // ------------------------------------------------------------------------
+    // Activation-aware expert policy (v1.6): rank-aware CPU/iGPU residency.
+    //   Routed experts are ranked per layer by an EMA of the router mass they
+    //   actually receive ("activation heat") instead of by raw read recency, so
+    //   slot victims are chosen in activation space. expert_policy_pins > 0
+    //   additionally pins the K highest-heat experts per MoE layer so they are
+    //   never evicted -- the CPU-side half of activation-aware CPU/GPU balancing
+    //   (the iGPU half needs a Vulkan device and a runtime crossover probe).
+    //   Routing, arithmetic order and logits are unchanged: only residency moves.
+    //   Gate B (0-byte RESIDENT vs PAGED determinism) holds with this enabled.
+    //   expert_policy_mask: bit0 temporal leases, bit1 heat-ranked victims,
+    //   bit2 admission veto. 0 = everything off == v1.5.0 behaviour.
+    // ------------------------------------------------------------------------
+    uint32_t           expert_policy_pins;     // 0 = off; K = pinned hottest experts per MoE layer
+    uint32_t           expert_policy_mask;     // 0 = off; bitmask of policy mechanisms (see above)
 } moksha_config_t;
 
 // Upper bound on kv_sparse_top_m / --kv-top-m (positions recalled per KV head and token)
@@ -134,6 +149,11 @@ typedef struct moksha_stats {
     uint64_t bitplane_plane1_upgrades;
     uint64_t arena_bytes_used;
     uint64_t arena_bytes_capacity;
+    // v1.6 activation-aware expert policy (all zero unless --expert-policy is on)
+    uint64_t policy_lease_reuse;      // expert re-selected while still inside its residency lease
+    uint64_t policy_balanced_picks;   // slot victims chosen by activation heat instead of read age
+    uint64_t policy_admission_bypass; // cold misses streamed transiently instead of evicting a hot slot
+    uint64_t policy_pinned_experts;   // experts currently protected by --expert-pins (per MoE layer)
 } moksha_stats_t;
 
 // ============================================================================
@@ -210,6 +230,12 @@ int32_t          moksha_sample(moksha_context_t* ctx, const float* logits,
 
 // Export full per-layer routed expert trace (for Gate B bit-exact determinism verification)
 size_t           moksha_export_route_trace(const moksha_context_t* ctx, uint8_t* out_buf, size_t cap);
+
+// SHA-256 (FIPS 180-4) over the exported route trace -- a 32-byte reproducibility
+// commitment. Verification is a plain `sha256sum` of the raw trace bytes. Returns 32
+// on success, 0 when nothing has been routed yet. This is an integrity fingerprint,
+// NOT a zero-knowledge or hardware-attestation proof.
+size_t           moksha_route_digest(const moksha_context_t* ctx, uint8_t out_digest[32]);
 
 // Mobile/OS memory-pressure elasticity hook (mzCache): discards up to target_free_bytes from P-arena
 // without ever altering Logical Cache L or model outputs!
