@@ -17,6 +17,7 @@ KernelTable select_kernels_once() noexcept {
         }
     }
 #elif defined(__aarch64__) || defined(_M_ARM64)
+    fill_arm_neon_base_kernels(&tbl);
     if (cpu.has_arm_dotprod) {
         fill_arm_dotprod_kernels(&tbl);
     }

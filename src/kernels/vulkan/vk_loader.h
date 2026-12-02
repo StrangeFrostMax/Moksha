@@ -12,8 +12,9 @@ class ThreadPool;
 // Zero-SDK Dynamic Vulkan 1.3 UMA Loader, SPIR-V Compute Pipeline & COPE
 // Dynamically probes libvulkan.so.1 / vulkan-1.dll at runtime without requiring
 // Vulkan headers or SDK at build time. Compiles the pre-assembled SPIR-V 1.3
-// compute pipeline, imports StaticArena zero-copy via VK_EXT_external_memory_host,
-// and dispatches prefill GEMM above COPE crossover N* (with seamless CPU fallback).
+// F32 GEMM compute pipeline, imports StaticArena zero-copy via coherent
+// VK_EXT_external_memory_host, and dispatches F32 prefill GEMMs above COPE
+// crossover N* (quantized weights and N < N* route to CPU SIMD).
 // ============================================================================
 struct VulkanUmaContext {
     void*    lib_handle             = nullptr;

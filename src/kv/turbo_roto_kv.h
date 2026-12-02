@@ -49,8 +49,9 @@ struct BlockRoto3 {           // 14 bytes per 32 dims -> 4.57x vs FP16 (64 B)
 static_assert(sizeof(BlockRoto3) == 14, "BlockRoto3 size mismatch");
 #pragma pack(pop)
 
-// Byte stride per KV head vector for a given mode (head_dim must be multiple of 32 for compressed modes)
+// Byte stride per Key / Value head vector for a given mode (head_dim must be multiple of 32 for compressed modes)
 size_t kv_vec_bytes(moksha_kv_mode_t mode, uint32_t head_dim) noexcept;
+size_t kv_val_vec_bytes(moksha_kv_mode_t mode, uint32_t head_dim) noexcept;
 
 uint64_t make_kv_head_seed(uint32_t layer, uint32_t kv_head) noexcept;
 

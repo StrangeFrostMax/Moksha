@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+option(MOKSHA_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -13,11 +15,15 @@ endif()
 if(MSVC)
     string(REGEX REPLACE "/EH[a-zA-Z-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     add_compile_options($<$<CONFIG:Release>:/O2> /GR- /W3 /wd4100 /wd4244 /wd4267 /wd4324 /wd4530)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|x64")
         add_compile_options(/arch:AVX2)
     endif()
 else()
-    add_compile_options(-O3 -Wall -Wextra -Wno-unused-parameter)
+    add_compile_options($<$<CONFIG:Release>:-O3> -Wall -Wextra -Werror -Wno-unused-parameter)
+    if(MOKSHA_SANITIZE)
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address,undefined)
+    endif()
 endif()
 
 set(MOKSHA_SRCS
@@ -58,14 +64,14 @@ else()
     list(APPEND MOKSHA_SRCS src/pal/pal_linux.cpp)
 endif()
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|x64")
     list(APPEND MOKSHA_SRCS
         src/kernels/x86_avx2_vnni/gemv_vnni.cpp
         src/kernels/x86_avx2_vnni/gemv_lut_pshufb.cpp
         src/kernels/x86_avx2_vnni/swiglu_fused.cpp
         src/kernels/x86_avx2_vnni/attn_avx2.cpp
     )
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
     list(APPEND MOKSHA_SRCS
         src/kernels/arm_neon/gemv_dotprod.cpp
         src/kernels/arm_neon/gemv_i8mm.cpp
@@ -124,6 +130,7 @@ foreach(t
     test_gateD_phase2_tasks
     test_gateE_prism_qwen35
     test_kv_mrr
+    test_gateF_hardening
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

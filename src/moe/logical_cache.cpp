@@ -6,7 +6,7 @@ namespace moksha {
 bool LogicalCache::init(const ModelHParams& hp, uint32_t n_logical_per_layer, float beta,
                         StaticArena& arena) noexcept {
     if (!hp.is_moe()) return true;
-    n_layers_       = hp.n_layers;
+    n_layers_       = hp.n_layers + hp.nextn_predict_layers;
     n_experts_      = hp.n_experts;
     n_null_experts_ = hp.n_null_experts;
     top_k_          = hp.n_experts_used;

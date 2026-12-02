@@ -9,7 +9,8 @@ namespace moksha {
 void neon_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
 void neon_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                        uint32_t pos, float freq_base, bool neox_style) noexcept;
-void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n) noexcept;
+void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n,
+                    float swiglu_limit) noexcept;
 void neon_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
                         GgmlType up_t, const void* w_up,
                         const float* x_f32, const block_q8_K* x_q8k, const block_q8_0* x_q80,

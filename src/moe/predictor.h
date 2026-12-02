@@ -13,12 +13,14 @@ namespace moksha {
 // STAGE ring DMA prefetching while layer l executes.
 // ============================================================================
 struct FatePredictor {
-    // Predict top_n most probable experts for future_layer given current hidden state h_cur
+    // Predict top_n most probable real experts for future_layer given current hidden state h_cur
     static uint32_t predict_layer_experts(const ModelHParams& hp, const KernelTable& kernels,
                                           GgmlType router_type, const void* future_router_weights,
                                           const float* future_ffn_norm_weights,
                                           const float* h_cur, uint32_t top_n,
-                                          uint32_t* out_expert_ids) noexcept;
+                                          uint32_t* out_expert_ids,
+                                          bool router_hadamard_fwd = false,
+                                          const float* router_bias_f32 = nullptr) noexcept;
 };
 
 } // namespace moksha

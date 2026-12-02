@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -50,6 +51,10 @@ void* vm_alloc(size_t size_bytes) {
         (void)madvise(p, aligned, MADV_HUGEPAGE);
     }
 #endif
+#if defined(PR_SET_VMA) && defined(PR_SET_VMA_ANON_NAME)
+    (void)prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<unsigned long>(p),
+                static_cast<unsigned long>(aligned), reinterpret_cast<unsigned long>("moksha_arena"));
+#endif
     return p;
 }
 
@@ -60,11 +65,11 @@ void vm_free(void* ptr, size_t size_bytes) {
 }
 
 size_t vm_discard(void* ptr, size_t size_bytes) {
-    if (!ptr || size_bytes == 0) return 0;
+    if (!ptr || size_bytes < kSectorSize) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t page_start = align_up_u64(addr, kSectorSize);
     const uintptr_t end = addr + size_bytes;
-    if (end <= page_start + kSectorSize) return 0;
+    if (end < page_start + kSectorSize) return 0;
     const size_t discard_len = ((end - page_start) / kSectorSize) * kSectorSize;
     if (madvise(reinterpret_cast<void*>(page_start), discard_len, MADV_DONTNEED) == 0) {
         return discard_len;
@@ -136,13 +141,13 @@ void file_close(FileHandle* fh) {
 bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offset, bool use_direct) {
     if (!fh || fh->os_fd < 0 || !dst) return false;
     if (len == 0) return true;
+    if (offset > fh->file_size || len > fh->file_size - offset) return false;
 
     const bool aligned_for_direct =
         use_direct && fh->direct_io_active &&
         ((reinterpret_cast<uintptr_t>(dst) & (kSectorSize - 1)) == 0) &&
         ((offset & (kSectorSize - 1)) == 0) &&
-        ((len & (kSectorSize - 1)) == 0) &&
-        (offset + len <= fh->file_size);
+        ((len & (kSectorSize - 1)) == 0);
 
     const int fd = aligned_for_direct ? static_cast<int>(fh->os_direct_fd) : static_cast<int>(fh->os_fd);
     uint8_t* out = static_cast<uint8_t*>(dst);
@@ -150,21 +155,12 @@ bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offse
     uint64_t cur_off = offset;
 
     while (remaining > 0) {
-        const size_t to_read = (cur_off < fh->file_size)
-                                   ? ((cur_off + remaining <= fh->file_size)
-                                          ? remaining
-                                          : static_cast<size_t>(fh->file_size - cur_off))
-                                   : 0;
-        if (to_read == 0) {
-            std::memset(out, 0, remaining);
-            break;
-        }
-        ssize_t got = ::pread(fd, out, to_read, static_cast<off_t>(cur_off));
+        ssize_t got = ::pread(fd, out, remaining, static_cast<off_t>(cur_off));
         if (got < 0) {
             if (errno == EINTR) continue;
             if (fd == fh->os_direct_fd) {
                 // Seamless fallback to buffered fd if filesystem rejects O_DIRECT
-                ssize_t got2 = ::pread(static_cast<int>(fh->os_fd), out, to_read, static_cast<off_t>(cur_off));
+                ssize_t got2 = ::pread(static_cast<int>(fh->os_fd), out, remaining, static_cast<off_t>(cur_off));
                 if (got2 <= 0) return false;
                 got = got2;
             } else {
@@ -172,8 +168,7 @@ bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offse
             }
         }
         if (got == 0) {
-            std::memset(out, 0, remaining);
-            break;
+            return false; // Unexpected short read / truncated file — never fabricate zeroed weights!
         }
         out += got;
         cur_off += static_cast<uint64_t>(got);
@@ -211,6 +206,7 @@ struct AsyncIoQueue {
     io_uring_cqe*     cqes          = nullptr;
 #endif
     bool              direct_disabled = false;
+    std::atomic<bool> io_error{false};
 
     // Threaded pread fallback ring (used when container seccomp blocks io_uring)
     static constexpr uint32_t kMaxRing       = 256;
@@ -254,7 +250,9 @@ void* io_worker_main(void* raw) {
         q->req_count--;
         pthread_mutex_unlock(&q->mtx);
 
-        (void)file_pread_sync(q->fh, req.dst, req.len, req.offset, true);
+        if (!file_pread_sync(q->fh, req.dst, req.len, req.offset, true)) {
+            q->io_error.store(true, std::memory_order_relaxed);
+        }
 
         pthread_mutex_lock(&q->mtx);
         q->done_tags[q->done_tail] = req.user_tag;
@@ -340,7 +338,15 @@ AsyncIoQueue* io_queue_create(const FileHandle* fh, uint32_t queue_depth, uint32
     q->qdepth = (queue_depth < 8) ? 8 : ((queue_depth > 128) ? 128 : queue_depth);
 
 #if MOKSHA_HAS_LINUX_URING_HDR && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-    if (try_init_uring(q, q->qdepth * 2)) {
+#if defined(__ANDROID__)
+    // Android 12+ Zygote seccomp-bpf kills app UIDs (>= 10000) with SIGSYS on io_uring_setup
+    // unless explicitly opted-in on non-sandboxed shell/root environments.
+    const char* env_ur = std::getenv("MOKSHA_ANDROID_ENABLE_URING");
+    const bool allow_uring = (::getuid() < 10000u) || (env_ur && std::strcmp(env_ur, "1") == 0);
+#else
+    const bool allow_uring = true;
+#endif
+    if (allow_uring && try_init_uring(q, q->qdepth * 2)) {
         return q;
     }
 #endif
@@ -511,15 +517,14 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
                     if (cqe.res == -EINVAL) {
                         q->direct_disabled = true;
                     }
-                    // Recover deterministically via buffered pread so destination pages never hold stale/zero bytes
                     if (!file_pread_sync(q->fh, req.dst, req.len, req.offset, false)) {
-                        std::memset(req.dst, 0, req.len);
+                        q->io_error.store(true, std::memory_order_relaxed);
                     }
                 } else if (static_cast<size_t>(cqe.res) < clamp_len) {
                     const size_t got = static_cast<size_t>(cqe.res);
                     if (!file_pread_sync(q->fh, static_cast<uint8_t*>(req.dst) + got,
                                          clamp_len - got, req.offset + got, false)) {
-                        std::memset(static_cast<uint8_t*>(req.dst) + got, 0, clamp_len - got);
+                        q->io_error.store(true, std::memory_order_relaxed);
                     }
                 }
 
@@ -568,6 +573,10 @@ bool io_queue_uses_kernel_ring(const AsyncIoQueue* q) {
     return q ? q->use_uring : false;
 }
 
+bool io_queue_consume_error(AsyncIoQueue* q) {
+    return q ? q->io_error.exchange(false, std::memory_order_relaxed) : false;
+}
+
 void futex_wait(volatile uint32_t* addr, uint32_t expected_val) {
     (void)syscall(SYS_futex, const_cast<uint32_t*>(addr), FUTEX_WAIT_PRIVATE, expected_val,
                   nullptr, nullptr, 0);
@@ -610,6 +619,13 @@ uint64_t system_avail_ram_bytes() noexcept {
         }
         std::fclose(fp);
     }
+#if defined(_SC_AVPHYS_PAGES)
+    long av_pages = sysconf(_SC_AVPHYS_PAGES);
+    long psize    = sysconf(_SC_PAGE_SIZE);
+    if (av_pages > 0 && psize > 0) {
+        return static_cast<uint64_t>(av_pages) * static_cast<uint64_t>(psize);
+    }
+#endif
     return system_total_ram_bytes() / 2;
 }
 

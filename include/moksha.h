@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 #define MOKSHA_VERSION_MAJOR 1
-#define MOKSHA_VERSION_MINOR 1
+#define MOKSHA_VERSION_MINOR 2
 #define MOKSHA_VERSION_PATCH 0
 
 typedef enum moksha_status {
@@ -155,6 +155,8 @@ uint64_t         moksha_trim_memory(moksha_context_t* ctx, uint64_t target_free_
 
 void             moksha_get_stats(const moksha_context_t* ctx, moksha_stats_t* out_stats);
 const char*      moksha_status_string(moksha_status_t st);
+const char*      moksha_last_error(const moksha_context_t* ctx);
+const char*      moksha_version_string(void);
 
 #ifdef __cplusplus
 }

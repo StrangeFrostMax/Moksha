@@ -3,16 +3,19 @@
 # Strictly NO Python, NO external libs, NO exceptions, NO RTTI, NO AVX-512!
 # ============================================================================
 
-CXX      ?= g++
-AR       ?= ar
-CXXFLAGS := -std=c++20 -O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter -I. -pthread
-LDFLAGS  := -pthread -ldl -lm
+CXX            ?= g++
+AR             ?= ar
+OPT_FLAGS      ?= -O3
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
+CXXFLAGS       ?= -std=c++20 $(OPT_FLAGS) -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter -I. -pthread $(EXTRA_CXXFLAGS)
+LDFLAGS        ?= -pthread -ldl -lm $(EXTRA_LDFLAGS)
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-BUILD_DIR := build
-BIN_DIR   := build/bin
+BUILD_DIR  ?= build
+BIN_DIR    := $(BUILD_DIR)/bin
 LIB_MOKSHA := $(BUILD_DIR)/libmoksha.a
 
 CORE_SRCS := \
@@ -46,6 +49,9 @@ CORE_SRCS := \
 
 ifeq ($(UNAME_S),Linux)
     CORE_SRCS += src/pal/pal_linux.cpp
+else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
+    CORE_SRCS += src/pal/pal_windows.cpp
+    LDFLAGS := -pthread -lsynchronization $(EXTRA_LDFLAGS)
 endif
 
 ifeq ($(UNAME_M),x86_64)
@@ -56,11 +62,13 @@ ifeq ($(UNAME_M),x86_64)
         src/kernels/x86_avx2_vnni/attn_avx2.cpp
 endif
 
-ifeq ($(UNAME_M),aarch64)
+ifneq (,$(filter $(UNAME_M),aarch64 arm64))
     CORE_SRCS += \
         src/kernels/arm_neon/gemv_dotprod.cpp \
         src/kernels/arm_neon/gemv_i8mm.cpp \
         src/kernels/arm_neon/attn_neon.cpp
+$(BUILD_DIR)/src/kernels/arm_neon/gemv_dotprod.o: EXTRA_CXXFLAGS += -march=armv8.2-a+dotprod
+$(BUILD_DIR)/src/kernels/arm_neon/gemv_i8mm.o: EXTRA_CXXFLAGS += -march=armv8.2-a+dotprod+i8mm
 endif
 
 CORE_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
@@ -78,9 +86,10 @@ TESTS := \
 	$(BIN_DIR)/test_gateC_modern_moes \
 	$(BIN_DIR)/test_gateD_phase2_tasks \
 	$(BIN_DIR)/test_gateE_prism_qwen35 \
-	$(BIN_DIR)/test_kv_mrr
+	$(BIN_DIR)/test_kv_mrr \
+	$(BIN_DIR)/test_gateF_hardening
 
-.PHONY: all tools tests check clean
+.PHONY: all tools tests check check-asan clean
 
 all: $(LIB_MOKSHA) $(TOOLS) $(TESTS)
 
@@ -122,6 +131,12 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateD_phase2_tasks
 	$(BIN_DIR)/test_gateE_prism_qwen35
 	$(BIN_DIR)/test_kv_mrr
+	$(BIN_DIR)/test_gateF_hardening
+
+check-asan:
+	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
+		EXTRA_CXXFLAGS="-fsanitize=address,undefined" \
+		EXTRA_LDFLAGS="-fsanitize=address,undefined" check
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf build build-asan

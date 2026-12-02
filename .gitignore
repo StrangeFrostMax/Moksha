@@ -3,6 +3,8 @@ build/
 build-*/
 out/
 dist/
+releases/*.zip
+releases/*.tar.gz
 *.o
 *.d
 *.obj
@@ -14,10 +16,12 @@ dist/
 *.exe
 *.spv
 
-# Model artifacts, traces, and gate dumps
+# Model artifacts, traces, encrypted drafter logs, and gate dumps
 *.gguf
 *.moksha
 *.bp
+*.dek
+*.drlog
 *.bin
 !tests/fixtures/*.bin
 runs/

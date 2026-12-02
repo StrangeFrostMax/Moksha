@@ -85,7 +85,8 @@ void neon_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t 
     }
 }
 
-void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n) noexcept {
+void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n,
+                    float swiglu_limit) noexcept {
     if (kind == ActKind::RELU2) {
         const float* src = up ? up : gate;
         const float32x4_t z = vdupq_n_f32(0.0f);
@@ -100,8 +101,12 @@ void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out
         }
         return;
     }
-    if (kind == ActKind::SWIGLU) {
-        // Fast vectorized 5th-order exp(-g) for NEON FMA
+    if (kind == ActKind::SWIGLU || kind == ActKind::SWIGLU_OAI) {
+        const bool is_oai       = (kind == ActKind::SWIGLU_OAI);
+        const float lim         = (swiglu_limit > 0.0f) ? swiglu_limit : 7.0f;
+        const float32x4_t v_hi  = vdupq_n_f32(lim);
+        const float32x4_t v_lo  = vdupq_n_f32(-lim);
+        const float32x4_t nbeta = vdupq_n_f32(is_oai ? -1.702f : -1.0f);
         const float32x4_t log2e = vdupq_n_f32(1.44269504088896341f);
         const float32x4_t ln2   = vdupq_n_f32(0.6931471805599453f);
         const float32x4_t one   = vdupq_n_f32(1.0f);
@@ -109,30 +114,40 @@ void neon_act_fused(ActKind kind, const float* gate, const float* up, float* out
         const float32x4_t hi    = vdupq_n_f32(88.722839f);
         size_t i = 0;
         for (; i + 4 <= n; i += 4) {
-            const float32x4_t g   = vld1q_f32(gate + i);
-            const float32x4_t u   = vld1q_f32(up + i);
-            float32x4_t x         = vminq_f32(vmaxq_f32(vnegq_f32(g), lo), hi);
-            const float32x4_t fx  = vrndnq_f32(vmulq_f32(x, log2e));
-            const float32x4_t r   = vfmsq_f32(x, fx, ln2);
-            float32x4_t p         = vdupq_n_f32(1.3888889e-3f);
+            float32x4_t g = vld1q_f32(gate + i);
+            float32x4_t u = vld1q_f32(up + i);
+            if (is_oai) {
+                g = vminq_f32(g, v_hi);
+                u = vaddq_f32(vminq_f32(vmaxq_f32(u, v_lo), v_hi), one);
+            }
+            float32x4_t x        = vminq_f32(vmaxq_f32(vmulq_f32(g, nbeta), lo), hi);
+            const float32x4_t fx = vrndnq_f32(vmulq_f32(x, log2e));
+            const float32x4_t r  = vfmsq_f32(x, fx, ln2);
+            float32x4_t p        = vdupq_n_f32(1.3888889e-3f);
             p = vfmaq_f32(vdupq_n_f32(8.3333333e-3f), p, r);
             p = vfmaq_f32(vdupq_n_f32(4.1666667e-2f), p, r);
             p = vfmaq_f32(vdupq_n_f32(1.6666667e-1f), p, r);
             p = vfmaq_f32(vdupq_n_f32(5.0000000e-1f), p, r);
             p = vfmaq_f32(one, p, r);
             p = vfmaq_f32(one, p, r);
-            const int32x4_t emm = vshlq_n_s32(vaddq_s32(vcvtnq_s32_f32(fx), vdupq_n_s32(127)), 23);
+            const int32x4_t emm       = vshlq_n_s32(vaddq_s32(vcvtnq_s32_f32(fx), vdupq_n_s32(127)), 23);
             const float32x4_t exp_neg = vmulq_f32(p, vreinterpretq_f32_s32(emm));
             const float32x4_t silu    = vdivq_f32(g, vaddq_f32(one, exp_neg));
             vst1q_f32(out + i, vmulq_f32(silu, u));
         }
         for (; i < n; ++i) {
-            const float g = gate[i];
-            out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+            if (is_oai) {
+                const float g = (gate[i] > lim) ? lim : gate[i];
+                const float u = (up[i] > lim) ? lim : ((up[i] < -lim) ? -lim : up[i]);
+                out[i] = (g / (1.0f + std::exp(-1.702f * g))) * (u + 1.0f);
+            } else {
+                const float g = gate[i];
+                out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+            }
         }
         return;
     }
-    get_scalar_kernels().act_fused(kind, gate, up, out, n);
+    get_scalar_kernels().act_fused(kind, gate, up, out, n, swiglu_limit);
 }
 
 void neon_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
@@ -155,11 +170,19 @@ void neon_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_ga
         if (g_ptr && act != ActKind::RELU2) {
             kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
                          g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
-            neon_act_fused(act, g_tile, u_tile, hidden_out + r, chunk);
+            neon_act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         } else {
-            neon_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk);
+            neon_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }
     }
+}
+
+void fill_arm_neon_base_kernels(KernelTable* tbl) noexcept {
+    tbl->backend_name  = "arm64_neon_base";
+    tbl->rmsnorm       = &neon_rmsnorm;
+    tbl->rope_inplace  = &neon_rope_inplace;
+    tbl->act_fused     = &neon_act_fused;
+    tbl->fused_gate_up = &neon_fused_gate_up;
 }
 
 } // namespace moksha

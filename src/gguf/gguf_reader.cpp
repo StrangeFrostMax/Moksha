@@ -151,12 +151,27 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
 
         Cursor probe = c;
         bool fits    = true;
+        size_t probe_aligned_arr_bytes = 0;
         for (uint32_t i = 0; i < n_kv_ && fits; ++i) {
             GgufStrView k{};
             uint32_t vt = 0;
-            if (!probe.read_str(&k) || !probe.read_pod(&vt) ||
-                !skip_gguf_value(probe, static_cast<GgufValType>(vt), nullptr, nullptr, nullptr)) {
+            if (!probe.read_str(&k) || !probe.read_pod(&vt)) {
                 fits = false;
+                break;
+            }
+            GgufValType arr_t{};
+            uint64_t    arr_n = 0;
+            const uint8_t* vptr = nullptr;
+            if (!skip_gguf_value(probe, static_cast<GgufValType>(vt), &arr_t, &arr_n, &vptr)) {
+                fits = false;
+                break;
+            }
+            if (static_cast<GgufValType>(vt) == GgufValType::ARRAY && arr_n > 0) {
+                const size_t esz = scalar_val_size(arr_t);
+                if ((esz == 4 && (reinterpret_cast<uintptr_t>(vptr) & 3u) != 0) ||
+                    (esz == 8 && (reinterpret_cast<uintptr_t>(vptr) & 7u) != 0)) {
+                    probe_aligned_arr_bytes += align_up(static_cast<size_t>(arr_n) * esz, 64);
+                }
             }
         }
         for (uint32_t i = 0; i < n_tensors_ && fits; ++i) {
@@ -179,15 +194,18 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
             return false;
         }
         exact_meta_bytes = probe.pos;
+        max_hdr          = probe_aligned_arr_bytes; // Reuse to carry aligned numeric array slab size
         break;
     }
 
-    // Allocate compact VM block sized to exact_meta_bytes + descriptor tables (saves 60-500 MiB RAM!)
+    // Allocate compact VM block sized to exact_meta_bytes + descriptor tables + aligned array slab
+    const size_t aligned_arr_slab_bytes = max_hdr;
     tensor_ht_cap_ = next_pow2(n_tensors_ * 2 + 16);
     const size_t meta_aligned = align_up(exact_meta_bytes, kSectorSize);
     const size_t tables_bytes = align_up(n_kv_ * sizeof(GgufKvEntry), 64) +
                                 align_up(n_tensors_ * sizeof(GgufTensorInfo), 64) +
-                                align_up(tensor_ht_cap_ * sizeof(uint32_t), 64);
+                                align_up(tensor_ht_cap_ * sizeof(uint32_t), 64) +
+                                aligned_arr_slab_bytes;
 
     uint8_t* combined = static_cast<uint8_t*>(pal::vm_alloc(meta_aligned + tables_bytes));
     if (!combined) {
@@ -207,6 +225,8 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
     tensors_ = reinterpret_cast<GgufTensorInfo*>(tbl_base);
     tbl_base += align_up(n_tensors_ * sizeof(GgufTensorInfo), 64);
     tensor_ht_ = reinterpret_cast<uint32_t*>(tbl_base);
+    tbl_base += align_up(tensor_ht_cap_ * sizeof(uint32_t), 64);
+    uint8_t* arr_slab = tbl_base;
     std::memset(tensor_ht_, 0xFF, tensor_ht_cap_ * sizeof(uint32_t));
 
     alignment_ = 32;
@@ -220,13 +240,26 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
             close();
             return false;
         }
-        const auto vtype = static_cast<GgufValType>(vtype_raw);
+        const auto vtype      = static_cast<GgufValType>(vtype_raw);
+        const size_t val_pos0 = c.pos;
         GgufValType arr_t{};
         uint64_t    arr_n = 0;
         const uint8_t* vptr = nullptr;
         if (!skip_gguf_value(c, vtype, &arr_t, &arr_n, &vptr)) {
             close();
             return false;
+        }
+        const size_t val_raw_bytes = c.pos - val_pos0;
+
+        if (vtype == GgufValType::ARRAY && arr_n > 0) {
+            const size_t esz = scalar_val_size(arr_t);
+            if ((esz == 4 && (reinterpret_cast<uintptr_t>(vptr) & 3u) != 0) ||
+                (esz == 8 && (reinterpret_cast<uintptr_t>(vptr) & 7u) != 0)) {
+                const size_t copy_bytes = static_cast<size_t>(arr_n) * esz;
+                std::memcpy(arr_slab, vptr, copy_bytes);
+                vptr = arr_slab;
+                arr_slab += align_up(copy_bytes, 64);
+            }
         }
 
         kvs_[i].key_hash      = fnv1a_64(key.ptr, static_cast<size_t>(key.len));
@@ -242,7 +275,19 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
             std::memcpy(&al, vptr, sizeof(uint32_t));
             if (al >= 1 && (al & (al - 1)) == 0) alignment_ = al;
         }
-        mhash = fnv1a_64(key.ptr, static_cast<size_t>(key.len), mhash);
+
+        const bool is_quant_kv =
+            (key.len == 17 && std::memcmp(key.ptr, "general.file_type", 17) == 0) ||
+            (key.len == 28 && std::memcmp(key.ptr, "general.quantization_version", 28) == 0);
+        if (is_quant_kv) {
+            qhash = fnv1a_64(key.ptr, static_cast<size_t>(key.len), qhash);
+            qhash = fnv1a_64(&vtype_raw, sizeof(vtype_raw), qhash);
+            qhash = fnv1a_64(c.base + val_pos0, val_raw_bytes, qhash);
+        } else {
+            mhash = fnv1a_64(key.ptr, static_cast<size_t>(key.len), mhash);
+            mhash = fnv1a_64(&vtype_raw, sizeof(vtype_raw), mhash);
+            mhash = fnv1a_64(c.base + val_pos0, val_raw_bytes, mhash);
+        }
     }
 
     const uint32_t ht_mask = tensor_ht_cap_ - 1;
@@ -305,9 +350,12 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         tensor_ht_[slot] = i;
 
         mhash = fnv1a_64(ti.name, copy_len, mhash);
+        mhash = fnv1a_64(&ti.n_dims, sizeof(ti.n_dims), mhash);
         mhash = fnv1a_64(&ti.ne[0], sizeof(ti.ne), mhash);
         qhash = fnv1a_64(ti.name, copy_len, qhash);
         qhash = fnv1a_64(&ttype_raw, sizeof(ttype_raw), qhash);
+        qhash = fnv1a_64(&ti.byte_size, sizeof(ti.byte_size), qhash);
+        qhash = fnv1a_64(&ti.rel_offset, sizeof(ti.rel_offset), qhash);
     }
 
     if (alignment_ == 0 || c.pos > UINT64_MAX - alignment_) {
@@ -325,6 +373,51 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         if (tensors_[i].byte_size > fh_.file_size - tensors_[i].abs_offset) {
             close();
             return false;
+        }
+    }
+
+    // Hash deterministic strided payload samples so weight edits / fine-tunes never collide
+    qhash = fnv1a_64(&fh_.file_size, sizeof(fh_.file_size), qhash);
+    if (fh_.file_size > data_offset_) {
+        const uint64_t payload_len = fh_.file_size - data_offset_;
+        uint8_t sample_buf[256];
+        constexpr uint32_t kNumStrides = 64;
+        for (uint32_t s = 0; s < kNumStrides; ++s) {
+            const uint64_t rel = (payload_len <= sizeof(sample_buf))
+                                     ? 0ULL
+                                     : ((payload_len - sizeof(sample_buf)) * s) / (kNumStrides - 1);
+            const size_t chunk = (payload_len - rel < sizeof(sample_buf))
+                                     ? static_cast<size_t>(payload_len - rel)
+                                     : sizeof(sample_buf);
+            const uint64_t abs_off = data_offset_ + rel;
+            if (fh_.mapped_base) {
+                const auto* p = static_cast<const uint8_t*>(fh_.mapped_base) + abs_off;
+                mhash = fnv1a_64(p, chunk, mhash);
+                qhash = fnv1a_64(p, chunk, qhash);
+            } else if (pal::file_pread_sync(&fh_, sample_buf, chunk, abs_off, false)) {
+                mhash = fnv1a_64(sample_buf, chunk, mhash);
+                qhash = fnv1a_64(sample_buf, chunk, qhash);
+            } else {
+                close();
+                return false;
+            }
+            if (payload_len <= sizeof(sample_buf)) break;
+        }
+        if (n_tensors_ > 0) {
+            const uint32_t step = (n_tensors_ > 32) ? (n_tensors_ / 32) : 1u;
+            for (uint32_t ti_idx = 0; ti_idx < n_tensors_; ti_idx += step) {
+                const GgufTensorInfo& ti = tensors_[ti_idx];
+                if (ti.byte_size == 0) continue;
+                const size_t chunk = (ti.byte_size < 64) ? static_cast<size_t>(ti.byte_size) : 64u;
+                if (fh_.mapped_base) {
+                    const auto* p = static_cast<const uint8_t*>(fh_.mapped_base) + ti.abs_offset;
+                    mhash = fnv1a_64(p, chunk, mhash);
+                    qhash = fnv1a_64(p, chunk, qhash);
+                } else if (pal::file_pread_sync(&fh_, sample_buf, chunk, ti.abs_offset, false)) {
+                    mhash = fnv1a_64(sample_buf, chunk, mhash);
+                    qhash = fnv1a_64(sample_buf, chunk, qhash);
+                }
+            }
         }
     }
 

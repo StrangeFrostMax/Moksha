@@ -120,11 +120,11 @@ MOKSHA_FORCE_INLINE uint16_t fp32_to_fp16(float f) noexcept {
     }
     if (ax < 0x38800000u) {
         if (ax < 0x33000000u) return static_cast<uint16_t>(sign);
-        const uint32_t exp  = ax >> 23;
-        const uint32_t mant = 0x00800000u | (ax & 0x007FFFFFu);
-        const uint32_t shift = 126u - exp;
-        const uint32_t round_bit = 1u << (shift + 12u);
-        uint32_t half_m = (mant + round_bit - 1u + ((mant >> (shift + 13u)) & 1u)) >> (shift + 13u);
+        const uint32_t exp       = ax >> 23;
+        const uint32_t mant      = 0x00800000u | (ax & 0x007FFFFFu);
+        const uint32_t shift     = 126u - exp; // Strictly in [14, 24] (< 32)
+        const uint32_t round_bit = 1u << (shift - 1u);
+        const uint32_t half_m    = (mant + round_bit - 1u + ((mant >> shift) & 1u)) >> shift;
         return static_cast<uint16_t>(sign | half_m);
     }
     const uint32_t round_bias = 0xC8000FFFu + ((ax >> 13) & 1u);

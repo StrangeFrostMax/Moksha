@@ -30,7 +30,7 @@ public:
 private:
     struct VocabEntry {
         const char* str;
-        uint16_t    len;
+        uint32_t    len;
         uint8_t     token_type; // 1=normal, 2=unk, 3=control, 4=user_defined, 6=byte
         int16_t     byte_val;   // 0..255 if <0xXX> byte fallback token, -1 otherwise
         float       score;
@@ -44,10 +44,13 @@ private:
 
     int32_t find_token(const char* s, size_t len) const noexcept;
     int32_t find_merge(int32_t left_id, int32_t right_id, uint32_t* out_rank) const noexcept;
+    int32_t encode_bpe_piece(const char* piece, size_t piece_len, bool prepend_space,
+                             int32_t* out, uint32_t cap) const noexcept;
     int32_t encode_segment(const char* seg, size_t seg_len, bool prepend_space,
                            int32_t* out, uint32_t cap) const noexcept;
 
     TokModelKind kind_             = TokModelKind::GPT2_BPE;
+    uint8_t      digit_group_      = 0; // 0 = GPT-2 (\p{N}+), 1 = Qwen/DeepSeek (\p{N}), 3 = Llama-3 (\p{N}{1,3})
     bool         add_space_prefix_ = false;
     uint32_t     n_vocab_          = 0;
     uint32_t     n_merges_      = 0;

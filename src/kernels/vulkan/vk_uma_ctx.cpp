@@ -140,6 +140,49 @@ struct VkBufferCreateInfo {
     const uint32_t* pQueueFamilyIndices;
 };
 
+struct VkMemoryType {
+    uint32_t propertyFlags; // 0x02 = HOST_VISIBLE, 0x04 = HOST_COHERENT
+    uint32_t heapIndex;
+};
+
+struct VkMemoryHeap {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+struct VkPhysicalDeviceMemoryProperties {
+    uint32_t     memoryTypeCount;
+    VkMemoryType memoryTypes[32];
+    uint32_t     memoryHeapCount;
+    VkMemoryHeap memoryHeaps[16];
+};
+
+struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+    uint32_t sType; // 1000178002 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT
+    void*    pNext;
+    uint64_t minImportedHostPointerAlignment;
+};
+
+struct VkPhysicalDeviceProperties2 {
+    uint32_t                   sType; // 1000059001 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+    void*                      pNext;
+    VkPhysicalDeviceProperties properties;
+};
+
+struct VkMemoryRequirements {
+    uint64_t size;
+    uint64_t alignment;
+    uint32_t memoryTypeBits;
+};
+
+struct VkMemoryBarrier {
+    uint32_t    sType;         // 46 = VK_STRUCTURE_TYPE_MEMORY_BARRIER
+    const void* pNext;
+    uint32_t    srcAccessMask; // 0x40 = VK_ACCESS_SHADER_WRITE_BIT
+    uint32_t    dstAccessMask; // 0x2000 = VK_ACCESS_HOST_READ_BIT
+};
+
 struct VkMemoryHostPointerPropertiesEXT {
     uint32_t sType; // 1000178001 = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT
     void*    pNext;
@@ -239,6 +282,8 @@ using PFN_vkGetInstanceProcAddr                    = PFN_vkVoidFunction (*)(VkIn
 using PFN_vkGetDeviceProcAddr                      = PFN_vkVoidFunction (*)(VkDevice, const char*);
 using PFN_vkEnumeratePhysicalDevices               = VkResult (*)(VkInstance, uint32_t*, VkPhysicalDevice*);
 using PFN_vkGetPhysicalDeviceProperties            = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+using PFN_vkGetPhysicalDeviceProperties2           = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*);
+using PFN_vkGetPhysicalDeviceMemoryProperties      = void (*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 using PFN_vkEnumerateDeviceExtensionProperties     = VkResult (*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
 using PFN_vkGetPhysicalDeviceQueueFamilyProperties = void (*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 using PFN_vkCreateDevice                           = VkResult (*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
@@ -249,6 +294,7 @@ using PFN_vkAllocateMemory                         = VkResult (*)(VkDevice, cons
 using PFN_vkFreeMemory                             = void (*)(VkDevice, uint64_t, const void*);
 using PFN_vkCreateBuffer                           = VkResult (*)(VkDevice, const VkBufferCreateInfo*, const void*, uint64_t*);
 using PFN_vkDestroyBuffer                          = void (*)(VkDevice, uint64_t, const void*);
+using PFN_vkGetBufferMemoryRequirements            = void (*)(VkDevice, uint64_t, VkMemoryRequirements*);
 using PFN_vkBindBufferMemory                       = VkResult (*)(VkDevice, uint64_t, uint64_t, uint64_t);
 using PFN_vkCreateShaderModule                     = VkResult (*)(VkDevice, const VkShaderModuleCreateInfo*, const void*, uint64_t*);
 using PFN_vkDestroyShaderModule                    = void (*)(VkDevice, uint64_t, const void*);
@@ -270,6 +316,7 @@ using PFN_vkCmdBindPipeline                        = void (*)(VkCommandBuffer, u
 using PFN_vkCmdBindDescriptorSets                  = void (*)(VkCommandBuffer, uint32_t, uint64_t, uint32_t, uint32_t, const uint64_t*, uint32_t, const uint32_t*);
 using PFN_vkCmdPushConstants                       = void (*)(VkCommandBuffer, uint64_t, uint32_t, uint32_t, uint32_t, const void*);
 using PFN_vkCmdDispatch                            = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+using PFN_vkCmdPipelineBarrier                     = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t, const void*);
 using PFN_vkEndCommandBuffer                       = VkResult (*)(VkCommandBuffer);
 using PFN_vkQueueSubmit                            = VkResult (*)(VkQueue, uint32_t, const VkSubmitInfo*, uint64_t);
 using PFN_vkQueueWaitIdle                          = VkResult (*)(VkQueue);
@@ -285,7 +332,32 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
         get_iproc(ctx->instance, "vkCreateDevice"));
     auto get_dproc  = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
         get_iproc(ctx->instance, "vkGetDeviceProcAddr"));
-    if (!create_dev || !get_dproc) return false;
+    auto get_mem_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        get_iproc(ctx->instance, "vkGetPhysicalDeviceMemoryProperties"));
+    auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        get_iproc(ctx->instance, "vkGetPhysicalDeviceProperties2"));
+    if (!create_dev || !get_dproc || !get_mem_props) return false;
+
+    uint64_t min_host_align = kSectorSize;
+    if (get_props2) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host_props{};
+        ext_host_props.sType = 1000178002u;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = 1000059001u;
+        props2.pNext = &ext_host_props;
+        get_props2(ctx->phys_device, &props2);
+        if (ext_host_props.minImportedHostPointerAlignment > min_host_align) {
+            min_host_align = ext_host_props.minImportedHostPointerAlignment;
+        }
+    }
+    if (!ctx->host_arena_base || ctx->host_arena_bytes == 0 ||
+        (reinterpret_cast<uintptr_t>(ctx->host_arena_base) & (min_host_align - 1)) != 0 ||
+        (ctx->host_arena_bytes & (min_host_align - 1)) != 0) {
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties dev_mem_props{};
+    get_mem_props(ctx->phys_device, &dev_mem_props);
 
     const float q_prio     = 1.0f;
     const char* req_exts[] = {"VK_EXT_external_memory_host"};
@@ -315,6 +387,7 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
         get_dproc(dev, "vkGetMemoryHostPointerPropertiesEXT"));
     auto alloc_mem     = reinterpret_cast<PFN_vkAllocateMemory>(get_dproc(dev, "vkAllocateMemory"));
     auto create_buf    = reinterpret_cast<PFN_vkCreateBuffer>(get_dproc(dev, "vkCreateBuffer"));
+    auto get_buf_reqs  = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get_dproc(dev, "vkGetBufferMemoryRequirements"));
     auto bind_buf      = reinterpret_cast<PFN_vkBindBufferMemory>(get_dproc(dev, "vkBindBufferMemory"));
     auto create_sm     = reinterpret_cast<PFN_vkCreateShaderModule>(get_dproc(dev, "vkCreateShaderModule"));
     auto create_dsl    = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(get_dproc(dev, "vkCreateDescriptorSetLayout"));
@@ -325,7 +398,7 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
     auto create_cpool  = reinterpret_cast<PFN_vkCreateCommandPool>(get_dproc(dev, "vkCreateCommandPool"));
     auto alloc_cbuf    = reinterpret_cast<PFN_vkAllocateCommandBuffers>(get_dproc(dev, "vkAllocateCommandBuffers"));
 
-    if (!get_queue || !get_host_prop || !alloc_mem || !create_buf || !bind_buf || !create_sm ||
+    if (!get_queue || !get_host_prop || !alloc_mem || !create_buf || !get_buf_reqs || !bind_buf || !create_sm ||
         !create_dsl || !create_pl || !create_cp || !create_dp || !alloc_ds || !create_cpool || !alloc_cbuf) {
         destroy_vulkan_uma_pipeline(ctx);
         return false;
@@ -333,17 +406,51 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
 
     get_queue(dev, ctx->compute_queue_family, 0, &ctx->compute_queue);
 
-    // 1. Zero-Copy Host-Pointer Import of StaticArena via VK_EXT_external_memory_host!
-    VkMemoryHostPointerPropertiesEXT host_props{};
-    host_props.sType = 1000178001u;
-    if (get_host_prop(dev, 0x80u, ctx->host_arena_base, &host_props) != 0 ||
-        host_props.memoryTypeBits == 0) {
+    // 1. Zero-Copy Host-Pointer Import of StaticArena via coherent VK_EXT_external_memory_host!
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType       = 1000072001u;
+    ext_bci.handleTypes = 0x80u;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = 12;
+    bci.pNext = &ext_bci;
+    bci.size  = ctx->host_arena_bytes;
+    bci.usage = 0x20u; // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+
+    if (create_buf(dev, &bci, nullptr, &ctx->arena_vk_buf) != 0) {
         destroy_vulkan_uma_pipeline(ctx);
         return false;
     }
 
-    uint32_t mem_type_idx = 0;
-    while (((host_props.memoryTypeBits >> mem_type_idx) & 1u) == 0) mem_type_idx++;
+    VkMemoryRequirements buf_reqs{};
+    get_buf_reqs(dev, ctx->arena_vk_buf, &buf_reqs);
+    if (buf_reqs.size > ctx->host_arena_bytes) {
+        // Host allocation cannot safely satisfy padded driver buffer tail beyond arena
+        destroy_vulkan_uma_pipeline(ctx);
+        return false;
+    }
+
+    VkMemoryHostPointerPropertiesEXT host_props{};
+    host_props.sType = 1000178001u;
+    if (get_host_prop(dev, 0x80u, ctx->host_arena_base, &host_props) != 0) {
+        destroy_vulkan_uma_pipeline(ctx);
+        return false;
+    }
+
+    const uint32_t allowed_types = host_props.memoryTypeBits & buf_reqs.memoryTypeBits;
+    uint32_t mem_type_idx = 0xFFFFFFFFu;
+    for (uint32_t mt = 0; mt < dev_mem_props.memoryTypeCount && mt < 32; ++mt) {
+        if (((allowed_types >> mt) & 1u) != 0 &&
+            (dev_mem_props.memoryTypes[mt].propertyFlags & 0x06u) == 0x06u) {
+            // Require VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT (0x02) | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT (0x04)
+            mem_type_idx = mt;
+            break;
+        }
+    }
+    if (mem_type_idx == 0xFFFFFFFFu) {
+        destroy_vulkan_uma_pipeline(ctx);
+        return false;
+    }
 
     VkImportMemoryHostPointerInfoEXT import_info{};
     import_info.sType        = 1000178000u;
@@ -356,22 +463,7 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
     mai.allocationSize  = ctx->host_arena_bytes;
     mai.memoryTypeIndex = mem_type_idx;
 
-    if (alloc_mem(dev, &mai, nullptr, &ctx->arena_dev_mem) != 0) {
-        destroy_vulkan_uma_pipeline(ctx);
-        return false;
-    }
-
-    VkExternalMemoryBufferCreateInfo ext_bci{};
-    ext_bci.sType       = 1000072001u;
-    ext_bci.handleTypes = 0x80u;
-
-    VkBufferCreateInfo bci{};
-    bci.sType = 12;
-    bci.pNext = &ext_bci;
-    bci.size  = ctx->host_arena_bytes;
-    bci.usage = 0x20u; // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-
-    if (create_buf(dev, &bci, nullptr, &ctx->arena_vk_buf) != 0 ||
+    if (alloc_mem(dev, &mai, nullptr, &ctx->arena_dev_mem) != 0 ||
         bind_buf(dev, ctx->arena_vk_buf, ctx->arena_dev_mem, 0) != 0) {
         destroy_vulkan_uma_pipeline(ctx);
         return false;
@@ -633,7 +725,18 @@ bool dispatch_uma_prefill_f32_gemm(VulkanUmaContext* ctx, const float* w_ptr,
         const size_t    xb   = static_cast<size_t>(N) * K * sizeof(float);
         const size_t    yb   = static_cast<size_t>(N) * M * sizeof(float);
 
-        if (wa >= base && wa + wb <= end && xa >= base && xa + xb <= end && ya >= base && ya + yb <= end) {
+        const uint64_t w_off     = wa - base;
+        const uint64_t x_off     = xa - base;
+        const uint64_t y_off     = ya - base;
+        const uint64_t total_inv = static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+        const uint64_t groups_x64 = (total_inv + 63ULL) / 64ULL;
+        constexpr size_t kMinSpecStorageRange = 128ULL << 20; // Vulkan spec floor for maxStorageBufferRange
+
+        // Require spec-universal 256B storage-buffer offset alignment, <=128 MiB range, and <=65535 workgroups
+        if (wa >= base && wa + wb <= end && xa >= base && xa + xb <= end && ya >= base && ya + yb <= end &&
+            ((w_off | x_off | y_off) & 255ULL) == 0 &&
+            wb <= kMinSpecStorageRange && xb <= kMinSpecStorageRange && yb <= kMinSpecStorageRange &&
+            groups_x64 <= 65535ULL) {
             VkDevice dev   = ctx->device;
             auto get_dproc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(ctx->get_dev_proc_fn);
             auto upd_ds    = reinterpret_cast<PFN_vkUpdateDescriptorSets>(get_dproc(dev, "vkUpdateDescriptorSets"));
@@ -642,15 +745,16 @@ bool dispatch_uma_prefill_f32_gemm(VulkanUmaContext* ctx, const float* w_ptr,
             auto bind_ds   = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(get_dproc(dev, "vkCmdBindDescriptorSets"));
             auto push_c    = reinterpret_cast<PFN_vkCmdPushConstants>(get_dproc(dev, "vkCmdPushConstants"));
             auto disp_c    = reinterpret_cast<PFN_vkCmdDispatch>(get_dproc(dev, "vkCmdDispatch"));
+            auto bar_c     = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get_dproc(dev, "vkCmdPipelineBarrier"));
             auto end_cb    = reinterpret_cast<PFN_vkEndCommandBuffer>(get_dproc(dev, "vkEndCommandBuffer"));
             auto q_sub     = reinterpret_cast<PFN_vkQueueSubmit>(get_dproc(dev, "vkQueueSubmit"));
             auto q_wait    = reinterpret_cast<PFN_vkQueueWaitIdle>(get_dproc(dev, "vkQueueWaitIdle"));
 
-            if (upd_ds && beg_cb && bind_pl && bind_ds && push_c && disp_c && end_cb && q_sub && q_wait) {
+            if (upd_ds && beg_cb && bind_pl && bind_ds && push_c && disp_c && bar_c && end_cb && q_sub && q_wait) {
                 VkDescriptorBufferInfo binfo[3]{
-                    {ctx->arena_vk_buf, wa - base, wb},
-                    {ctx->arena_vk_buf, xa - base, xb},
-                    {ctx->arena_vk_buf, ya - base, yb}
+                    {ctx->arena_vk_buf, w_off, wb},
+                    {ctx->arena_vk_buf, x_off, xb},
+                    {ctx->arena_vk_buf, y_off, yb}
                 };
                 VkWriteDescriptorSet writes[3]{};
                 for (uint32_t b = 0; b < 3; ++b) {
@@ -665,12 +769,16 @@ bool dispatch_uma_prefill_f32_gemm(VulkanUmaContext* ctx, const float* w_ptr,
 
                 VkCommandBufferBeginInfo cbbi{42, nullptr, 0x01u, nullptr};
                 const uint32_t pc_vals[3] = {M, N, K};
-                const uint32_t groups_x   = (M * N + 63u) / 64u;
+                const uint32_t groups_x   = static_cast<uint32_t>(groups_x64);
+                const VkMemoryBarrier mem_bar{46u, nullptr, 0x40u /*SHADER_WRITE*/, 0x2000u /*HOST_READ*/};
                 if (beg_cb(ctx->cmd_buf, &cbbi) == 0) {
                     bind_pl(ctx->cmd_buf, 1 /*COMPUTE*/, ctx->compute_pipeline);
                     bind_ds(ctx->cmd_buf, 1 /*COMPUTE*/, ctx->pipeline_layout, 0, 1, &ctx->desc_set, 0, nullptr);
                     push_c(ctx->cmd_buf, ctx->pipeline_layout, 0x20u, 0, 12, pc_vals);
                     disp_c(ctx->cmd_buf, groups_x, 1, 1);
+                    // Ensure compute shader writes are visible to coherent host reads before CPU continues!
+                    bar_c(ctx->cmd_buf, 0x0800u /*COMPUTE_SHADER_BIT*/, 0x4000u /*HOST_BIT*/,
+                          0u, 1u, &mem_bar, 0u, nullptr, 0u, nullptr);
                     if (end_cb(ctx->cmd_buf) == 0) {
                         VkSubmitInfo si{4, nullptr, 0, nullptr, nullptr, 1, &ctx->cmd_buf, 0, nullptr};
                         if (q_sub(ctx->compute_queue, 1, &si, 0) == 0 && q_wait(ctx->compute_queue) == 0) {

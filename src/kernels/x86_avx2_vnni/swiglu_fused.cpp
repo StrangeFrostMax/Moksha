@@ -42,7 +42,7 @@ MOKSHA_TARGET_AVX2 inline __m256 fast_exp256_ps(__m256 x) noexcept {
 } // namespace
 
 MOKSHA_TARGET_AVX2 void avx2_act_fused(ActKind kind, const float* gate, const float* up,
-                                       float* out, size_t n) noexcept {
+                                       float* out, size_t n, float swiglu_limit) noexcept {
     if (kind == ActKind::RELU2) {
         const float* src = up ? up : gate;
         const __m256 zero = _mm256_setzero_ps();
@@ -77,8 +77,29 @@ MOKSHA_TARGET_AVX2 void avx2_act_fused(ActKind kind, const float* gate, const fl
         return;
     }
 
-    // GELU fallback
-    get_scalar_kernels().act_fused(kind, gate, up, out, n);
+    if (kind == ActKind::SWIGLU_OAI) {
+        const float  lim   = (swiglu_limit > 0.0f) ? swiglu_limit : 7.0f;
+        const __m256 v_hi  = _mm256_set1_ps(lim);
+        const __m256 v_lo  = _mm256_set1_ps(-lim);
+        const __m256 one   = _mm256_set1_ps(1.0f);
+        const __m256 n1702 = _mm256_set1_ps(-1.702f);
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m256 g   = _mm256_min_ps(_mm256_loadu_ps(gate + i), v_hi);
+            const __m256 u   = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(up + i), v_lo), v_hi);
+            const __m256 den = _mm256_add_ps(one, fast_exp256_ps(_mm256_mul_ps(g, n1702)));
+            const __m256 sil = _mm256_div_ps(g, den);
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(sil, _mm256_add_ps(u, one)));
+        }
+        for (; i < n; ++i) {
+            const float g = (gate[i] > lim) ? lim : gate[i];
+            const float u = (up[i] > lim) ? lim : ((up[i] < -lim) ? -lim : up[i]);
+            out[i] = (g / (1.0f + std::exp(-1.702f * g))) * (u + 1.0f);
+        }
+        return;
+    }
+
+    get_scalar_kernels().act_fused(kind, gate, up, out, n, swiglu_limit);
 }
 
 MOKSHA_TARGET_AVX2 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
@@ -104,9 +125,9 @@ MOKSHA_TARGET_AVX2 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_
         if (g_ptr && act != ActKind::RELU2) {
             kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
                          g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
-            avx2_act_fused(act, g_tile, u_tile, hidden_out + r, chunk);
+            avx2_act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         } else {
-            avx2_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk);
+            avx2_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }
     }
 }

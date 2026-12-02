@@ -100,5 +100,5 @@ Unit of storage is a **contiguous verified segment** of length `len` (`1 <= len 
 4. **Fail-Closed Adapter Contract (§9.4):** Narrow adapter ABI (`prelm_hidden`, `topk_logits_and_logz`, `embedding`, `rollback`, `arch_id`) verified at load against a reference pass; SSM/GDN hybrid layers require tested recurrent-state ring checkpointing (`src/kv/kv_cache.h`).
 5. **Privacy & Ephemeral-DEK Crypto-Shredding (§9.5):**
    - Capture disabled by default; per-session `no_log` bit honored before ring-buffer insertion.
-   - Each shard is written `0600` and encrypted with a unique 256-bit **per-shard ephemeral Data Encryption Key (DEK)** stored in a separate mlocked/protected keyring entry.
-   - **Hard TTL via Crypto-Shredding:** Because NVMe wear-leveling and CoW filesystems leave overwritten blocks intact in unmapped flash, TTL expiry **zeroizes and destroys the shard's DEK** before unlinking the ciphertext shard, guaranteeing cryptographic erasure on SSDs.
+   - Each shard is written `0600` (`O_NOFOLLOW | O_CLOEXEC`) and encrypted with **RFC 8439 ChaCha20-Poly1305 AEAD** (header bound as AAD + 128-bit Poly1305 authentication tag verified in constant time) using a unique 256-bit **per-shard ephemeral Data Encryption Key (DEK)** stored in an `mlock`ed keyring entry.
+   - **Hard TTL via Crypto-Shredding:** Because NVMe wear-leveling and CoW filesystems leave overwritten blocks intact in unmapped flash, TTL expiry **zeroizes (via volatile wipe) and destroys each shard's DEK** before unlinking the ciphertext shard, guaranteeing cryptographic erasure on SSDs.

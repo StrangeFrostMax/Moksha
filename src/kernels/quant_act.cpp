@@ -1,8 +1,11 @@
 #include "src/kernels/dispatch.h"
+#include "src/core/topology.h"
 #include <cmath>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace moksha {
@@ -1005,14 +1008,99 @@ MOKSHA_QACT_AVX2 void fwht_blocks_inplace_avx2(float* vec, uint32_t k, uint32_t 
         }
     }
 }
+
+MOKSHA_QACT_AVX2 void fwht_apply_signs_avx2(float* vec, const int32_t* signs, uint32_t k) noexcept {
+    const __m256i sign_hi = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
+    uint32_t i = 0;
+    for (; i + 8 <= k; i += 8) {
+        // Arithmetic shift-right or sign-bit mask: signs[i] < 0 has bit 31 == 1!
+        const __m256i sv   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(signs + i));
+        const __m256  flip = _mm256_castsi256_ps(_mm256_and_si256(sv, sign_hi));
+        const __m256  xv   = _mm256_loadu_ps(vec + i);
+        _mm256_storeu_ps(vec + i, _mm256_xor_ps(xv, flip));
+    }
+    for (; i < k; ++i) {
+        if (signs[i] < 0) vec[i] = -vec[i];
+    }
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+void fwht_blocks_inplace_neon(float* vec, uint32_t k, uint32_t block_size) noexcept {
+    if (block_size < 4 || (block_size & (block_size - 1)) != 0 || (k % block_size) != 0) {
+        fwht_blocks_inplace_scalar(vec, k, block_size);
+        return;
+    }
+    const float scale        = 1.0f / std::sqrt(static_cast<float>(block_size));
+    const float32x4_t vscale = vdupq_n_f32(scale);
+
+    for (uint32_t base = 0; base < k; base += block_size) {
+        float* b = vec + base;
+        for (uint32_t i = 0; i < block_size; i += 4) {
+            const float32x4_t x = vld1q_f32(b + i);
+            const float x0 = vgetq_lane_f32(x, 0), x1 = vgetq_lane_f32(x, 1);
+            const float x2 = vgetq_lane_f32(x, 2), x3 = vgetq_lane_f32(x, 3);
+            const float a0 = x0 + x1, a1 = x0 - x1;
+            const float a2 = x2 + x3, a3 = x2 - x3;
+            float r[4]     = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
+            float32x4_t y  = vld1q_f32(r);
+            if (block_size == 4) y = vmulq_f32(y, vscale);
+            vst1q_f32(b + i, y);
+        }
+        for (uint32_t len = 4; len < block_size; len <<= 1) {
+            const bool is_last = ((len << 1) == block_size);
+            for (uint32_t i = 0; i < block_size; i += (len << 1)) {
+                for (uint32_t j = 0; j < len; j += 4) {
+                    const float32x4_t u = vld1q_f32(b + i + j);
+                    const float32x4_t v = vld1q_f32(b + i + len + j);
+                    float32x4_t s0      = vaddq_f32(u, v);
+                    float32x4_t s1      = vsubq_f32(u, v);
+                    if (is_last) {
+                        s0 = vmulq_f32(s0, vscale);
+                        s1 = vmulq_f32(s1, vscale);
+                    }
+                    vst1q_f32(b + i + j,       s0);
+                    vst1q_f32(b + i + len + j, s1);
+                }
+            }
+        }
+    }
+}
+
+void fwht_apply_signs_neon(float* vec, const int32_t* signs, uint32_t k) noexcept {
+    const uint32x4_t sign_hi = vdupq_n_u32(0x80000000u);
+    uint32_t i = 0;
+    for (; i + 4 <= k; i += 4) {
+        const uint32x4_t sv   = vreinterpretq_u32_s32(vld1q_s32(signs + i));
+        const uint32x4_t flip = vandq_u32(sv, sign_hi);
+        const uint32x4_t xv   = vreinterpretq_u32_f32(vld1q_f32(vec + i));
+        vst1q_f32(vec + i, vreinterpretq_f32_u32(veorq_u32(xv, flip)));
+    }
+    for (; i < k; ++i) {
+        if (signs[i] < 0) vec[i] = -vec[i];
+    }
+}
 #endif
+
+void fwht_apply_signs(float* vec, const int32_t* signs, uint32_t k) noexcept {
+    if (!signs) return;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (detect_cpu_features().has_avx2) {
+        fwht_apply_signs_avx2(vec, signs, k);
+        return;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    fwht_apply_signs_neon(vec, signs, k);
+    return;
+#endif
+    for (uint32_t i = 0; i < k; ++i) {
+        if (signs[i] < 0) vec[i] = -vec[i];
+    }
+}
 
 } // namespace
 
 void prism_fwht_forward(const float* src, float* dst, uint32_t k, uint32_t block_size,
                         const int32_t* signs, uint32_t perm_nk, uint32_t perm_nv) noexcept {
     if (k == 0) return;
-    // Step 1: Optional GDN tiled -> grouped V-head permutation (for ssm_out.weight when gdn_v_grouped)
     if (perm_nk > 0 && perm_nv > perm_nk && (perm_nv % perm_nk) == 0 && (k % perm_nv) == 0) {
         MOKSHA_ASSERT(src != dst, "prism_fwht_forward permutation requires distinct src and dst");
         const uint32_t hd  = k / perm_nv;
@@ -1028,19 +1116,16 @@ void prism_fwht_forward(const float* src, float* dst, uint32_t k, uint32_t block
         std::memcpy(dst, src, k * sizeof(float));
     }
 
-    // Step 2: Diagonal +/-1 sign flip
-    if (signs) {
-        for (uint32_t i = 0; i < k; ++i) {
-            if (signs[i] < 0) dst[i] = -dst[i];
-        }
-    }
+    fwht_apply_signs(dst, signs, k);
 
-    // Step 3: Normalized block-diagonal Sylvester Walsh-Hadamard transform
 #if defined(__x86_64__) || defined(_M_X64)
-    if (get_optimal_kernels().rmsnorm == &avx2_rmsnorm) {
+    if (detect_cpu_features().has_avx2) {
         fwht_blocks_inplace_avx2(dst, k, block_size);
         return;
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    fwht_blocks_inplace_neon(dst, k, block_size);
+    return;
 #endif
     fwht_blocks_inplace_scalar(dst, k, block_size);
 }
@@ -1049,19 +1134,17 @@ void prism_fwht_inverse_inplace(float* vec, uint32_t k, uint32_t block_size,
                                 const int32_t* signs) noexcept {
     if (k == 0) return;
 #if defined(__x86_64__) || defined(_M_X64)
-    if (get_optimal_kernels().rmsnorm == &avx2_rmsnorm) {
+    if (detect_cpu_features().has_avx2) {
         fwht_blocks_inplace_avx2(vec, k, block_size);
     } else {
         fwht_blocks_inplace_scalar(vec, k, block_size);
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    fwht_blocks_inplace_neon(vec, k, block_size);
 #else
     fwht_blocks_inplace_scalar(vec, k, block_size);
 #endif
-    if (signs) {
-        for (uint32_t i = 0; i < k; ++i) {
-            if (signs[i] < 0) vec[i] = -vec[i];
-        }
-    }
+    fwht_apply_signs(vec, signs, k);
 }
 
 } // namespace moksha

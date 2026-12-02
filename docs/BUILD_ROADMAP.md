@@ -75,6 +75,8 @@ Moksha/
     ├── test_gateB_determinism.cpp   # Paged (25% / 50% slots, async I/O) vs Resident bit-exact logit test
     ├── test_gateC_modern_moes.cpp   # Modern MoE families (Qwen 3.8 Flash GDN, DeepSeek V4 MLA, FLINT, Llama-4)
     ├── test_gateD_phase2_tasks.cpp  # SPIR-V 1.3 UMA, Adaptive Bitplane P0/P1, Sub-Linear KVFetch & CI Gates
+    ├── test_gateE_prism_qwen35.cpp  # PrismML Bonsai 1-bit/2-bit/ternary, Hadamard v2, Qwen 3.5 & NextN MTP
+    ├── test_gateF_hardening.cpp     # Security, RFC 8439 AEAD, >64-panel ARD, odd-dim KV & adversarial gates
     └── test_kv_mrr.cpp              # SWA ring + MRR INT4 demotion + KVFetch verbatim recall test
 ```
 
