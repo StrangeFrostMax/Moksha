@@ -31,6 +31,7 @@ set(MOKSHA_SRCS
     src/core/topology.cpp
     src/core/threadpool.cpp
     src/core/telemetry.cpp
+    src/core/route_digest.cpp
     src/gguf/gguf_reader.cpp
     src/gguf/arch_registry.cpp
     src/gguf/bitplane_pack.cpp
@@ -42,6 +43,7 @@ set(MOKSHA_SRCS
     src/kernels/vulkan/vk_loader.cpp
     src/kernels/vulkan/vk_uma_ctx.cpp
     src/moe/expert_index.cpp
+    src/moe/expert_policy.cpp
     src/moe/logical_cache.cpp
     src/moe/predictor.cpp
     src/moe/physical_store.cpp
@@ -49,6 +51,7 @@ set(MOKSHA_SRCS
     src/moe/moe_exec.cpp
     src/kv/turbo_roto_kv.cpp
     src/kv/kv_fetch.cpp
+    src/kv/dual_band.cpp
     src/kv/kv_cache.cpp
     src/ard/ard_sketch.cpp
     src/ard/ard_directory.cpp
@@ -151,6 +154,7 @@ foreach(t
     test_gateG_dense_streaming
     test_gateH_elastic_context
     test_gateI_openai_server
+    test_gateJ_adaptive_policy
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

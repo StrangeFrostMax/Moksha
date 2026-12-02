@@ -5,7 +5,8 @@ namespace moksha {
 
 bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const ExpertIndex& index,
                          moksha_io_regime_t regime, float slot_fraction, uint32_t io_threads,
-                         StaticArena& arena, float bitplane_tail_threshold) noexcept {
+                         StaticArena& arena, float bitplane_tail_threshold,
+                         const ExpertPolicyConfig* policy) noexcept {
     shutdown();
     if (!hp.is_moe()) return true;
 
@@ -21,6 +22,14 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
         slot_bytes_ = index.sidecar_slot_bytes();
     }
     min_keep_slots_ = hp.n_experts_used * 2 + 4;
+    policy_pins_    = 0;
+    policy_tick_    = 1;
+    if (policy && (policy->enable_temporal || policy->enable_balancing || policy->enable_admission)) {
+        if (!policy_.init(index.n_layers(), n_experts_, *policy, arena)) return false;
+        policy_pins_ = policy->pinned_experts;
+    } else {
+        policy_ = ExpertPolicy{};
+    }
 
     uint32_t total_moe_experts = 0;
     for (uint32_t l = 0; l < n_layers_; ++l) {
@@ -58,6 +67,21 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
     n_hot_slots_  = n_slots_ - stage_slots;
     stage_cursor_ = n_hot_slots_;
 
+    // A pin is only useful if it does not starve the evictable pool: keep at most
+    // 1/8 of the HOT region pinned, and never pin so many experts that a single
+    // layer's top-k selection could find no victim at all.
+    if (policy_.enabled() && policy_pins_ > 0) {
+        // Total pinnable slots across ALL layers must stay a small fraction of the
+        // HOT region, otherwise eviction has nothing left to choose from. Measured:
+        // 8 pinned slots inside a 16-slot HOT region *raised* misses from 411 to 534
+        // -- pins are a RAM-abundant optimisation, never a pressure-time one.
+        uint32_t max_total = n_hot_slots_ / 8;
+        uint32_t per_layer = max_total / ((n_layers_ > 0) ? n_layers_ : 1u);
+        if (per_layer > hp.n_experts_used * 2u) per_layer = hp.n_experts_used * 2u;
+        policy_.clamp_pins(per_layer);
+        policy_pins_ = per_layer;
+    }
+
     const size_t tbl_count = static_cast<size_t>(n_layers_) * n_experts_;
     slot_table_ = arena.alloc_array<uint16_t>(tbl_count);
     slots_      = arena.alloc_array<SlotMeta>(n_slots_);
@@ -65,6 +89,10 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
     if (index.has_sidecar()) {
         bp_scratch_ = static_cast<uint8_t*>(arena.alloc(slot_bytes_, kSectorSize));
         if (!bp_scratch_) return false;
+    }
+    if (policy && policy->enable_admission) {
+        bypass_buf_ = static_cast<uint8_t*>(arena.alloc(slot_bytes_, kSectorSize));
+        if (!bypass_buf_) return false;
     }
     if (!slot_table_ || !slots_ || !slot_arena_) return false;
 
@@ -108,7 +136,7 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
                     pal::file_drop_cache(&index.sidecar_file(), ent.bp_offset, ent.bp_slot_bytes);
                 }
                 slots_[s].flags |= 4u;
-                unpack_sidecar_slot_if_needed(s);
+                unpack_sidecar_slot_if_needed(dst, ent, false);
             } else {
                 for (int r = 0; r < 3; ++r) {
                     if (ent.slices[r].byte_len > 0) {
@@ -143,17 +171,17 @@ void PhysicalStore::shutdown() noexcept {
     }
 }
 
-void PhysicalStore::unpack_sidecar_slot_if_needed(uint16_t s) noexcept {
-    if (!index_ || !index_->has_sidecar() || (slots_[s].flags & (4u | 8u)) == 0) return;
-    const bool p0_only = (slots_[s].flags & 8u) != 0;
-    slots_[s].flags &= ~(4u | 8u);
+void PhysicalStore::unpack_sidecar_slot_if_needed(uint8_t* slot, const ExpertEntry& ent,
+                                                  bool p0_only) noexcept {
+    if (!index_ || !index_->has_sidecar()) return;
 
-    uint8_t* slot = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
-    const ExpertEntry& ent = index_->entry(slots_[s].layer, slots_[s].expert_id);
-
-    // Copy raw read record into bp_scratch_ first so we can write directly into canonical region offsets!
+    // Copy the raw read record into bp_scratch_ first so we can write directly into
+    // canonical region offsets (required when slot == bypass_buf_, where the raw
+    // planes and the unpacked regions share one buffer).
     const size_t read_bytes = p0_only ? ent.bp_plane0_bytes : ent.bp_slot_bytes;
-    std::memcpy(bp_scratch_, slot, read_bytes);
+    if (bp_scratch_ && read_bytes <= slot_bytes_) {
+        std::memcpy(bp_scratch_, slot, read_bytes);
+    }
 
     const uint8_t* p0_cur = bp_scratch_;
     const uint8_t* p1_cur = (!p0_only && ent.bp_two_plane) ? (bp_scratch_ + ent.bp_plane0_bytes) : nullptr;
@@ -181,9 +209,9 @@ void PhysicalStore::unpack_sidecar_slot_if_needed(uint16_t s) noexcept {
     }
 
     if (p0_only && ent.bp_two_plane) {
-        slots_[s].flags |= 16u;
+        plane0_only_active_ = true;
     } else {
-        slots_[s].flags &= ~16u;
+        plane0_only_active_ = false;
     }
 }
 
@@ -278,7 +306,10 @@ void PhysicalStore::drain_completed_io(bool wait_at_least_one) noexcept {
                         }
                     }
                 }
-                unpack_sidecar_slot_if_needed(s);
+                unpack_sidecar_slot_if_needed(
+                    slot_arena_ + static_cast<size_t>(s) * slot_bytes_,
+                    index_->entry(slots_[s].layer, slots_[s].expert_id),
+                    (slots_[s].flags & 8u) != 0);
                 slots_[s].state = SlotState::READY;
             }
         }
@@ -310,18 +341,51 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
 
     uint16_t best_s    = kInvalidSlot;
     uint64_t best_cost = 0xFFFFFFFFFFFFFFFFULL;
+    uint32_t scanned   = 0;
+    const bool activation_ranked = policy_.enabled() && policy_.balancing_enabled();
     for (uint16_t s = 0; s < n_hot_slots_; ++s) {
         const SlotMeta& m = slots_[s];
         if (m.state != SlotState::READY || m.lease_count > 0 || (m.flags & 1u)) continue;
-        const uint64_t score = (static_cast<uint64_t>(m.freq_count) << 44) | (m.last_touch & 0xFFFFFFFFFFFULL);
+        // v1.6 pins: the highest-activation experts of each layer are non-evictable.
+        if (policy_.enabled() && policy_.is_pinned(m.layer, m.expert_id)) continue;
+        scanned++;
+        // Activation-aware victim ordering (v1.6): when the policy is enabled the
+        // eviction key is the expert's observed activation heat, so a slot that is
+        // merely old but still receiving router mass outlives a recent dead one.
+        // With the policy disabled this is bit-identical to the v1.5.0 LFU|LRU key.
+        const uint64_t score =
+            activation_ranked
+                ? policy_.victim_cost(m.layer, m.expert_id, m.last_touch)
+                : ((static_cast<uint64_t>(m.freq_count) << 44) | (m.last_touch & 0xFFFFFFFFFFFULL));
         if (score < best_cost) {
             best_cost = score;
             best_s    = s;
         }
     }
+    if (activation_ranked) {
+        policy_.note_victim_scan(scanned);
+        if (best_s != kInvalidSlot) policy_.note_balanced_pick();
+    }
     if (best_s != kInvalidSlot) {
         evict_slot(best_s);
         return best_s;
+    }
+
+    // Second chance: prefer a slot that is neither leased nor pinned, so temporal
+    // residency keeps working even when heat ranking is disabled.
+    if (policy_.enabled()) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint16_t s = 0; s < n_slots_; ++s) {
+                const SlotMeta& m = slots_[s];
+                if (m.state == SlotState::DISCARDED || m.state == SlotState::INFLIGHT ||
+                    m.lease_count > 0) {
+                    continue;
+                }
+                if (pass == 0 && policy_.is_pinned(m.layer, m.expert_id)) continue;
+                evict_slot(s);
+                return s;
+            }
+        }
     }
 
     for (uint16_t s = 0; s < n_slots_; ++s) {
@@ -342,6 +406,37 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
         }
     }
     return kInvalidSlot;
+}
+
+void PhysicalStore::observe_route(uint32_t layer, const SelectedExpert* sel, uint32_t k,
+                                 uint32_t tick) noexcept {
+    if (!policy_.enabled() || !sel) return;
+    for (uint32_t i = 0; i < k; ++i) {
+        if (sel[i].expert_id >= n_experts_) continue; // FLINT null sink experts carry no weights
+        (void)policy_.observe(layer, sel[i].expert_id, sel[i].weight, tick);
+    }
+}
+
+bool PhysicalStore::has_free_hot_slot() const noexcept {
+    for (uint16_t s = 0; s < n_hot_slots_; ++s) {
+        if (slots_[s].state == SlotState::FREE && slots_[s].lease_count == 0) return true;
+    }
+    return false;
+}
+
+uint32_t PhysicalStore::min_evictable_heat() const noexcept {
+    // HEAT_INF when every slot is protected: an incoming miss then has nothing to
+    // displace and admission should decide on its own merit alone.
+    constexpr uint32_t kHeatInf = 0xFFFFFFFFu;
+    uint32_t           lo       = kHeatInf;
+    for (uint16_t s = 0; s < n_hot_slots_; ++s) {
+        const SlotMeta& m = slots_[s];
+        if (m.state != SlotState::READY || m.lease_count > 0 || (m.flags & 1u)) continue;
+        if (policy_.enabled() && policy_.is_pinned(m.layer, m.expert_id)) continue;
+        const uint32_t h = static_cast<uint32_t>(policy_.heat_of(m.layer, m.expert_id) * 65536.0f);
+        if (h < lo) lo = h;
+    }
+    return lo;
 }
 
 void PhysicalStore::prefetch_experts_async(uint32_t layer, const uint32_t* expert_ids,
@@ -461,6 +556,15 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             slots_[s].freq_count >>= 1;
         }
     }
+    // Pin thresholds are recomputed on a bounded cadence (not every token), but the
+    // *first* refresh must not wait a full window: a short run would otherwise never
+    // pin anything and the feature would silently do nothing.
+    if (policy_.enabled() && policy_pins_ > 0) {
+        const uint32_t last = policy_.last_pin_tick();
+        if (last == 0 || (policy_tick_ - last) >= 64u) {
+            policy_.refresh_pins(policy_tick_);
+        }
+    }
 
     drain_completed_io(false);
 
@@ -470,6 +574,7 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
 
     uint16_t assigned_slots[64];
     bool     was_cold[64] = {};
+    bool     bypass[64]   = {};
     MOKSHA_ASSERT(count <= 64, "count exceeds 64 in acquire_layer_experts");
 
     for (uint32_t i = 0; i < count; ++i) {
@@ -491,6 +596,75 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             continue;
         }
 
+        // Cache-aware admission (v1.6), as the literature defines it: compare the
+        // incoming miss against the slot it would displace. If it carries less
+        // activation mass than the cheapest evictable resident, admit nothing and
+        // stream it once. Previously this keyed on policy_votes, which the MoE
+        // executor hardcodes to true, so the veto could never fire -- a silently dead
+        // code path, caught only because the gate measured a zero delta.
+        const bool admission_candidate =
+            policy_.enabled() && policy_.admission_enabled() && bypass_buf_ && !has_free_hot_slot() &&
+            policy_.should_bypass_admission(layer, e);
+        if (admission_candidate) {
+            const uint32_t incoming = static_cast<uint32_t>(policy_.heat_of(layer, e) * 65536.0f);
+            const uint32_t victim   = min_evictable_heat();
+            if (incoming >= victim) {
+                if (policy_votes) policy_.note_admit(layer, e);
+                goto admission_rejected;
+            }
+        }
+        if (admission_candidate) {
+            // Streamed transiently: read straight into the bypass scratch and hand
+            // the kernel a pointer there. No slot is allocated, nothing is evicted,
+            // nothing is cached -- byte-for-byte the same weights reach the kernel.
+            const ExpertEntry& ent = index_->entry(layer, e);
+            std::memset(bypass_buf_, 0, slot_bytes_);
+            bool ok = true;
+            if (index_->has_sidecar()) {
+                ok = pal::file_pread_sync(&index_->sidecar_file(), bypass_buf_, ent.bp_slot_bytes,
+                                          ent.bp_offset, true);
+                if (ok) unpack_sidecar_slot_if_needed(bypass_buf_, ent, /*p0_only=*/false);
+            } else {
+                for (int r = 0; r < 3 && ok; ++r) {
+                    if (ent.slices[r].byte_len == 0) continue;
+                    ok = pal::file_pread_sync(&gguf_->file(),
+                                              bypass_buf_ + index_->region_offset(r),
+                                              ent.slices[r].aligned_len, ent.slices[r].aligned_off, true);
+                }
+            }
+            if (!ok) {
+                io_error_ = true;
+            } else {
+                policy_.note_bypass(layer, e);
+                if (io_misses) (*io_misses)++;
+                if (io_cold_bytes) {
+                    (*io_cold_bytes) += index_->has_sidecar() ? ent.bp_slot_bytes
+                                                              : (ent.slices[0].byte_len +
+                                                                 ent.slices[1].byte_len +
+                                                                 ent.slices[2].byte_len);
+                }
+                was_cold[i] = true;
+                bypass[i]   = true;
+                // Same pointer arithmetic as the cached path (including lead padding
+                // for raw GGUF slices) so the kernel sees byte-identical weights.
+                const bool   has_sc = index_->has_sidecar();
+                const size_t pad0   = has_sc ? 0u : ent.slices[0].lead_pad;
+                const size_t pad1   = has_sc ? 0u : ent.slices[1].lead_pad;
+                const size_t pad2   = has_sc ? 0u : ent.slices[2].lead_pad;
+                out_ptrs[i].gate =
+                    ent.slices[0].byte_len
+                        ? (bypass_buf_ + index_->region_offset(0) + pad0)
+                        : nullptr;
+                out_ptrs[i].up          = bypass_buf_ + index_->region_offset(1) + pad1;
+                out_ptrs[i].down        = bypass_buf_ + index_->region_offset(2) + pad2;
+                out_ptrs[i].gate_type   = ent.slices[0].type;
+                out_ptrs[i].up_type     = ent.slices[1].type;
+                out_ptrs[i].down_type   = ent.slices[2].type;
+                out_ptrs[i].is_cold_transient = true;
+                continue;
+            }
+        }
+    admission_rejected:
         if (io_misses) (*io_misses)++;
         was_cold[i] = true;
         s = alloc_victim_slot(!policy_votes);
@@ -536,7 +710,7 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
                     if (!index_->sidecar_file().direct_io_active) {
                         pal::file_drop_cache(&index_->sidecar_file(), ent.bp_offset, sb);
                     }
-                    unpack_sidecar_slot_if_needed(s);
+                    unpack_sidecar_slot_if_needed(dst, ent, allow_p0_only);
                 }
                 slots_[s].pending_reads = 0;
                 slots_[s].state = SlotState::READY;
@@ -593,6 +767,7 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         for (;;) {
             bool all_ready = true;
             for (uint32_t i = 0; i < count; ++i) {
+                if (bypass[i]) continue;
                 if (slots_[assigned_slots[i]].state != SlotState::READY) {
                     all_ready = false;
                     break;
@@ -618,6 +793,7 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
     }
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (bypass[i]) continue; // already answered from the transient scratch buffer
         const uint16_t s = assigned_slots[i];
         // Demand Plane-1 LSB upgrade if a Plane-0-only cached slot is now used as a primary expert!
         if ((slots_[s].flags & 16u) != 0) {

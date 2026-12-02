@@ -1,4 +1,5 @@
 #include "src/vm/engine.h"
+#include "src/core/route_digest.h"
 #include "src/pal/pal.h"
 
 #include <cmath>
@@ -450,9 +451,16 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
         const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
+        ExpertPolicyConfig epc{};
+        epc.enable_temporal  = (cfg_.expert_policy_mask & 1u) != 0;
+        epc.enable_balancing = (cfg_.expert_policy_mask & 2u) != 0;
+        epc.enable_admission = (cfg_.expert_policy_mask & 4u) != 0;
+        epc.pinned_experts   = cfg_.expert_policy_pins;
+        const bool policy_on = (cfg_.expert_policy_mask & 7u) != 0 || epc.pinned_experts > 0;
         if (!physical_store_.init(gguf_, hp_, expert_idx_, eff_regime,
                                   cfg_.expert_slot_fraction, io_t, arena_,
-                                  cfg_.bitplane_tail_threshold)) {
+                                  cfg_.bitplane_tail_threshold,
+                                  policy_on ? &epc : nullptr)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
 
@@ -1527,6 +1535,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
+            physical_store_.advance_policy_tick();
             continue;
         }
 
@@ -1621,6 +1630,11 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                      &stats_.physical_slot_hits, &stats_.physical_slot_misses,
                                      &stats_.cold_bytes_read, &stats_.io_stall_ms,
                                      lb.ffn_exps_down_hadamard);
+            // Activation statistics are recorded *after* the experts were used, so the
+            // admission decision for a miss compares against genuinely prior evidence
+            // rather than against the observation it is about to make.
+            physical_store_.observe_route(lb.layer_idx, selected, hp_.n_experts_used,
+                                          physical_store_.policy_tick());
             continue;
         }
 
@@ -1814,6 +1828,11 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                 moe_ws_, pf_h_, /*policy_votes=*/true, &stats_.physical_slot_hits,
                 &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms,
                 lb.ffn_exps_down_hadamard);
+            for (uint32_t b = 0; b < B; ++b) {
+                physical_store_.observe_route(
+                    l, pf_routes_ + static_cast<size_t>(b) * hp_.n_experts_used,
+                    hp_.n_experts_used, physical_store_.policy_tick());
+            }
         }
     }
     } // loop pass
@@ -2141,6 +2160,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 moe_ws_, pf_h_, /*policy_votes=*/false, &stats_.physical_slot_hits,
                 &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms,
                 lb.ffn_exps_down_hadamard);
+            for (uint32_t b = 0; b < B; ++b) {
+                physical_store_.observe_route(
+                    l, pf_routes_ + static_cast<size_t>(b) * hp_.n_experts_used,
+                    hp_.n_experts_used, physical_store_.policy_tick());
+            }
         }
     }
     } // loop pass
@@ -3017,6 +3041,12 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     return static_cast<int32_t>(accepted);
 }
 
+size_t MokshaEngine::route_digest(uint8_t out_digest[32]) const noexcept {
+    if (!out_digest || route_len_ == 0 || !route_trace_) return 0;
+    RouteDigest::hash(route_trace_, route_len_ * sizeof(uint16_t), out_digest);
+    return RouteDigest::kDigestBytes;
+}
+
 size_t MokshaEngine::export_route_trace(uint8_t* out_buf, size_t cap) const noexcept {
     const size_t total_bytes = route_len_ * sizeof(uint16_t);
     if (!out_buf || cap == 0) return total_bytes;
@@ -3034,6 +3064,7 @@ void MokshaEngine::reset_kv() noexcept {
     kv_.reset();
     ard_.reset();
     logical_cache_.reset();
+    physical_store_.reset_policy();
     std::memset(secant_head_, 0, sizeof(secant_head_));
     std::memset(secant_cnt_, 0, sizeof(secant_cnt_));
     tok_hist_len_ = 0;
@@ -3051,6 +3082,11 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->drafter_segments_dropped  = drafter_cap_.segments_dropped();
     out_stats->bitplane_plane0_reads     = physical_store_.plane0_reads() + dense_store_.plane0_reads();
     out_stats->bitplane_plane1_upgrades  = physical_store_.plane1_upgrades();
+    const ExpertPolicy& ep               = physical_store_.policy();
+    out_stats->policy_lease_reuse        = ep.stats().temporally_reused;
+    out_stats->policy_balanced_picks     = ep.stats().balanced_picks;
+    out_stats->policy_admission_bypass   = ep.stats().admission_bypass;
+    out_stats->policy_pinned_experts     = physical_store_.policy_pins();
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }
@@ -3094,6 +3130,8 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_renorm             = false;
     cfg->loop_last_weight        = nullptr;
     cfg->loop_mid_weight         = nullptr;
+    cfg->expert_policy_pins      = 0;
+    cfg->expert_policy_mask      = 0;
 }
 
 void moksha_default_sample_params(moksha_sample_params_t* sp) {
@@ -3317,6 +3355,10 @@ int32_t moksha_sample(moksha_context_t* ctx, const float* logits,
 
 size_t moksha_export_route_trace(const moksha_context_t* ctx, uint8_t* out_buf, size_t cap) {
     return ctx ? ctx->impl.export_route_trace(out_buf, cap) : 0;
+}
+
+size_t moksha_route_digest(const moksha_context_t* ctx, uint8_t out_digest[32]) {
+    return ctx ? ctx->impl.route_digest(out_digest) : 0;
 }
 
 uint64_t moksha_trim_memory(moksha_context_t* ctx, uint64_t target_free_bytes) {

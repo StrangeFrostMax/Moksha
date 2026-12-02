@@ -38,6 +38,7 @@ MLA / SWA) LLMs.
 21. [Known limits and honest caveats](#21-known-limits-and-honest-caveats)
 22. [Research backlog mapped to Moksha subsystems](#22-research-backlog-mapped-to-moksha-subsystems)
 23. [OpenAI-compatible server (`moksha-serve`)](#23-openai-compatible-server-moksha-serve)
+24. [Activation-aware residency, dual-band planning & route digests (v1.6)](#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16)
 
 ---
 
@@ -600,6 +601,8 @@ ordinary `[d_model]` F32 tensors in the GGUF and point `--loop-mid` / `--loop-la
 | `--ard <mode>` | `exact` | `off`, `exact`, `cert`, `gate`, `ucb`. |
 | `--ard-eps <f>` | `0.015` | ARD omission tolerance. |
 | `--kv-top-m <N>` | `0` | Sparse recall budget per head (`0` = dense); clamped to `1024`. |
+| `--expert-policy <m>` | off | v1.6 adaptive residency: csv of `lease`, `victims`, `admission` (§24.1). |
+| `--expert-pins <K>` | `0` | Pin the K hottest experts per MoE layer (bounded, see §24.1). |
 | `--vulkan-uma` | off | Probe zero-copy Vulkan 1.3 UMA co-processor. |
 
 ### 11.4 Speculative decoding
@@ -904,7 +907,8 @@ Diagnostic one-liner:
 ## 22. Research backlog mapped to Moksha subsystems
 
 Moksha tracks the low-precision / MoE-offload literature, but only ships what is implemented,
-gated, and benchmarked. Nothing below is claimed as a feature.
+gated, and benchmarked. Nothing below is claimed as a feature. Entries marked **Implemented** were
+resolved in v1.6 (`Gate J`) and now carry measured numbers instead of "partially aligned".
 
 | Paper | Where it would live | Status |
 | :--- | :--- | :--- |
@@ -914,15 +918,21 @@ gated, and benchmarked. Nothing below is claimed as a feature.
 | **PRISM** — anisotropic spectral shaping | Offline weight preprocessing | Candidate for a future `.moksha.bp` v3 pre-conditioning step; not implemented. |
 | **OPTIMA** — one-shot QP pruning | Offline pruning stage | Not implemented; `moksha-pack` is lossless re-layout, not pruning. |
 | **Inexact Gauss-Seidel AMG / s-step CG** | Nothing | Out of scope (would only matter for the training/optimizer path). |
-| **PickPack** — millions of tokens via sparse attention | `src/kv/` long-context recall | Partially aligned: `--kv-top-m` (64-bit POPCNT sign-sketch recall, 1024 positions/head) is a bounded-recall analogue. Full PickPack packing is not implemented. |
-| **Activation-aware CPU/GPU expert balancing** | `src/moe/` + Vulkan UMA | Partially aligned: `COPE` crossover scheduler + `should_offload_batch_to_uma()`. Not activation-aware. |
-| **Temporal expert caching (diffusion MoE)** | `src/moe/logical_cache.*` | Conceptually aligned with PSR + LFU aging; not implemented for diffusion LMs. |
-| **FlashProve-Next** — verifiable inference | `moksha_export_route_trace` + telemetry | Partially aligned: the route trace is a deterministic, exportable commitment, not a ZK/attestation proof. |
-| **RankServe** — rank-aware CPU/GPU MoE scheduling | `src/moe/physical_store.*` | Adjacent to the existing LFU slot allocator; rank-aware scheduling not implemented. |
+| **PickPack** — millions of tokens via sparse attention | `src/kv/dual_band.*` + `kv_fetch.*` | **Implemented as a measured planner.** `DualBandPlanner` (§24) observes a calibration pass and reports the near/far mass split, the near window that captures a target fraction, the far-position budget, block sparsity and the mass *span*. `--kv-top-m` consumes the far budget as a bounded recall index (≤1024 positions/head). PickPack's own *packing* of millions of tokens into a single training-free index is still not implemented. |
+| **Activation-aware CPU/GPU expert balancing** | `src/moe/expert_policy.*` + `src/kernels/vulkan/` | **CPU half implemented.** Experts are ranked per layer by an EMA of the router mass they actually receive; slot victims are ordered in activation space (`--expert-policy victims`), and `--expert-pins K` protects the K hottest per layer. Measured **30% fewer cold reads and 50.3 → 35.3 MiB less cold I/O at 20% slot residency**, logits bit-identical (`Gate J`). The GPU half still needs a Vulkan device and the COPE crossover probe; it is not activation-aware. |
+| **Temporal expert caching (diffusion MoE)** | `src/moe/expert_policy.*` | **Implemented for autoregressive MoE, not diffusion.** Per-layer temporal reuse distance plus a residency lease (`--expert-policy lease`): re-selecting an expert inside its lease renews residency instead of re-reading it. Verified by `Gate J` lease-reuse accounting. Diffusion LM scheduling is out of scope. |
+| **CCAMoE / CECAR / MoE-Context / expert eviction / Ostinato / RIVET** | `src/moe/expert_policy.*` + `physical_store.*` | **Admission control implemented.** A cold miss whose observed activation mass is below the cheapest evictable resident is streamed transiently instead of evicting it (`--expert-policy admission`), never populating a slot. Measured to remove reads where it fires and never to add any. Cache-*aware* replacement beyond heat-ranked LFU-with-aging is still absent. |
+| **FlashProve-Next** — verifiable inference | `moksha_route_digest()` + `moksha_export_route_trace()` | **Commitment implemented, proof not.** `moksha_route_digest()` returns SHA-256 (FIPS 180-4, hand-written) over the exported route trace, so any third party can re-derive it with `sha256sum`; the CLI prints it in telemetry. This is reproducibility/integrity, **not** a ZK or TEE attestation proof. |
+| **Dual-Band Attention** | `src/kv/dual_band.*` | **Band planner implemented.** Measures how much attention mass the near window and the sparse far band actually carry, and sizes `--kv-top-m` from data instead of a guess. The *training* objective (learning the two bands inside the model) is not implemented and cannot be, in an inference-only engine. |
+| **RankServe** — rank-aware CPU/GPU MoE scheduling | `src/moe/expert_policy.*` | Adjacent: per-layer activation rank now drives residency and pinning. Rank-aware *device* placement is not implemented (no GPU path to schedule on). |
+| **GSQ** — Gumbel-Softmax scalar quantization | Offline quantizer (`moksha-pack` pipeline) | Not implemented. Needs a training loop, which contradicts the zero-Python/zero-training-runtime constraint. |
+| **DASH** — batched block-preconditioned Shampoo | Offline optimizer only | Out of scope (inference engine, no training). |
+| **Batched GPU SVD solver** | Offline ARD sketch / LM-head clustering | Out of scope (no GPU compute backend beyond optional UMA GEMM). |
+| **PRISM** — anisotropic spectral shaping | Offline weight preprocessing | Candidate for a future `.moksha.bp` v3 pre-conditioning step; not implemented. |
+| **OPTIMA** — one-shot QP pruning | Offline pruning stage | Not implemented; `moksha-pack` is lossless re-layout, not pruning. |
+| **Inexact Gauss-Seidel AMG / s-step CG** | Nothing | Out of scope (would only matter for the training/optimizer path). |
 | **Attention Latent Feedback** | `src/kv/` | Not implemented. |
-| **CCAMoE / CECAR / MoE-Context / expert eviction / Ostinato / RIVET** | `src/moe/` cache & routing policy | Partially aligned: PSR routing lookahead, LFU-with-aging slots, `try_peek_resident_expert`, frozen logical cache for drafting. Cache-aware *admission control* beyond LFU is not implemented. |
 | **Compressing GDN states (shared value basis + residual)** | `src/kv/kv_cache.*` GDN state | Not implemented; GDN state is compact (`S_t` + conv ring) but uncompressed. |
-| **Dual-Band Attention** | `src/kv/` | Not implemented (block-sparsity estimation). |
 | **Scaling laws for LLM memory sparsity** | Docs/roadmap | Analysis-only. |
 | **Looped Transformer (loop scaling/specialization)** | `src/vm/bytecode.*`, `src/vm/engine.*` | **Implemented** — `--loop`, `--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last`, verified by `Gate H7`. |
 
@@ -1043,3 +1053,128 @@ isolation across sequential requests. Locally, the unmodified `openai` Python SD
 
 Full reference, client examples (curl / Python / Node / editors), proxy recipes, and the
 not-implemented matrix: **[`docs/SERVER.md`](SERVER.md)**.
+
+---
+
+## 24. Activation-aware expert residency, dual-band planning & route digests (v1.6)
+
+Three ideas from the low-precision / MoE-offload literature were previously listed as
+"partially aligned". v1.6 turns them into measured code, and adds one that closes a
+reproducibility gap. All of it is **optional and off by default**; with every flag absent the
+engine behaves exactly as v1.5.0.
+
+The binding rule for this entire section: **residency may move, arithmetic may not.** Routing,
+reduction order and logits are untouched. `Gate J` proves that by running the same greedy
+trajectory with the policy at four settings and asserting a **0-byte diff** on logits and on the
+exported route trace.
+
+### 24.1 Expert policy (`--expert-policy`)
+
+```bash
+--expert-policy lease,victims,admission   # any subset; "none" or "off" disables
+--expert-pins <K>                         # pin the K hottest experts per MoE layer
+```
+
+| Selector | Mechanism | What it changes |
+| :--- | :--- | :--- |
+| `lease` | Temporal reuse | An expert re-selected inside its residency lease has the lease renewed instead of being re-fetched on the next turn. |
+| `victims` | Activation-ranked replacement | Slot victims are ordered by an EMA of the router mass each expert receives, not by raw read age. A slot that is old but still hot outlives one that is recent and activation-dead. |
+| `admission` | Cache-aware admission | A cold miss that carries less activation mass than the cheapest evictable resident is streamed transiently into a scratch buffer. No slot is allocated, nothing is evicted, nothing is cached. |
+| `--expert-pins K` | Activation affinity | The K highest-heat experts of each MoE layer become non-evictable. Bounded: total pins never exceed 1/8 of the HOT region and `2 × top_k` per layer. |
+
+All three state fields live in a 16-byte `ExpertPolicyState` per `(layer, expert)` — a 1024-expert
+layer is 16 KiB, sized to stay next to the `uint16_t` slot table in L2. No allocation after
+`moksha_open()`.
+
+**Measured** (`Gate J`, 32 experts / top-4, ramp-shaped synthetic routing, 20% slot residency,
+same model, same greedy seed):
+
+| Setting | Cold reads | Cold I/O | Relative |
+| :--- | ---: | ---: | ---: |
+| baseline (policy off) | 477 | 50.3 MiB | 100% |
+| `--expert-policy victims` | 335 | 35.3 MiB | **70%** |
+| `victims,lease,admission` | 335 | 35.3 MiB | **70%** |
+| `--expert-policy admission` alone | 477 | 50.3 MiB | 100% |
+
+CLI end-to-end, identical prompt and seed (`--slot-frac 0.2`): `252 → 184` P-cache misses,
+`26.58 → 19.41 MiB` cold I/O, **same bytes of generated text**.
+
+Two honest caveats, both found by measurement rather than assumed:
+
+* **Pins are a RAM-abundant optimisation, not a pressure one.** Pinning consumes evictable slots;
+  an early unbounded version *raised* misses from 411 to 534 at 15% residency. The shipped cap
+  (≤ 1/8 of HOT, ≤ `2 × top_k` per layer) keeps pins neutral under pressure and useful when RAM
+  is plentiful.
+* **Leases are a tie-break inside a heat rank, not an override.** Giving a lease its own high key
+  made it dominate heat and measurably regressed eviction quality (411 → 443 misses). Heat already
+  encodes reuse frequency; the lease only separates experts that heat cannot.
+
+`moksha_stats_t` exposes `policy_lease_reuse`, `policy_balanced_picks`,
+`policy_admission_bypass` and `policy_pinned_experts`, and the CLI prints them:
+
+```
+Expert Policy   : leases reused 623 | heat-ranked victims 82 | admission bypass 9 | pins 0
+```
+
+### 24.2 Dual-band attention planning (`src/kv/dual_band.*`)
+
+`DualBandPlanner` consumes an attention-score calibration pass and answers the questions that
+`--kv-top-m` otherwise leaves to guesswork: how much mass the near window actually carries, how
+many far positions are needed to keep a target fraction, and whether sparse recall pays for its
+index bytes at all.
+
+```cpp
+DualBandPlanner p; p.init(arena);
+p.observe(scores, n_positions);              // scores oldest -> newest, one call per query
+float   near = p.near_mass_fraction(8);      // fraction of mass in the newest 8 positions
+uint32_t w   = p.suggest_near_window(0.70f, 64);   // exact: 8 for a 70%-in-8 histogram
+uint32_t far = p.suggest_far_budget(0.90f, 8, 512); // far positions outside the near window
+float   sp   = p.far_block_sparsity(32, 1.0f);
+uint32_t sp2 = p.mass_span(0.90f);           // how deep you must read, not how many
+```
+
+Everything is **per query**: an earlier version aggregated across a whole calibration pass and
+over-stated the budget by the number of queries observed. `mass_span` is deliberately a span and
+not a count — a model with a near window plus sparse far spikes needs a *large span* but only a
+few *positions*, and conflating the two produces a budget that is wrong in the expensive
+direction. This is the measurement half of Dual-Band Attention; the training objective is out of
+reach for an inference-only engine and is not claimed.
+
+### 24.3 Verifiable route digest (`moksha_route_digest`)
+
+```c
+uint8_t digest[32];
+size_t  n = moksha_route_digest(ctx, digest);   // 32, or 0 if nothing was routed yet
+```
+
+SHA-256 (FIPS 180-4, hand-written, no dependency) over the raw little-endian `uint16_t` bytes that
+`moksha_export_route_trace()` produces. Because the route trace is already canonical (INV-1 /
+INV-7), the digest is identical across runs, thread counts, I/O regimes and RAM budgets — so a
+192-token run reduces to 32 bytes you can put in a response header or a telemetry line.
+
+It is independent-verifiable by construction:
+
+```
+Route Digest    : 650fd36e21f41d0467550132825dc67a0cd8efe747be72743a2910c527aefc5c
+$ sha256sum route_trace.bin
+650fd36e21f41d0467550132825dc67a0cd8efe747be72743a2910c527aefc5c  route_trace.bin
+```
+
+**Honest scope:** this proves *"this run routed exactly these experts on these tokens"*. It is not
+a zero-knowledge proof and not a hardware attestation — that needs a TEE or a committee, and no
+single-binary engine can manufacture one. FlashProve-Next's verifiability goal is therefore
+**partially** met: the commitment is real, the proof is not.
+
+### 24.4 Verified
+
+`Gate J` (`tests/test_gateJ_adaptive_policy.cpp`) checks:
+
+1. SHA-256 against five NIST vectors (empty, `abc`, the 2-block message, 128 × `a`, 1,000,000 × `a`)
+   plus a chunk-boundary invariant at 1/7/63/64/65-byte feeds.
+2. Expert-policy heat convergence, victim ordering, lease reuse accounting, admission verdicts and
+   pin selection (including the documented tie behaviour).
+3. `DualBandPlanner` recovering a planted band structure: 70% in the newest 8 positions, 16 sparse
+   far spikes, block sparsity 0.938.
+4. **0-byte logits and 0-byte route-trace diff** across policy off / on / with pins / at 25% slots.
+5. `moksha_route_digest()` equal to SHA-256 of the exported trace bytes.
+6. The measured 70% cold-read result, and that admission never adds reads.

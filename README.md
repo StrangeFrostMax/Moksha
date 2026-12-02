@@ -1,8 +1,35 @@
-# Moksha (`v1.5.0`)
+# Moksha (`v1.6.0`)
 
 **Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, **zero post-init heap allocations**, and **strictly zero `AVX-512` / `AMX` instructions**.
 
 ### 📖 New here? Read the **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
+
+**`v1.6.0` — activation-aware expert residency (closes four "partially aligned" papers).**
+Three mechanisms from the MoE-offload literature are now measured code instead of a footnote, and
+all three are **provably free**: they move *where an expert lives*, never *what is computed*, so
+logits and the expert route trace stay **0-byte identical** (`Gate J`).
+
+```bash
+./build/bin/moksha --model 30b-a3b-q4k.gguf --slot-frac 0.2 \
+  --expert-policy lease,victims,admission --expert-pins 2
+```
+
+* `victims` — slot eviction is ordered by an EMA of the router mass each expert actually receives,
+  not by read age. **Measured 30% fewer cold reads (477 → 335) and 50.3 → 35.3 MiB less cold I/O**
+  at 20% slot residency.
+* `lease` — temporal reuse: an expert re-selected inside its residency lease is renewed, not
+  re-read.
+* `admission` — a cold miss worth less than the slot it would evict is streamed transiently; no
+  eviction, no pollution.
+* `--expert-pins K` — the K hottest experts per layer become non-evictable (bounded: ≤ 1/8 of the
+  HOT region, so it can never starve the evictable pool).
+* `moksha_route_digest()` — hand-written **SHA-256** over the exported route trace: a 32-byte
+  reproducibility commitment any third party checks with `sha256sum`. Integrity, not attestation
+  (stated plainly — see [§24.3](docs/USER_GUIDE.md#243-verifiable-route-digest-moksha_route_digest)).
+* `DualBandPlanner` — measures where attention mass actually lives (near-window fraction, far
+  budget, block sparsity, span) so `--kv-top-m` is sized from data.
+
+New gate: **`Gate J`** (12 suites now). Details: [§24 of the guide](docs/USER_GUIDE.md#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16).
 
 **`v1.5.0` — OpenAI-compatible remote LLM server.** `moksha-serve` turns any GGUF checkpoint into
 an OpenAI API endpoint that any SDK, LangChain, or editor plugin can use unmodified:
@@ -88,7 +115,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`11/11` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`12/12` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -103,6 +130,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 | **Gate G** | `test_gateG_dense_streaming` | 8L Dense Ping-Pong `0-ULP` parity, Dense `.moksha.bp` `0-ULP` full + unbiased `+1.5` Plane-0 (`55.6%` I/O) + tamper refusal, `RAM-Spine` **`INV-2` (`0 B` cold read)**, SWA (`win=8`) + GDN wrap rollback, `BF16` GEMM & 256-panel mask | **PASS** |
 | **Gate H** | `test_gateH_elastic_context` | KV bytes linear in context to `1M` tokens (`8K→1M` within `0.8%` of `128x`), context-independent GDN/SWA KV, `plan_arena` == live arena within one `4 KiB` page, `moksha_suggest_ctx` monotone in RAM, `--kv-top-m` clamp at `1024`, **Looped Transformer** (`x1` vs `x3` at identical arena) + missing loop-scale tensor refusal, **live `1,048,576`-token context** open + KV allocation + 4 K-token prefill | **PASS** |
 | **Gate I** | `test_gateI_openai_server` | Hand-written RFC 8259 JSON parser (escapes, surrogate pairs, 7 malformed bodies, depth bombs), five chat templates, real-socket HTTP parsing, every OpenAI route + status code, SSE chunk framing with JSON-valid payloads and `[DONE]`, **KV isolation across sequential requests** | **PASS** |
+| **Gate J** | `test_gateJ_adaptive_policy` | SHA-256 vs 5 NIST vectors + chunk-boundary invariant, expert-policy heat/lease/admission/pin semantics, dual-band planner recovering a planted band structure, **0-byte logits and 0-byte route-trace diff across policy off/on/pins/25%-slots**, `moksha_route_digest` == `sha256sum` of the exported trace, and the measured **70% cold-read** win under slot pressure | **PASS** |
 
 - **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
 

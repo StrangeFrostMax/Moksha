@@ -50,6 +50,7 @@ public:
     size_t          kv_bytes() const noexcept { return kv_.footprint_bytes(); }
 
     size_t          export_route_trace(uint8_t* out_buf, size_t cap) const noexcept;
+    size_t          route_digest(uint8_t out_digest[32]) const noexcept;
     uint64_t        trim_memory(uint64_t target_free_bytes) noexcept;
     void            reset_kv() noexcept;
     void            get_stats(moksha_stats_t* out_stats) const noexcept;

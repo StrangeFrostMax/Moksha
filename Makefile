@@ -23,6 +23,7 @@ CORE_SRCS := \
 	src/core/topology.cpp \
 	src/core/threadpool.cpp \
 	src/core/telemetry.cpp \
+	src/core/route_digest.cpp \
 	src/gguf/gguf_reader.cpp \
 	src/gguf/arch_registry.cpp \
 	src/gguf/bitplane_pack.cpp \
@@ -34,6 +35,7 @@ CORE_SRCS := \
 	src/kernels/vulkan/vk_loader.cpp \
 	src/kernels/vulkan/vk_uma_ctx.cpp \
 	src/moe/expert_index.cpp \
+	src/moe/expert_policy.cpp \
 	src/moe/logical_cache.cpp \
 	src/moe/predictor.cpp \
 	src/moe/physical_store.cpp \
@@ -41,6 +43,7 @@ CORE_SRCS := \
 	src/moe/moe_exec.cpp \
 	src/kv/turbo_roto_kv.cpp \
 	src/kv/kv_fetch.cpp \
+	src/kv/dual_band.cpp \
 	src/kv/kv_cache.cpp \
 	src/ard/ard_sketch.cpp \
 	src/ard/ard_directory.cpp \
@@ -104,7 +107,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateF_hardening \
 	$(BIN_DIR)/test_gateG_dense_streaming \
 	$(BIN_DIR)/test_gateH_elastic_context \
-	$(BIN_DIR)/test_gateI_openai_server
+	$(BIN_DIR)/test_gateI_openai_server \
+	$(BIN_DIR)/test_gateJ_adaptive_policy
 
 .PHONY: all tools tests check check-asan clean
 
@@ -157,6 +161,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateG_dense_streaming
 	$(BIN_DIR)/test_gateH_elastic_context
 	$(BIN_DIR)/test_gateI_openai_server
+	$(BIN_DIR)/test_gateJ_adaptive_policy
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \

@@ -25,7 +25,7 @@ jobs:
           echo "Detected AVX-512 / AMX instructions: ${ZMM_CNT}"
           test "${ZMM_CNT}" -eq 0
 
-      - name: Run Gate 0, A, B, C, D, E, F, G, H, I & KV MRR Suites
+      - name: Run Gate 0, A, B, C, D, E, F, G, H, I, J & KV MRR Suites (12 suites)
         run: make check
 
       - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Gate Suite
