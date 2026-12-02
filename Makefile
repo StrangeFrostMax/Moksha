@@ -48,8 +48,16 @@ CORE_SRCS := \
 	src/vm/bytecode.cpp \
 	src/vm/engine.cpp
 
+SERVER_SRCS := \
+	src/server/json.cpp \
+	src/server/http.cpp \
+	src/server/chat_template.cpp \
+	src/server/openai_server.cpp
+
+# Linux is the primary target: it also builds the OpenAI-compatible server.
 ifeq ($(UNAME_S),Linux)
     CORE_SRCS += src/pal/pal_linux.cpp
+    CORE_SRCS += $(SERVER_SRCS)
 else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
     CORE_SRCS += src/pal/pal_windows.cpp
     LDFLAGS := -pthread -lsynchronization $(EXTRA_LDFLAGS)
@@ -80,6 +88,11 @@ TOOLS := \
 	$(BIN_DIR)/moksha-bench \
 	$(BIN_DIR)/moksha-pack
 
+# The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
+ifeq ($(UNAME_S),Linux)
+    TOOLS += $(BIN_DIR)/moksha-serve
+endif
+
 TESTS := \
 	$(BIN_DIR)/test_gate0_tokenizer \
 	$(BIN_DIR)/test_gateA_kernels \
@@ -90,7 +103,8 @@ TESTS := \
 	$(BIN_DIR)/test_kv_mrr \
 	$(BIN_DIR)/test_gateF_hardening \
 	$(BIN_DIR)/test_gateG_dense_streaming \
-	$(BIN_DIR)/test_gateH_elastic_context
+	$(BIN_DIR)/test_gateH_elastic_context \
+	$(BIN_DIR)/test_gateI_openai_server
 
 .PHONY: all tools tests check check-asan clean
 
@@ -122,6 +136,11 @@ $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
+# OpenAI-compatible HTTP server (POSIX sockets: Linux / Android).
+$(BIN_DIR)/moksha-serve: tools/moksha_serve.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
 $(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
@@ -137,6 +156,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateF_hardening
 	$(BIN_DIR)/test_gateG_dense_streaming
 	$(BIN_DIR)/test_gateH_elastic_context
+	$(BIN_DIR)/test_gateI_openai_server
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
