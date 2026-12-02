@@ -271,7 +271,7 @@ private:
     size_t               mirror_region_bytes_ = 0;
     size_t               per_expert_bytes_    = 0;
     uint32_t             next_refresh_tick_   = 0;
-    const class KernelTable* vk_kernels_ = nullptr;
+    const KernelTable* vk_kernels_ = nullptr;
     VulkanExpertStats    stats_{};
 };
 
