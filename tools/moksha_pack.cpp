@@ -22,17 +22,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "Usage: %s --in <model.gguf> --out <model.moksha.bp> [--coalesce-only]\n"
             "Transcodes scattered MoE expert slices into 4096B-aligned contiguous\n"
-            "records (and optional Q4_0 Plane-0 MSB + Plane-1 LSB prefix bitplanes).\n",
+            "records (and optional Q4_0/Q4_K Plane-0 MSB + Plane-1 LSB prefix bitplanes).\n",
             argv[0]);
         return 1;
     }
 
-    if (!moksha::build_bitplane_sidecar(in_gguf, out_bp, two_planes)) {
+    bool actual_two_planes = false;
+    if (!moksha::build_bitplane_sidecar(in_gguf, out_bp, two_planes, &actual_two_planes)) {
         std::fprintf(stderr, "[moksha-pack] Failed to build '%s' from '%s'\n", out_bp, in_gguf);
         return 1;
     }
 
     std::printf("[moksha-pack] Successfully wrote '%s' (mode: %s)\n",
-                out_bp, two_planes ? "2-plane MSB+LSB" : "4096B contiguous coalesce");
+                out_bp, actual_two_planes ? "2-plane MSB+LSB" : "4096B contiguous coalesce");
     return 0;
 }

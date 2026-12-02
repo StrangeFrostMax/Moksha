@@ -27,6 +27,10 @@ public:
     template <typename T>
     T* alloc_array(size_t count, size_t alignment = kCacheLine) noexcept {
         if (count == 0) return nullptr;
+        if (count > (~static_cast<size_t>(0)) / sizeof(T)) {
+            oom_ = true;
+            return nullptr;
+        }
         void* p = alloc(count * sizeof(T), alignment);
         return static_cast<T*>(p);
     }
@@ -40,6 +44,7 @@ public:
 
     void   freeze() noexcept { frozen_ = true; }
     bool   is_frozen() const noexcept { return frozen_; }
+    bool   had_oom() const noexcept { return oom_; }
 
     uint8_t* base() const noexcept { return base_; }
     size_t   used() const noexcept { return offset_; }
@@ -50,6 +55,7 @@ private:
     size_t   capacity_ = 0;
     size_t   offset_   = 0;
     bool     frozen_   = false;
+    bool     oom_      = false;
 };
 
 } // namespace moksha

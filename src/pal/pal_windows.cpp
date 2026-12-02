@@ -34,7 +34,7 @@ size_t vm_discard(void* ptr, size_t size_bytes) {
     const uintptr_t addr  = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t start = align_up_u64(addr, kSectorSize);
     const uintptr_t end   = addr + size_bytes;
-    if (end <= start + kSectorSize) return 0;
+    if (end < start + kSectorSize) return 0;
     const size_t len = ((end - start) / kSectorSize) * kSectorSize;
     if (VirtualAlloc(reinterpret_cast<void*>(start), len, MEM_RESET, PAGE_READWRITE) != nullptr) {
         return len;
@@ -112,6 +112,8 @@ void file_close(FileHandle* fh) {
 
 bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offset, bool /*use_direct*/) {
     if (!fh || fh->os_fd == -1 || !dst) return false;
+    if (len == 0) return true;
+    if (offset > fh->file_size || len > fh->file_size - offset) return false;
     HANDLE h     = reinterpret_cast<HANDLE>(fh->os_fd);
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t rem   = len;
@@ -123,15 +125,12 @@ bool file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offse
         DWORD chunk   = (rem > 0x40000000ULL) ? 0x40000000U : static_cast<DWORD>(rem);
         DWORD got     = 0;
         if (!ReadFile(h, out, chunk, &got, &ov)) {
-            if (GetLastError() == ERROR_HANDLE_EOF) {
-                std::memset(out, 0, rem);
-                return true;
+            if (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(h, &ov, &got, TRUE)) {
+                return false;
             }
-            return false;
         }
         if (got == 0) {
-            std::memset(out, 0, rem);
-            return true;
+            return false; // Short read / truncated file — never fabricate zeroed weights!
         }
         out += got;
         off += got;
@@ -152,13 +151,15 @@ struct AsyncIoQueue {
         bool       active;
     };
 
-    const FileHandle* fh        = nullptr;
-    HANDLE            iocp      = nullptr;
-    uint32_t          in_flight = 0;
+    const FileHandle* fh                = nullptr;
+    HANDLE            iocp              = nullptr;
+    bool              skip_port_on_sync = false;
+    bool              io_error          = false;
+    uint32_t          in_flight         = 0;
     OpSlot            slots[kMaxSlots]{};
     uint64_t          sync_done[kMaxSlots]{};
-    uint32_t          sync_head = 0;
-    uint32_t          sync_cnt  = 0;
+    uint32_t          sync_head         = 0;
+    uint32_t          sync_cnt          = 0;
 };
 
 AsyncIoQueue* io_queue_create(const FileHandle* fh, uint32_t /*queue_depth*/, uint32_t /*worker_threads*/) {
@@ -167,7 +168,12 @@ AsyncIoQueue* io_queue_create(const FileHandle* fh, uint32_t /*queue_depth*/, ui
     if (!q) return nullptr;
     q->fh = fh;
     if (fh->os_direct_fd != -1) {
-        q->iocp = CreateIoCompletionPort(reinterpret_cast<HANDLE>(fh->os_direct_fd), nullptr, 0, 0);
+        HANDLE hd = reinterpret_cast<HANDLE>(fh->os_direct_fd);
+        q->iocp   = CreateIoCompletionPort(hd, nullptr, 0, 0);
+        if (q->iocp) {
+            q->skip_port_on_sync =
+                (SetFileCompletionNotificationModes(hd, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != FALSE);
+        }
     }
     return q;
 }
@@ -212,7 +218,21 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
             DWORD got = 0;
             BOOL ok   = ReadFile(reinterpret_cast<HANDLE>(q->fh->os_direct_fd),
                                  r.dst, static_cast<DWORD>(r.len), &got, &sl.ov);
-            if (ok || GetLastError() == ERROR_IO_PENDING) {
+            if (ok) {
+                if (q->skip_port_on_sync && static_cast<size_t>(got) == r.len &&
+                    q->sync_cnt < AsyncIoQueue::kMaxSlots) {
+                    sl.active = false;
+                    const uint32_t tail = (q->sync_head + q->sync_cnt) % AsyncIoQueue::kMaxSlots;
+                    q->sync_done[tail]  = r.user_tag;
+                    q->sync_cnt++;
+                    q->in_flight++;
+                    continue;
+                }
+                if (!q->skip_port_on_sync) {
+                    q->in_flight++;
+                    continue;
+                }
+            } else if (GetLastError() == ERROR_IO_PENDING) {
                 q->in_flight++;
                 continue;
             }
@@ -220,7 +240,10 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
         }
 
         // Unaligned tail or exhausted IOCP slots -> buffered fallback read
-        (void)file_pread_sync(q->fh, r.dst, r.len, r.offset, false);
+        if (q->sync_cnt >= AsyncIoQueue::kMaxSlots) return false;
+        if (!file_pread_sync(q->fh, r.dst, r.len, r.offset, false)) {
+            q->io_error = true;
+        }
         const uint32_t tail = (q->sync_head + q->sync_cnt) % AsyncIoQueue::kMaxSlots;
         q->sync_done[tail]  = r.user_tag;
         q->sync_cnt++;
@@ -254,18 +277,10 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
         }
         auto* sl = reinterpret_cast<AsyncIoQueue::OpSlot*>(pov);
         const IoReadReq req = sl->req;
-        const size_t clamp_len =
-            (req.offset < q->fh->file_size)
-                ? ((req.offset + req.len <= q->fh->file_size)
-                       ? req.len
-                       : static_cast<size_t>(q->fh->file_size - req.offset))
-                : 0;
-        if (!ok || static_cast<size_t>(bytes) < clamp_len) {
+        if (!ok || static_cast<size_t>(bytes) < req.len) {
             if (!file_pread_sync(q->fh, req.dst, req.len, req.offset, false)) {
-                std::memset(req.dst, 0, req.len);
+                q->io_error = true;
             }
-        } else if (clamp_len < req.len) {
-            std::memset(static_cast<uint8_t*>(req.dst) + clamp_len, 0, req.len - clamp_len);
         }
         if (out_tags) out_tags[reaped] = sl->user_tag;
         sl->active = false;
@@ -284,6 +299,13 @@ void io_queue_WaitAll(AsyncIoQueue* q) {
 
 bool io_queue_uses_kernel_ring(const AsyncIoQueue* q) {
     return q && q->iocp != nullptr;
+}
+
+bool io_queue_consume_error(AsyncIoQueue* q) {
+    if (!q) return false;
+    const bool err = q->io_error;
+    q->io_error    = false;
+    return err;
 }
 
 void futex_wait(volatile uint32_t* addr, uint32_t expected_val) {

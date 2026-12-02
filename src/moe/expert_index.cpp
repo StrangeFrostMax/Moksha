@@ -7,7 +7,7 @@ namespace moksha {
 bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticArena& arena) noexcept {
     close_sidecar();
     if (!hp.is_moe()) return true;
-    n_layers_  = hp.n_layers;
+    n_layers_  = hp.n_layers + hp.nextn_predict_layers;
     n_experts_ = hp.n_experts;
     has_gate_  = (hp.act_kind != ActKind::RELU2);
 
@@ -21,7 +21,12 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
     char tname[96];
 
     for (uint32_t l = 0; l < n_layers_; ++l) {
-        if (!hp.layer_is_moe(l)) continue;
+        if (l < hp.n_layers) {
+            if (!hp.layer_is_moe(l)) continue;
+        } else {
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_inp.weight", l);
+            if (!gguf.find_tensor(tname)) continue;
+        }
 
         std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", l);
         const GgufTensorInfo* tu_3d = gguf.find_tensor(tname);
@@ -34,6 +39,10 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
         }
 
         const bool packed_3d = (tu_3d && td_3d && (!has_gate_ || tg_3d));
+        if (!packed_3d && l >= hp.n_layers) {
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.0.weight", l);
+            if (!gguf.find_tensor(tname)) continue;
+        }
 
         for (uint32_t e = 0; e < n_experts_; ++e) {
             ExpertEntry& ent  = entries_[static_cast<size_t>(l) * n_experts_ + e];
@@ -71,13 +80,13 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
         }
     }
 
-    region_off_[0] = 0;
-    region_len_[0] = align_up(max_len[0], kCacheLine);
-    region_off_[1] = region_off_[0] + region_len_[0];
-    region_len_[1] = align_up(max_len[1], kCacheLine);
-    region_off_[2] = region_off_[1] + region_len_[1];
-    region_len_[2] = align_up(max_len[2], kCacheLine);
-    slot_bytes_    = align_up(region_off_[2] + region_len_[2], kSectorSize);
+    region_off_[0]      = 0;
+    region_len_[0]      = align_up(max_len[0], kCacheLine);
+    region_off_[1]      = region_off_[0] + region_len_[0];
+    region_len_[1]      = align_up(max_len[1], kCacheLine);
+    region_off_[2]      = region_off_[1] + region_len_[1];
+    region_len_[2]      = align_up(max_len[2], kCacheLine);
+    slot_bytes_         = align_up(region_off_[2] + region_len_[2], kSectorSize);
     total_expert_bytes_ = sum_bytes;
 
     return slot_bytes_ > 0;
@@ -94,7 +103,7 @@ bool ExpertIndex::attach_sidecar(const char* sidecar_path, bool try_direct_io,
 
     BitplaneFileHeader hdr{};
     if (!pal::file_pread_sync(&sidecar_fh_, &hdr, sizeof(hdr), 0, false) ||
-        std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 1 ||
+        std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 2 ||
         hdr.model_hash != expected_model_hash || hdr.quant_hash != expected_quant_hash ||
         hdr.n_layers != n_layers_ || hdr.n_experts != n_experts_ || hdr.slot_bytes == 0) {
         close_sidecar();
@@ -116,10 +125,39 @@ bool ExpertIndex::attach_sidecar(const char* sidecar_path, bool try_direct_io,
         return false;
     }
 
+    bool valid = true;
     for (size_t i = 0; i < n_entries; ++i) {
-        entries_[i].bp_offset = descs[i].abs_offset;
+        ExpertEntry& ent            = entries_[i];
+        const BitplaneEntryDesc& de = descs[i];
+        const bool is_moe_entry     = (ent.slices[1].byte_len > 0);
+        if (!is_moe_entry) {
+            ent.bp_offset       = 0;
+            ent.bp_plane0_bytes = 0;
+            ent.bp_slot_bytes   = 0;
+            ent.bp_two_plane    = false;
+            continue;
+        }
+        if (de.gate_bytes != ent.slices[0].byte_len ||
+            de.up_bytes != ent.slices[1].byte_len ||
+            de.down_bytes != ent.slices[2].byte_len ||
+            de.slot_bytes == 0 || de.plane0_bytes == 0 || de.plane0_bytes > de.slot_bytes ||
+            de.slot_bytes > hdr.slot_bytes ||
+            de.abs_offset > sidecar_fh_.file_size ||
+            de.slot_bytes > sidecar_fh_.file_size - de.abs_offset) {
+            valid = false;
+            break;
+        }
+        ent.bp_offset       = de.abs_offset;
+        ent.bp_plane0_bytes = de.plane0_bytes;
+        ent.bp_slot_bytes   = de.slot_bytes;
+        ent.bp_two_plane    = ((de.entry_flags & 1u) != 0);
     }
     pal::vm_free(descs, desc_sz);
+
+    if (!valid) {
+        close_sidecar();
+        return false;
+    }
 
     sidecar_two_plane_    = ((hdr.flags & 1u) != 0);
     sidecar_slot_bytes_   = static_cast<size_t>(hdr.slot_bytes);

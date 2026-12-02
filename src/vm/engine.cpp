@@ -17,85 +17,108 @@ float vec_l2_norm(const float* x, uint32_t n) noexcept {
     return std::sqrt(sq);
 }
 
-// Compute normalized target distribution p(x) under temperature/top_k/top_p/min_p/repeat_penalty
+void sort_cands_desc(CandToken* arr, uint32_t n, uint32_t k) noexcept {
+    if (k > n) k = n;
+    if (k < n && k <= 128) {
+        for (uint32_t i = 0; i < k; ++i) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1; j < n; ++j) {
+                if (arr[j].val > arr[best].val ||
+                    (arr[j].val == arr[best].val && arr[j].id < arr[best].id)) {
+                    best = j;
+                }
+            }
+            if (best != i) {
+                const CandToken tmp = arr[i];
+                arr[i]              = arr[best];
+                arr[best]           = tmp;
+            }
+        }
+        return;
+    }
+    for (uint32_t gap = n / 2; gap > 0; gap /= 2) {
+        for (uint32_t i = gap; i < n; ++i) {
+            const CandToken temp = arr[i];
+            uint32_t j = i;
+            while (j >= gap && (temp.val > arr[j - gap].val ||
+                                (temp.val == arr[j - gap].val && temp.id < arr[j - gap].id))) {
+                arr[j] = arr[j - gap];
+                j -= gap;
+            }
+            arr[j] = temp;
+        }
+    }
+}
+
+// Compute normalized target distribution p(x) under temperature/top_k/top_p/min_p/xtc/repeat_penalty
 // into probs_out[0..n_vocab-1] for exact Leviathan et al. lossless speculative rejection sampling!
 void build_target_probs(const float* logits, uint32_t n_vocab, const moksha_sample_params_t& sp,
-                        const int32_t* recent_tokens, uint32_t n_recent,
+                        SplitMix64* rng, const int32_t* recent_tokens, uint32_t n_recent,
                         CandToken* cands, float* probs_out) noexcept {
     std::memset(probs_out, 0, n_vocab * sizeof(float));
+    if (n_vocab == 0) return;
+
     for (uint32_t i = 0; i < n_vocab; ++i) {
         cands[i].id  = static_cast<int32_t>(i);
         cands[i].val = logits[i];
     }
-    if (sp.repeat_penalty > 1.0001f && recent_tokens && n_recent > 0) {
+    if (sp.repeat_penalty > 0.0f && std::fabs(sp.repeat_penalty - 1.0f) > 1e-6f &&
+        recent_tokens && n_recent > 0) {
         for (uint32_t r = 0; r < n_recent; ++r) {
             const int32_t tid = recent_tokens[r];
             if (tid >= 0 && static_cast<uint32_t>(tid) < n_vocab) {
-                float& lv = cands[tid].val;
-                lv = (lv > 0.0f) ? (lv / sp.repeat_penalty) : (lv * sp.repeat_penalty);
+                const float v  = logits[tid];
+                cands[tid].val = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
             }
         }
     }
 
     const float inv_t = 1.0f / (sp.temperature > 1e-5f ? sp.temperature : 1.0f);
-    // Sort top candidates descending if top_k or top_p active
     uint32_t n_keep = n_vocab;
     if (sp.top_k > 0 && sp.top_k < n_keep) {
-        for (uint32_t i = 0; i < sp.top_k; ++i) {
-            uint32_t best = i;
-            for (uint32_t j = i + 1; j < n_keep; ++j) {
-                if (cands[j].val > cands[best].val) best = j;
-            }
-            const CandToken tmp = cands[i];
-            cands[i]            = cands[best];
-            cands[best]         = tmp;
-        }
+        sort_cands_desc(cands, n_keep, sp.top_k);
         n_keep = sp.top_k;
+    } else {
+        sort_cands_desc(cands, n_keep, n_keep);
     }
 
-    float max_l = cands[0].val;
-    for (uint32_t i = 1; i < n_keep; ++i) {
-        if (cands[i].val > max_l) max_l = cands[i].val;
-    }
+    const float max_l = cands[0].val * inv_t;
     double sum = 0.0;
     for (uint32_t i = 0; i < n_keep; ++i) {
-        cands[i].val = std::exp((cands[i].val - max_l) * inv_t);
+        cands[i].val = std::exp(cands[i].val * inv_t - max_l);
         sum += cands[i].val;
     }
     const float inv_sum = static_cast<float>(1.0 / (sum + 1e-12));
-    float max_p = 0.0f;
     for (uint32_t i = 0; i < n_keep; ++i) {
         cands[i].val *= inv_sum;
-        if (cands[i].val > max_p) max_p = cands[i].val;
     }
 
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
-        const float thr = sp.min_p * max_p;
-        uint32_t dst = 0;
-        for (uint32_t i = 0; i < n_keep; ++i) {
-            if (cands[i].val >= thr || i == 0) cands[dst++] = cands[i];
-        }
-        n_keep = dst;
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f && n_keep > 1) {
+        const float thr = sp.min_p * cands[0].val;
+        uint32_t kept = 1;
+        while (kept < n_keep && cands[kept].val >= thr) kept++;
+        n_keep = kept;
     }
 
     if (sp.top_p > 0.0f && sp.top_p < 1.0f && n_keep > 1) {
-        // Sort descending to apply exact nucleus cutoff
-        for (uint32_t i = 1; i < n_keep; ++i) {
-            const CandToken cur = cands[i];
-            int32_t j = static_cast<int32_t>(i) - 1;
-            while (j >= 0 && cands[j].val < cur.val) {
-                cands[j + 1] = cands[j];
-                --j;
-            }
-            cands[j + 1] = cur;
-        }
         float cum = 0.0f;
-        for (uint32_t i = 0; i < n_keep; ++i) {
-            cum += cands[i].val;
-            if (cum >= sp.top_p) {
-                n_keep = i + 1;
-                break;
+        uint32_t kept = 0;
+        while (kept < n_keep) {
+            cum += cands[kept++].val;
+            if (cum >= sp.top_p) break;
+        }
+        n_keep = kept;
+    }
+
+    if (sp.xtc_probability > 0.0f && n_keep > 1 && rng && rng->next_f32_01() < sp.xtc_probability) {
+        uint32_t above = 0;
+        while (above < n_keep && cands[above].val >= sp.xtc_threshold) above++;
+        if (above >= 2) {
+            const uint32_t drop = above - 1;
+            for (uint32_t i = drop; i < n_keep; ++i) {
+                cands[i - drop] = cands[i];
             }
+            n_keep -= drop;
         }
     }
 
@@ -139,38 +162,15 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         std::snprintf(last_err_, sizeof(last_err_), "Unsupported GGUF architecture");
         return MOKSHA_ERR_UNSUPPORTED_ARCH;
     }
+    kernels_.swiglu_limit = hp_.swiglu_limit;
 
-    const uint32_t max_seq    = cfg_.max_seq_len ? cfg_.max_seq_len : 4096u;
-    const size_t   k_vbyte    = kv_vec_bytes(cfg_.kv_mode, hp_.head_dim);
-    const size_t   v_vbyte    = kv_vec_bytes(cfg_.kv_mode, hp_.eff_v_head_dim());
-    const uint32_t ring_cap   = max_seq;
-    const uint32_t tot_kv_lay = hp_.n_layers + hp_.nextn_predict_layers;
-    const size_t   kv_est     = static_cast<size_t>(tot_kv_lay) * ring_cap * hp_.n_kv_heads *
-                                (k_vbyte + v_vbyte + sizeof(uint64_t));
-
-    bool any_gdn = (hp_.gdn_layer_stride > 0);
-    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
-        if (hp_.layer_is_gdn(l)) any_gdn = true;
-    }
-    const uint32_t g_nk    = (hp_.ssm_dt_rank > 0) ? hp_.gdn_n_k_heads() : hp_.n_kv_heads;
-    const uint32_t g_nv    = (hp_.ssm_dt_rank > 0) ? hp_.gdn_n_v_heads() : hp_.n_kv_heads;
-    const uint32_t g_dk    = (hp_.ssm_dt_rank > 0) ? hp_.gdn_k_head_dim() : hp_.head_dim;
-    const uint32_t g_dv    = (hp_.ssm_dt_rank > 0) ? hp_.gdn_v_head_dim() : hp_.eff_v_head_dim();
-    const uint32_t conv_ch = (hp_.ssm_dt_rank > 0)
-                                 ? (2 * g_nk * g_dk + g_nv * g_dv)
-                                 : ((hp_.n_heads + hp_.n_kv_heads) * hp_.head_dim +
-                                    hp_.n_kv_heads * hp_.eff_v_head_dim());
-    const size_t   gdn_est = any_gdn
-                                 ? (static_cast<size_t>(1 + KvCache::kMaxSpecSnapshots) * hp_.n_layers *
-                                    (static_cast<size_t>(g_nv) * g_dk * g_dv +
-                                     static_cast<size_t>(conv_ch) * hp_.gdn_conv_kernel) *
-                                    sizeof(float))
-                                 : 0;
+    const uint32_t max_seq = cfg_.max_seq_len ? cfg_.max_seq_len : 4096u;
+    const size_t   kv_gdn_est = KvCache::estimate_arena_bytes(hp_, max_seq, cfg_.kv_mode);
 
     const uint32_t est_ff = (hp_.n_ff > hp_.n_ff_exp) ? hp_.n_ff : hp_.n_ff_exp;
-    const size_t   pf_est = static_cast<size_t>(kPrefillChunk) * (est_ff + hp_.d_model * 4) * sizeof(float);
+    const size_t   pf_est = static_cast<size_t>(kPrefillChunk) * (est_ff * 2 + hp_.d_model * 6) * sizeof(float);
     const size_t   scratch_floor = ((4ULL << 20) > pf_est + (2ULL << 20)) ? (4ULL << 20) : (pf_est + (2ULL << 20));
-    const size_t   min_req       = kv_est + gdn_est + scratch_floor;
+    const size_t   min_req       = kv_gdn_est + scratch_floor;
 
     // Resolve MOKSHA_IO_AUTO: if model + KV + scratch comfortably fits in available system RAM
     // (and neither .moksha.bp sidecar nor partial slot_fraction was requested), select zero-copy RESIDENT!
@@ -187,14 +187,33 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         }
     }
 
-    // Accurate StaticArena sizing: in zero-copy RESIDENT (without sidecar), P-slots are NOT allocated;
-    // in PAGED_ASYNC, size arena to backbone + slot_fraction * expert_bytes + working buffers!
-    size_t backbone_est = use_mmap ? (16ULL << 20) : static_cast<size_t>(gguf_.file().file_size);
+    // Separate routed MoE expert tensor bytes from resident backbone bytes so PAGED_ASYNC
+    // never double-counts or allocates full GGUF file_size when streaming cold experts!
+    size_t total_expert_bytes = 0;
+    if (hp_.is_moe() && gguf_.tensors()) {
+        for (uint32_t ti = 0; ti < gguf_.n_tensors(); ++ti) {
+            const GgufTensorInfo& t = gguf_.tensors()[ti];
+            if (std::strstr(t.name, "_exps.") != nullptr) {
+                total_expert_bytes += static_cast<size_t>(t.byte_size);
+            }
+        }
+    }
+    const size_t non_expert_bytes = (gguf_.file().file_size > total_expert_bytes)
+                                        ? static_cast<size_t>(gguf_.file().file_size - total_expert_bytes)
+                                        : static_cast<size_t>(gguf_.file().file_size);
+
+    size_t backbone_est = use_mmap ? (32ULL << 20) : (non_expert_bytes + (48ULL << 20));
     size_t moe_est      = 0;
     if (hp_.is_moe()) {
         if (!use_mmap || (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) ||
             eff_regime != MOKSHA_IO_RESIDENT) {
-            moe_est = static_cast<size_t>(gguf_.file().file_size + (48ULL << 20));
+            float frac = cfg_.expert_slot_fraction;
+            if (frac <= 0.0f || frac > 1.0f) {
+                frac = (!use_mmap && total_expert_bytes > (512ULL << 20)) ? 0.25f : 1.0f;
+            }
+            const size_t slot_pool = static_cast<size_t>(
+                static_cast<double>(total_expert_bytes) * static_cast<double>(frac) * 1.25);
+            moe_est = slot_pool + (64ULL << 20);
         } else {
             moe_est = (32ULL << 20);
         }
@@ -240,7 +259,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_, cfg_.kv_sparse_top_m)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
-    if (!ard_.init(hp_.n_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
+    if (!ard_.init(hp_.n_layers + hp_.nextn_predict_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
 
@@ -321,28 +340,28 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     ffn_out_      = arena_.alloc_array<float>(hp_.d_model);
     router_lgt_   = arena_.alloc_array<float>(
         static_cast<size_t>(kPrefillChunk) *
-        ((hp_.n_experts + hp_.n_null_experts) ? (hp_.n_experts + hp_.n_null_experts) : 16));
+        ((hp_.n_experts + hp_.n_null_experts) ? (hp_.n_experts + hp_.n_null_experts) : 16), 256);
     logits_buf_   = arena_.alloc_array<float>(hp_.n_vocab);
     act_q8k_      = arena_.alloc_array<block_q8_K>((max_act + QK_K - 1) / QK_K + 2);
     act_q80_      = arena_.alloc_array<block_q8_0>((max_act + QK8_0 - 1) / QK8_0 + 2);
     sample_cands_ = arena_.alloc_array<CandToken>(hp_.n_vocab);
 
     const uint32_t eff_ff = max_ff ? max_ff : hp_.d_model;
-    pf_h_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
-    pf_h_prev_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
-    pf_ffn_in_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (2 * hp_.d_model));
-    pf_ffn_out_   = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model);
-    pf_q_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_q);
-    pf_k_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_k);
-    pf_v_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_v);
-    pf_z_gate_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (max_ao > q_dim ? max_ao : q_dim));
-    pf_attn_out_  = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (max_ao > q_dim ? max_ao : q_dim));
-    pf_ffn_gate_  = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * eff_ff);
-    pf_ffn_up_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * eff_ff);
+    pf_h_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model, 256);
+    pf_h_prev_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model, 256);
+    pf_ffn_in_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (2 * hp_.d_model), 256);
+    pf_ffn_out_   = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * hp_.d_model, 256);
+    pf_q_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_q, 256);
+    pf_k_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_k, 256);
+    pf_v_         = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * max_v, 256);
+    pf_z_gate_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (max_ao > q_dim ? max_ao : q_dim), 256);
+    pf_attn_out_  = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * (max_ao > q_dim ? max_ao : q_dim), 256);
+    pf_ffn_gate_  = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * eff_ff, 256);
+    pf_ffn_up_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * eff_ff, 256);
     pf_q8k_       = arena_.alloc_array<block_q8_K>(static_cast<size_t>(kPrefillChunk) * ((max_act + QK_K - 1) / QK_K + 2));
     pf_q80_       = arena_.alloc_array<block_q8_0>(static_cast<size_t>(kPrefillChunk) * ((max_act + QK8_0 - 1) / QK8_0 + 2));
-    spec_h_norm_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.d_model);
-    spec_logits_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.n_vocab);
+    spec_h_norm_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.d_model, 256);
+    spec_logits_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.n_vocab, 256);
     pf_routes_    = arena_.alloc_array<SelectedExpert>(static_cast<size_t>(kPrefillChunk) *
                                                        (hp_.n_experts_used ? hp_.n_experts_used : 1));
 
@@ -353,9 +372,10 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     route_cap_    = hp_.is_moe() ? (static_cast<size_t>(max_seq) * hp_.n_layers * hp_.n_experts_used) : 64;
     route_trace_  = arena_.alloc_array<uint16_t>(route_cap_);
 
-    if (!h_cur_ || !h_pre_norm_ || !had_buf_ || !logits_buf_ || !act_q8k_ || !act_q80_ ||
-        !sample_cands_ || !pf_h_ || !pf_q_ || !pf_ffn_gate_ || !pf_q8k_ || !pf_q80_ ||
-        !spec_h_norm_ || !spec_logits_ || !tok_hist_ || !route_trace_) {
+    if (arena_.had_oom() || !h_cur_ || !h_pre_norm_ || !had_buf_ || !logits_buf_ ||
+        !act_q8k_ || !act_q80_ || !sample_cands_ || !pf_h_ || !pf_q_ || !pf_ffn_gate_ ||
+        !pf_q8k_ || !pf_q80_ || !spec_h_norm_ || !spec_logits_ || !tok_hist_ || !route_trace_) {
+        std::snprintf(last_err_, sizeof(last_err_), "StaticArena exhausted during engine open");
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
 
@@ -583,6 +603,14 @@ void MokshaEngine::parallel_gemm(const TensorBinding& w, const float* X_f32, uin
                                  const block_q8_K* X_q8k, const block_q8_0* X_q80,
                                  float* Y_out, uint32_t y_stride, uint32_t B,
                                  const uint64_t* zero_masks) noexcept {
+    if (w.type == GgmlType::F32 && !zero_masks && x_stride == w.cols && y_stride == w.rows &&
+        should_offload_batch_to_uma(vk_ctx_, B)) {
+        if (dispatch_uma_prefill_f32_gemm(&vk_ctx_, static_cast<const float*>(w.ptr),
+                                          X_f32, Y_out, w.rows, B, w.cols, &pool_)) {
+            return;
+        }
+    }
+
     struct GemmCtx {
         const KernelTable*   kernels;
         const TensorBinding* w;
@@ -733,7 +761,7 @@ void MokshaEngine::parallel_gemm_gate_up(const TensorBinding& w_gate, const Tens
         for (uint32_t b = 0; b < c->B; ++b) {
             float* g_b = c->Y_gate_out + static_cast<size_t>(b) * c->ff_stride + r0;
             float* u_b = c->Y_up_tmp + static_cast<size_t>(b) * c->ff_stride + r0;
-            c->kernels->act_fused(c->act, g_b, u_b, g_b, nr);
+            c->kernels->act_fused(c->act, g_b, u_b, g_b, nr, c->kernels->swiglu_limit);
         }
     };
 
@@ -1002,56 +1030,53 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_p
     const float* x_up = prepare_act_for_weights(x_norm, hp_.d_model, lb.w_up.hadamard_fwd, false,
                                                 need_up_q8k, need_up_q80);
 
-    const uint32_t n_panels = n_ff / 256;
-    uint32_t audited_p      = 0xFFFFFFFFu;
-    float    audit_q        = 1.0f;
-    float    raw_rho[64]    = {};
+    const uint32_t n_panels    = n_ff / 256;
+    const bool     ard_capable = (n_panels > 0 && n_panels <= kMaxArdPanels);
+    uint32_t       audited_p   = 0xFFFFFFFFu;
+    float          audit_q     = 1.0f;
+    float          raw_rho[kMaxArdPanels] = {};
 
-    uint64_t active_mask = 0xFFFFFFFFFFFFFFFFULL;
-    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64 && !lb.w_up.hadamard_fwd) {
+    ArdPanelMask active_mask = ArdPanelMask::all_active(n_panels);
+    bool         any_omitted = false;
+    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && ard_capable && !lb.w_up.hadamard_fwd) {
         active_mask = ard_.screen_panels_pre_ffn(layer, seq_pos, gen_steps_, kernels_, lb.ard_meta,
-                                                 x_up, act_q80_, h_mid_l2, &audited_p, &audit_q, raw_rho);
+                                                 x_up, act_q80_, h_mid_l2, &audited_p, &audit_q,
+                                                 raw_rho, &pool_);
         stats_.ard_panels_total += n_panels;
         for (uint32_t p = 0; p < n_panels; ++p) {
-            if (!((active_mask >> p) & 1ULL)) stats_.ard_panels_omitted++;
+            if (!active_mask.test(p)) {
+                stats_.ard_panels_omitted++;
+                any_omitted = true;
+            }
         }
     }
 
     const ActKind act = lb.w_gate.ptr ? hp_.act_kind : ActKind::RELU2;
 
-    if (eff_ard == MOKSHA_ARD_STATELESS_GATE && lb.w_gate.ptr && n_panels > 0 && n_panels <= 64 && !lb.w_down.hadamard_fwd) {
+    if (eff_ard == MOKSHA_ARD_STATELESS_GATE && lb.w_gate.ptr && ard_capable && !lb.w_down.hadamard_fwd) {
         parallel_gemv(lb.w_gate, x_up, act_q8k_, act_q80_, ffn_gate_);
+        const ArdPanelMask gate_mask = ard_.apply_stateless_gate(
+            lb.ard_meta, act, kernels_.swiglu_limit, ffn_gate_, h_mid_l2,
+            &stats_.ard_panels_total, &stats_.ard_panels_omitted);
         const size_t up_rb = ggml_row_bytes(lb.w_up.type, lb.w_up.cols);
-        const float  thr   = ard_.eps_budget() * (h_mid_l2 + 1e-6f);
-        uint32_t omitted   = 0;
         for (uint32_t p = 0; p < n_panels; ++p) {
-            const float* g_sub = ffn_gate_ + static_cast<size_t>(p) * 256;
-            float g_sq = 0.0f;
-            for (uint32_t j = 0; j < 256; ++j) {
-                const float s = g_sub[j] / (1.0f + std::exp(-g_sub[j]));
-                g_sq += s * s;
-            }
-            const float bound = (lb.ard_meta.down_frob_norm ? lb.ard_meta.down_frob_norm[p] : 1.0f) * std::sqrt(g_sq);
-            if (bound <= thr && omitted + 1 < n_panels) {
+            if (!gate_mask.test(p)) {
                 std::memset(ffn_gate_ + static_cast<size_t>(p) * 256, 0, 256 * sizeof(float));
-                omitted++;
             } else {
                 const void* up_sub = static_cast<const uint8_t*>(lb.w_up.ptr) + static_cast<size_t>(p) * 256 * up_rb;
                 kernels_.gemv_rows(lb.w_up.type, up_sub, x_up, act_q8k_, act_q80_,
                                    ffn_up_ + static_cast<size_t>(p) * 256, 256, lb.w_up.cols, 0ULL, false);
                 kernels_.act_fused(act, ffn_gate_ + static_cast<size_t>(p) * 256,
                                    ffn_up_ + static_cast<size_t>(p) * 256,
-                                   ffn_gate_ + static_cast<size_t>(p) * 256, 256);
+                                   ffn_gate_ + static_cast<size_t>(p) * 256, 256,
+                                   kernels_.swiglu_limit);
             }
         }
-        stats_.ard_panels_total   += n_panels;
-        stats_.ard_panels_omitted += omitted;
-    } else if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64 && !lb.w_up.hadamard_fwd &&
-               active_mask != ((n_panels == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << n_panels) - 1ULL))) {
+    } else if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && ard_capable && !lb.w_up.hadamard_fwd && any_omitted) {
         const size_t gate_rb = lb.w_gate.ptr ? ggml_row_bytes(lb.w_gate.type, lb.w_gate.cols) : 0;
         const size_t up_rb   = ggml_row_bytes(lb.w_up.type, lb.w_up.cols);
         for (uint32_t p = 0; p < n_panels; ++p) {
-            if (!((active_mask >> p) & 1ULL)) {
+            if (!active_mask.test(p)) {
                 std::memset(ffn_gate_ + static_cast<size_t>(p) * 256, 0, 256 * sizeof(float));
                 continue;
             }
@@ -1065,34 +1090,46 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_p
             }
             kernels_.act_fused(act, ffn_gate_ + static_cast<size_t>(p) * 256,
                                ffn_up_ + static_cast<size_t>(p) * 256,
-                               ffn_gate_ + static_cast<size_t>(p) * 256, 256);
+                               ffn_gate_ + static_cast<size_t>(p) * 256, 256,
+                               kernels_.swiglu_limit);
         }
     } else {
         parallel_fused_gate_up(lb.w_gate, lb.w_up, act, x_up, act_q8k_, act_q80_, ffn_gate_);
     }
 
-    if (eff_ard == MOKSHA_ARD_CERT_FROBENIUS && n_panels > 0 && n_panels <= 64 && !lb.w_down.hadamard_fwd) {
+    if (eff_ard == MOKSHA_ARD_CERT_FROBENIUS && ard_capable && !lb.w_down.hadamard_fwd) {
         (void)ard_.apply_frobenius_certificate(lb.ard_meta, ffn_gate_, h_mid_l2,
                                                &stats_.ard_panels_total, &stats_.ard_panels_omitted);
     }
 
-    const bool use_skip = (eff_ard != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) && (n_panels <= 64) && !lb.w_down.hadamard_fwd;
-    uint64_t zero_mask  = 0;
-    const float* x_down = prepare_act_for_weights(
+    const bool use_skip64 = (eff_ard != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) && (n_panels <= 64) && !lb.w_down.hadamard_fwd;
+    uint64_t zero_mask    = 0;
+    const float* x_down   = prepare_act_for_weights(
         ffn_gate_, n_ff, lb.w_down.hadamard_fwd, false,
         ggml_uses_q8_K(lb.w_down.type), ggml_uses_q8_0(lb.w_down.type),
-        use_skip ? &zero_mask : nullptr);
+        use_skip64 ? &zero_mask : nullptr);
 
-    if (eff_ard == MOKSHA_ARD_EXACT_ZERO && use_skip) {
+    if (eff_ard == MOKSHA_ARD_EXACT_ZERO && (n_ff % QK_K == 0) && ard_capable && !lb.w_down.hadamard_fwd) {
         stats_.ard_panels_total += n_panels;
-        for (uint32_t p = 0; p < n_panels; ++p) {
-            stats_.ard_panels_omitted += ((zero_mask >> p) & 1ULL);
+        if (use_skip64) {
+            for (uint32_t p = 0; p < n_panels; ++p) {
+                stats_.ard_panels_omitted += ((zero_mask >> p) & 1ULL);
+            }
+        } else {
+            for (uint32_t p = 0; p < n_panels; ++p) {
+                const float* sub = ffn_gate_ + static_cast<size_t>(p) * 256;
+                bool all_z = true;
+                for (uint32_t j = 0; j < 256; ++j) {
+                    if (sub[j] != 0.0f) { all_z = false; break; }
+                }
+                if (all_z) stats_.ard_panels_omitted++;
+            }
         }
     }
 
-    parallel_gemv(lb.w_down, x_down, act_q8k_, act_q80_, ffn_out, use_skip ? zero_mask : 0ULL);
+    parallel_gemv(lb.w_down, x_down, act_q8k_, act_q80_, ffn_out, use_skip64 ? zero_mask : 0ULL);
 
-    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && n_panels > 0 && n_panels <= 64 && !lb.w_up.hadamard_fwd) {
+    if (eff_ard == MOKSHA_ARD_STATEFUL_UCB && ard_capable && !lb.w_up.hadamard_fwd) {
         ard_.update_post_ffn(layer, lb.ard_meta, active_mask, audited_p, audit_q, raw_rho,
                              ffn_gate_, h_mid_l2);
     }
@@ -1144,6 +1181,32 @@ void MokshaEngine::forward_nextn_step(const float* h_trunk_pre_norm, int32_t nex
         // Use proj_out_ as output scratch so h_norm_ of the trunk is untouched!
         execute_dense_ffn(nx.layer_idx, nextn_pos, /*is_prefill=*/true, nx.block, ffn_out_, h_l2, proj_out_);
         for (uint32_t i = 0; i < hp_.d_model; ++i) out_h_mtp[i] += proj_out_[i];
+    } else {
+        const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
+        const float* x_rt = prepare_act_for_weights(
+            ffn_out_, hp_.d_model, nx.block.w_router.hadamard_fwd, false,
+            ggml_uses_q8_K(nx.block.w_router.type), ggml_uses_q8_0(nx.block.w_router.type));
+        kernels_.gemv_rows(nx.block.w_router.type, nx.block.w_router.ptr, x_rt, act_q8k_, act_q80_,
+                           router_lgt_, n_router, hp_.d_model, 0ULL, false);
+
+        SelectedExpert selected[LogicalCache::kMaxTopK];
+        (void)logical_cache_.route_and_update(nx.layer_idx, nextn_pos, 0,
+                                              router_lgt_, nx.block.router_bias_f32,
+                                              selected, /*freeze_state=*/true, nullptr, nullptr);
+
+        execute_shared_expert(nx.layer_idx, nextn_pos, /*is_prefill=*/true, nx.block, ffn_out_, h_l2, out_h_mtp);
+
+        const float* x_moe = ffn_out_;
+        if (nx.block.ffn_exps_in_hadamard && hp_.hadamard.enabled) {
+            prism_fwht_forward(ffn_out_, had_buf_, hp_.d_model, hp_.hadamard.block_size,
+                               hp_.hadamard.find_signs(hp_.d_model));
+            x_moe = had_buf_;
+        }
+        execute_moe_decode_token(nx.layer_idx, hp_, kernels_, pool_, physical_store_,
+                                 selected, x_moe, moe_ws_, out_h_mtp,
+                                 &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                                 &stats_.cold_bytes_read, &stats_.io_stall_ms,
+                                 nx.block.ffn_exps_down_hadamard);
     }
 
     if (out_logits) {
@@ -1167,7 +1230,7 @@ void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_s
         const uint32_t want = (hp_.n_experts_used < 8) ? hp_.n_experts_used : 8u;
         const uint32_t got  = FatePredictor::predict_layer_experts(
             hp_, kernels_, flb.w_router.type, flb.w_router.ptr, flb.ffn_norm_f32,
-            h_cur_state, want, pred_ids);
+            h_cur_state, want, pred_ids, flb.w_router.hadamard_fwd, flb.router_bias_f32);
         if (got > 0) {
             if (!freeze_l) {
                 logical_cache_.admit_lookahead(fl, pred_ids, got);
@@ -1246,7 +1309,8 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             execute_moe_decode_token(lb.layer_idx, hp_, kernels_, pool_, physical_store_,
                                      selected, x_moe, moe_ws_, h_cur_,
                                      &stats_.physical_slot_hits, &stats_.physical_slot_misses,
-                                     &stats_.cold_bytes_read, &stats_.io_stall_ms);
+                                     &stats_.cold_bytes_read, &stats_.io_stall_ms,
+                                     lb.ffn_exps_down_hadamard);
             continue;
         }
 
@@ -1338,7 +1402,8 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
             execute_moe_prefill_layer_major(
                 l, B, hp_, kernels_, pool_, physical_store_, pf_routes_, pf_ffn_in_,
                 moe_ws_, pf_h_, /*policy_votes=*/true, &stats_.physical_slot_hits,
-                &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms);
+                &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms,
+                lb.ffn_exps_down_hadamard);
         }
     }
 
@@ -1414,9 +1479,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     for (uint32_t i = 0; i < q_stride; ++i) qb_raw[i] += lb.q_bias_f32[i];
                 }
                 float* qb = qb_raw;
+                const uint32_t q_dim    = hp_.n_heads * kd;
+                const uint32_t z_stride = (ao_dim > q_dim) ? ao_dim : q_dim;
                 if (lb.wq_has_interleaved_gate) {
                     qb       = q_buf_;
-                    float* z = pf_z_gate_ + static_cast<size_t>(b) * ao_dim;
+                    float* z = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
                     for (uint32_t h = 0; h < hp_.n_heads; ++h) {
                         const float* src_h = qb_raw + static_cast<size_t>(h) * 2 * kd;
                         std::memcpy(qb + static_cast<size_t>(h) * kd, src_h, kd * sizeof(float));
@@ -1452,8 +1519,9 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 kv_.attention_decode(l, base_pos + b, kernels_, pool_, qb, aob);
 
                 if (lb.wq_has_interleaved_gate) {
-                    const float* z = pf_z_gate_ + static_cast<size_t>(b) * ao_dim;
-                    for (uint32_t i = 0; i < ao_dim; ++i) {
+                    const float* z    = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
+                    const uint32_t gn = (ao_dim < q_dim) ? ao_dim : q_dim;
+                    for (uint32_t i = 0; i < gn; ++i) {
                         aob[i] *= 1.0f / (1.0f + std::exp(-z[i]));
                     }
                 }
@@ -1612,7 +1680,8 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             execute_moe_prefill_layer_major(
                 l, B, hp_, kernels_, pool_, physical_store_, pf_routes_, pf_ffn_in_,
                 moe_ws_, pf_h_, /*policy_votes=*/false, &stats_.physical_slot_hits,
-                &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms);
+                &stats_.physical_slot_misses, &stats_.cold_bytes_read, &stats_.io_stall_ms,
+                lb.ffn_exps_down_hadamard);
         }
     }
 }
@@ -1684,6 +1753,10 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
 
     stats_.prefill_tokens += n_tokens;
     stats_.prefill_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
+    if (physical_store_.consume_io_error()) {
+        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during MoE prefill");
+        return MOKSHA_ERR_IO;
+    }
     return MOKSHA_OK;
 }
 
@@ -1698,6 +1771,10 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     }
 
     forward_single_token_internal(token_id, pos, /*policy_votes=*/true, out_logits);
+    if (physical_store_.consume_io_error()) {
+        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during MoE decode_step");
+        return MOKSHA_ERR_IO;
+    }
     kv_.advance_pos(1);
     record_token_history(token_id);
     gen_steps_++;
@@ -1706,7 +1783,8 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
         const float* raw_l = out_logits ? out_logits : logits_buf_;
         const int32_t greedy_next = sample_greedy_argmax(raw_l, hp_.n_vocab);
         drafter_cap_.record_verified_step(seq_id_, pos, token_id, greedy_next, h_norm_, raw_l,
-                                          hp_.n_vocab, false, -1, false);
+                                          hp_.n_vocab, false, -1, false,
+                                          /*provisional_next_token=*/true);
     }
 
     stats_.decode_tokens += 1;
@@ -1719,7 +1797,7 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
     if (max_k > kMaxSpecBatch - 1) max_k = kMaxSpecBatch - 1;
 
     // 1a. Native Qwen 3.5 / DeepSeek V3 / GLM-5 NextN Multi-Token Prediction (MTP) Decoder Block!
-    if (bindings_.nextn.enabled) {
+    if (bindings_.nextn.enabled && kv_.seq_len() > 0) {
         uint32_t drafted = 0;
         int32_t  feed_t  = cur_token;
         for (uint32_t k = 0; k < max_k; ++k) {
@@ -1855,6 +1933,10 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             forward_nextn_step(pf_h_prev_ + hp_.d_model, input_token, nextn_kv_pos_++, nextn_h_, nullptr);
         }
         forward_single_token_internal(input_token, base_pos, /*policy_votes=*/true, logits_buf_);
+        if (physical_store_.consume_io_error()) {
+            std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during speculative decode");
+            return MOKSHA_ERR_IO;
+        }
         kv_.advance_pos(1);
         record_token_history(input_token);
         gen_steps_++;
@@ -1885,6 +1967,14 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
 
     // Single-pass Layer-Major verification across all B tokens (1 SSD load per expert!)
     forward_verify_batch_internal(batch_toks, B, base_pos);
+    if (physical_store_.consume_io_error()) {
+        (void)kv_.rollback_to(base_pos, 0);
+        logical_cache_.restore_snapshot();
+        ard_.restore_snapshot();
+        route_len_ = saved_route_len;
+        std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during speculative batch verify");
+        return MOKSHA_ERR_IO;
+    }
 
     uint32_t accepted       = 0;
     uint32_t accepted_draft = 0;
@@ -1911,7 +2001,8 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             // Exact Leviathan et al. lossless speculative rejection sampling for deterministic drafter q(x)=1[x==d_tok]:
             //   1. Accept d_tok with probability p_target(d_tok)
             //   2. On rejection, sample strictly from residual max(0, p_target(x) - q(x)) = p_target(x) * 1[x != d_tok]!
-            build_target_probs(lgt_i, hp_.n_vocab, sp, tok_hist_, tok_hist_len_, sample_cands_, logits_buf_);
+            build_target_probs(lgt_i, hp_.n_vocab, sp, &sample_rng_, tok_hist_, tok_hist_len_,
+                               sample_cands_, logits_buf_);
             const float p_draft = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < hp_.n_vocab)
                                       ? logits_buf_[d_tok]
                                       : 0.0f;
@@ -1985,6 +2076,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
         gen_steps_ += B;
         if (has_nx) {
             for (uint32_t s = 0; s < B; ++s) {
+                if (s == 0 && base_pos == 0) continue;
                 const float* h_tr = (s == 0)
                                         ? (pf_h_prev_ + hp_.d_model)
                                         : (pf_h_ + static_cast<size_t>(s - 1) * hp_.d_model);
@@ -2012,6 +2104,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             gen_steps_ += valid_steps;
             if (has_nx) {
                 for (uint32_t s = 0; s < valid_steps; ++s) {
+                    if (s == 0 && base_pos == 0) continue;
                     const float* h_tr = (s == 0)
                                             ? (pf_h_prev_ + hp_.d_model)
                                             : (pf_h_ + static_cast<size_t>(s - 1) * hp_.d_model);
@@ -2027,7 +2120,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             route_len_ = saved_route_len;
 
             for (uint32_t s = 0; s < valid_steps; ++s) {
-                if (has_nx) {
+                if (has_nx && (s > 0 || base_pos > 0)) {
                     const float* h_tr = (s == 0) ? (pf_h_prev_ + hp_.d_model) : h_pre_norm_;
                     std::memcpy(pf_h_prev_, h_tr, hp_.d_model * sizeof(float));
                     forward_nextn_step(pf_h_prev_, batch_toks[s], nextn_kv_pos_++, nextn_h_, nullptr);
@@ -2086,6 +2179,10 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
 // ============================================================================
 // Public C99 / C++20 Embedding ABI Implementation (include/moksha.h)
 // ============================================================================
+namespace {
+thread_local char g_tls_last_open_err[256] = "";
+} // namespace
+
 extern "C" {
 
 void moksha_default_config(moksha_config_t* cfg) {
@@ -2127,17 +2224,25 @@ void moksha_default_sample_params(moksha_sample_params_t* sp) {
 
 moksha_status_t moksha_open(const char* gguf_path, const moksha_config_t* cfg,
                             moksha_context_t** out_ctx) {
-    if (!out_ctx) return MOKSHA_ERR_INVALID_ARG;
+    if (!out_ctx) {
+        std::snprintf(g_tls_last_open_err, sizeof(g_tls_last_open_err), "Null out_ctx pointer");
+        return MOKSHA_ERR_INVALID_ARG;
+    }
     *out_ctx = nullptr;
     void* mem = moksha::pal::vm_alloc(sizeof(moksha_context));
-    if (!mem) return MOKSHA_ERR_OUT_OF_MEMORY;
+    if (!mem) {
+        std::snprintf(g_tls_last_open_err, sizeof(g_tls_last_open_err), "Host vm_alloc failed for moksha_context");
+        return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
     auto* ctx = new (mem) moksha_context();
     const moksha_status_t st = ctx->impl.open(gguf_path, cfg);
     if (st != MOKSHA_OK) {
+        std::snprintf(g_tls_last_open_err, sizeof(g_tls_last_open_err), "%s", ctx->impl.last_error());
         ctx->~moksha_context();
         moksha::pal::vm_free(mem, sizeof(moksha_context));
         return st;
     }
+    g_tls_last_open_err[0] = '\0';
     *out_ctx = ctx;
     return MOKSHA_OK;
 }
@@ -2224,6 +2329,18 @@ const char* moksha_status_string(moksha_status_t st) {
         case MOKSHA_ERR_CONTRACT_FAIL:    return "Contract failure";
         default:                          return "Unknown error";
     }
+}
+
+const char* moksha_last_error(const moksha_context_t* ctx) {
+    if (ctx) {
+        const char* s = ctx->impl.last_error();
+        return s ? s : "";
+    }
+    return g_tls_last_open_err;
+}
+
+const char* moksha_version_string(void) {
+    return "1.2.0";
 }
 
 } // extern "C"

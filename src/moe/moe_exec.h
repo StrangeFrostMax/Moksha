@@ -32,7 +32,8 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
                               const float* x_norm, MoeWorkspace& ws,
                               float* y_accum, // Adds weighted MoE output into y_accum[d_model]
                               uint64_t* io_hits, uint64_t* io_misses,
-                              uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
+                              uint64_t* io_cold_bytes, double* io_stall_ms,
+                              bool down_hadamard = false) noexcept;
 
 void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                      const ModelHParams& hp, const KernelTable& kernels,
@@ -43,7 +44,8 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                      float* y_accum_batch,               // [n_tokens * d_model]
                                      bool policy_votes,
                                      uint64_t* io_hits, uint64_t* io_misses,
-                                     uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
+                                     uint64_t* io_cold_bytes, double* io_stall_ms,
+                                     bool down_hadamard = false) noexcept;
 
 } // namespace moksha
 

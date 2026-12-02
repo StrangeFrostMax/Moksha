@@ -49,6 +49,14 @@ public:
     bool uses_kernel_io_ring() const noexcept {
         return io_q_ ? pal::io_queue_uses_kernel_ring(io_q_) : false;
     }
+    bool consume_io_error() noexcept {
+        if (io_q_ && pal::io_queue_consume_error(io_q_)) {
+            io_error_ = true;
+        }
+        const bool e = io_error_;
+        io_error_    = false;
+        return e;
+    }
 
     void prefetch_experts_async(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
@@ -92,6 +100,7 @@ private:
     pal::AsyncIoQueue* io_q_           = nullptr;
 
     bool               zero_copy_      = false;
+    bool               io_error_       = false;
     uint32_t           n_layers_       = 0;
     uint32_t           n_experts_      = 0;
     uint32_t           min_keep_slots_ = 0;

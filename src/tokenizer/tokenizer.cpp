@@ -50,21 +50,193 @@ size_t decode_utf8_cp(const char* s, size_t len, uint32_t* out_cp) noexcept {
         return 1;
     }
     if ((b0 & 0xE0u) == 0xC0u && len >= 2) {
-        *out_cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[1]) & 0x3Fu);
+        const uint8_t b1 = static_cast<uint8_t>(s[1]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            if (cp >= 0x80u) {
+                *out_cp = cp;
+                return 2;
+            }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && len >= 3) {
+        const uint8_t b1 = static_cast<uint8_t>(s[1]);
+        const uint8_t b2 = static_cast<uint8_t>(s[2]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                *out_cp = cp;
+                return 3;
+            }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && len >= 4) {
+        const uint8_t b1 = static_cast<uint8_t>(s[1]);
+        const uint8_t b2 = static_cast<uint8_t>(s[2]);
+        const uint8_t b3 = static_cast<uint8_t>(s[3]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                                ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *out_cp = cp;
+                return 4;
+            }
+        }
+    }
+    *out_cp = 0xFFFFFFFFu;
+    return 1;
+}
+
+enum class CpClass : uint8_t {
+    NL     = 0,
+    WS     = 1,
+    LETTER = 2,
+    DIGIT  = 3,
+    OTHER  = 4
+};
+
+CpClass classify_codepoint(uint32_t cp) noexcept {
+    if (cp == 0xFFFFFFFFu) return CpClass::OTHER;
+    if (cp == '\n' || cp == '\r') return CpClass::NL;
+    if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f' || cp == 0xA0u ||
+        (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x3000u) {
+        return CpClass::WS;
+    }
+    if ((cp >= '0' && cp <= '9') || (cp >= 0xFF10u && cp <= 0xFF19u)) {
+        return CpClass::DIGIT;
+    }
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+        return CpClass::LETTER;
+    }
+    if (cp >= 0xC0u) {
+        if (cp <= 0x2AFu && cp != 0xD7u && cp != 0xF7u) return CpClass::LETTER;
+        if (cp >= 0x0370u && cp <= 0x1FFFu) return CpClass::LETTER; // Greek, Cyrillic, Semitic, Indic
+        if (cp >= 0x3040u && cp <= 0xD7AFu) return CpClass::LETTER; // Hiragana, Katakana, CJK, Hangul
+    }
+    return CpClass::OTHER;
+}
+
+char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+size_t match_contraction_len(const char* s, size_t rem) noexcept {
+    if (rem < 2 || s[0] != '\'') return 0;
+    const char c1 = ascii_lower(s[1]);
+    if (rem >= 3) {
+        const char c2 = ascii_lower(s[2]);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+            return 3;
+        }
+    }
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
         return 2;
     }
-    if ((b0 & 0xF0u) == 0xE0u && len >= 3) {
-        *out_cp = ((b0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[1]) & 0x3Fu) << 6) |
-                  (static_cast<uint8_t>(s[2]) & 0x3Fu);
-        return 3;
+    return 0;
+}
+
+// Partition s[0..rem) into GPT-2 / Llama-3 / Qwen pre-token pieces (guaranteed 1 <= len <= 252)
+size_t next_gpt2_pretoken_len(const char* s, size_t rem, uint8_t digit_group) noexcept {
+    constexpr size_t kMaxPiece = 252;
+    if (rem == 0) return 0;
+
+    const size_t clen = match_contraction_len(s, rem);
+    if (clen > 0) return clen;
+
+    uint32_t cp0 = 0;
+    const size_t n0 = decode_utf8_cp(s, rem, &cp0);
+    const CpClass k0 = classify_codepoint(cp0);
+
+    // Optional single ASCII space attached to following Letter / Digit (GPT-2) / Punctuation
+    if (s[0] == ' ' && rem > 1) {
+        uint32_t cp1 = 0;
+        const size_t n1 = decode_utf8_cp(s + 1, rem - 1, &cp1);
+        const CpClass k1 = classify_codepoint(cp1);
+        if (k1 == CpClass::LETTER || k1 == CpClass::OTHER || (k1 == CpClass::DIGIT && digit_group == 0)) {
+            size_t cur = 1 + n1;
+            while (cur < rem) {
+                uint32_t cpx = 0;
+                const size_t nx = decode_utf8_cp(s + cur, rem - cur, &cpx);
+                if (classify_codepoint(cpx) != k1 || cur + nx > kMaxPiece) break;
+                cur += nx;
+            }
+            return cur;
+        }
     }
-    if ((b0 & 0xF8u) == 0xF0u && len >= 4) {
-        *out_cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(s[1]) & 0x3Fu) << 12) |
-                  ((static_cast<uint8_t>(s[2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[3]) & 0x3Fu);
-        return 4;
+
+    if (k0 == CpClass::LETTER || k0 == CpClass::OTHER) {
+        size_t cur = n0;
+        while (cur < rem) {
+            uint32_t cpx = 0;
+            const size_t nx = decode_utf8_cp(s + cur, rem - cur, &cpx);
+            if (classify_codepoint(cpx) != k0 || cur + nx > kMaxPiece) break;
+            cur += nx;
+        }
+        return cur;
     }
-    *out_cp = b0;
-    return 1;
+
+    if (k0 == CpClass::DIGIT) {
+        const size_t max_digits = (digit_group > 0) ? digit_group : kMaxPiece;
+        size_t cur = n0;
+        size_t cnt = 1;
+        while (cur < rem && cnt < max_digits) {
+            uint32_t cpx = 0;
+            const size_t nx = decode_utf8_cp(s + cur, rem - cur, &cpx);
+            if (classify_codepoint(cpx) != CpClass::DIGIT || cur + nx > kMaxPiece) break;
+            cur += nx;
+            cnt++;
+        }
+        return cur;
+    }
+
+    if (k0 == CpClass::NL) {
+        size_t cur = n0;
+        while (cur < rem) {
+            uint32_t cpx = 0;
+            const size_t nx = decode_utf8_cp(s + cur, rem - cur, &cpx);
+            if (classify_codepoint(cpx) != CpClass::NL || cur + nx > kMaxPiece) break;
+            cur += nx;
+        }
+        return cur;
+    }
+
+    // Non-newline whitespace run: implement GPT-2 \s+(?!\S)|\s+ so the final ' ' attaches to the next word
+    size_t cur = n0;
+    size_t prev = 0;
+    bool last_was_ascii_space = (s[0] == ' ');
+    while (cur < rem) {
+        uint32_t cpx = 0;
+        const size_t nx = decode_utf8_cp(s + cur, rem - cur, &cpx);
+        const CpClass kx = classify_codepoint(cpx);
+        if (kx != CpClass::WS) {
+            if (prev > 0 && last_was_ascii_space &&
+                (kx == CpClass::LETTER || kx == CpClass::OTHER ||
+                 (kx == CpClass::DIGIT && digit_group == 0))) {
+                return prev;
+            }
+            break;
+        }
+        if (cur + nx > kMaxPiece) break;
+        prev = cur;
+        last_was_ascii_space = (nx == 1 && s[cur] == ' ');
+        cur += nx;
+    }
+    return cur;
+}
+
+bool sv_contains_ci(GgufStrView sv, const char* needle) noexcept {
+    if (!sv.ptr || sv.len == 0 || !needle) return false;
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || sv.len < nlen) return false;
+    for (size_t i = 0; i + nlen <= static_cast<size_t>(sv.len); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (ascii_lower(sv.ptr[i + j]) != ascii_lower(needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -87,12 +259,26 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
         if (model_sv.len == 5 && std::memcmp(model_sv.ptr, "llama", 5) == 0) {
             kind_             = TokModelKind::SPM_BPE;
             add_space_prefix_ = true;
+        } else if ((model_sv.len == 5 && std::memcmp(model_sv.ptr, "gemma", 5) == 0) ||
+                   (model_sv.len == 2 && std::memcmp(model_sv.ptr, "t5", 2) == 0)) {
+            kind_             = TokModelKind::SPM_BPE;
+            add_space_prefix_ = false;
         } else {
             kind_             = TokModelKind::GPT2_BPE;
             add_space_prefix_ = false;
         }
     }
     (void)gguf.get_bool("tokenizer.ggml.add_space_prefix", &add_space_prefix_);
+
+    digit_group_ = 0;
+    GgufStrView pre_sv{};
+    if (gguf.get_str("tokenizer.ggml.pre", &pre_sv)) {
+        if (sv_contains_ci(pre_sv, "qwen") || sv_contains_ci(pre_sv, "deepseek")) {
+            digit_group_ = 1;
+        } else if (sv_contains_ci(pre_sv, "llama") || sv_contains_ci(pre_sv, "smollm")) {
+            digit_group_ = 3;
+        }
+    }
 
     (void)gguf.get_i32("tokenizer.ggml.bos_token_id", &bos_id_);
     (void)gguf.get_i32("tokenizer.ggml.eos_token_id", &eos_id_);
@@ -106,19 +292,19 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
     if (n_vocab_ == 0) return false;
 
     const GgufKvEntry* score_kv = gguf.find_kv("tokenizer.ggml.scores");
-    const float* scores = (score_kv && score_kv->type == GgufValType::ARRAY &&
-                           score_kv->arr_elem_type == GgufValType::FLOAT32 &&
-                           score_kv->arr_count == n_vocab_)
-                              ? reinterpret_cast<const float*>(score_kv->val_ptr)
-                              : nullptr;
+    const uint8_t* scores_raw   = (score_kv && score_kv->type == GgufValType::ARRAY &&
+                                   score_kv->arr_elem_type == GgufValType::FLOAT32 &&
+                                   score_kv->arr_count == n_vocab_)
+                                      ? score_kv->val_ptr
+                                      : nullptr;
 
     const GgufKvEntry* ttype_kv = gguf.find_kv("tokenizer.ggml.token_type");
-    const int32_t* ttypes = (ttype_kv && ttype_kv->type == GgufValType::ARRAY &&
-                             (ttype_kv->arr_elem_type == GgufValType::INT32 ||
-                              ttype_kv->arr_elem_type == GgufValType::UINT32) &&
-                             ttype_kv->arr_count == n_vocab_)
-                                ? reinterpret_cast<const int32_t*>(ttype_kv->val_ptr)
-                                : nullptr;
+    const uint8_t* ttypes_raw   = (ttype_kv && ttype_kv->type == GgufValType::ARRAY &&
+                                   (ttype_kv->arr_elem_type == GgufValType::INT32 ||
+                                    ttype_kv->arr_elem_type == GgufValType::UINT32) &&
+                                   ttype_kv->arr_count == n_vocab_)
+                                      ? ttype_kv->val_ptr
+                                      : nullptr;
 
     const uint32_t ht_cap = pow2_ceil(n_vocab_ * 2 + 32);
     vocab_ht_mask_ = ht_cap - 1;
@@ -134,13 +320,23 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
         uint64_t slen = 0;
         std::memcpy(&slen, p, sizeof(uint64_t));
         p += sizeof(uint64_t);
+        if (slen > 0xFFFFFFFFULL) return false;
         const char* sptr = reinterpret_cast<const char*>(p);
         p += static_cast<size_t>(slen);
 
+        int32_t tt = 1;
+        if (ttypes_raw) {
+            std::memcpy(&tt, ttypes_raw + static_cast<size_t>(i) * sizeof(int32_t), sizeof(int32_t));
+        }
+        float sc = -static_cast<float>(i);
+        if (scores_raw) {
+            std::memcpy(&sc, scores_raw + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+        }
+
         vocab_[i].str        = sptr;
-        vocab_[i].len        = static_cast<uint16_t>(slen);
-        vocab_[i].token_type = ttypes ? static_cast<uint8_t>(ttypes[i]) : 1u;
-        vocab_[i].score      = scores ? scores[i] : -static_cast<float>(i);
+        vocab_[i].len        = static_cast<uint32_t>(slen);
+        vocab_[i].token_type = static_cast<uint8_t>(tt);
+        vocab_[i].score      = sc;
         vocab_[i].byte_val   = -1;
 
         // Detect <0xXX> byte fallback tokens
@@ -289,102 +485,135 @@ int32_t Tokenizer::find_merge(int32_t left_id, int32_t right_id, uint32_t* out_r
     return mid;
 }
 
-int32_t Tokenizer::encode_segment(const char* seg, size_t seg_len, bool prepend_space,
-                                  int32_t* out, uint32_t cap) const noexcept {
-    if (seg_len == 0) return 0;
+int32_t Tokenizer::encode_bpe_piece(const char* piece, size_t piece_len, bool prepend_space,
+                                    int32_t* out, uint32_t cap) const noexcept {
+    if (piece_len == 0 || cap == 0) return 0;
+    constexpr uint32_t kMaxSyms = 784;
+    int32_t  syms[kMaxSyms];
+    int32_t  next_idx[kMaxSyms];
+    uint32_t n_syms = 0;
 
-    // Chunk big segments into 256-byte pieces so BPE linked-list lives 100% on stack
-    uint32_t total_out = 0;
-    size_t pos = 0;
-    while (pos < seg_len) {
-        size_t chunk_len = seg_len - pos;
-        if (chunk_len > 256) {
-            chunk_len = 256;
-            while (chunk_len < seg_len - pos &&
-                   (static_cast<uint8_t>(seg[pos + chunk_len]) & 0xC0u) == 0x80u) {
-                chunk_len++;
-            }
+    if (kind_ == TokModelKind::GPT2_BPE) {
+        for (size_t i = 0; i < piece_len && n_syms < kMaxSyms; ++i) {
+            const uint8_t b = static_cast<uint8_t>(piece[i]);
+            char u8[4];
+            const size_t ulen = encode_utf8_cp(byte_to_cp_[b], u8);
+            int32_t tid = find_token(u8, ulen);
+            if (tid < 0) tid = (byte_ids_[b] >= 0) ? byte_ids_[b] : unk_id_;
+            syms[n_syms++] = tid;
         }
-
-        int32_t syms[520];
-        int32_t next_idx[520];
-        uint32_t n_syms = 0;
-
-        if (kind_ == TokModelKind::GPT2_BPE) {
-            for (size_t i = 0; i < chunk_len; ++i) {
-                const uint8_t b = static_cast<uint8_t>(seg[pos + i]);
-                char u8[4];
-                const size_t ulen = encode_utf8_cp(byte_to_cp_[b], u8);
-                int32_t tid = find_token(u8, ulen);
-                if (tid < 0) tid = (byte_ids_[b] >= 0) ? byte_ids_[b] : unk_id_;
-                syms[n_syms++] = tid;
-            }
-        } else {
-            // SentencePiece: optional leading '▁' + map ASCII space ' ' to UTF-8 '▁' (0xE2 0x96 0x81)
-            char escaped[788];
-            size_t elen = 0;
-            if (pos == 0 && prepend_space && seg[0] != ' ') {
+    } else {
+        // SentencePiece: optional leading '▁' + map every ASCII space ' ' to UTF-8 '▁' (0xE2 0x96 0x81)
+        char escaped[788];
+        size_t elen = 0;
+        if (prepend_space) {
+            escaped[elen++] = static_cast<char>(0xE2);
+            escaped[elen++] = static_cast<char>(0x96);
+            escaped[elen++] = static_cast<char>(0x81);
+        }
+        for (size_t i = 0; i < piece_len && elen + 4 <= sizeof(escaped); ++i) {
+            if (piece[i] == ' ') {
                 escaped[elen++] = static_cast<char>(0xE2);
                 escaped[elen++] = static_cast<char>(0x96);
                 escaped[elen++] = static_cast<char>(0x81);
+            } else {
+                escaped[elen++] = piece[i];
             }
-            for (size_t i = 0; i < chunk_len && elen + 4 < sizeof(escaped); ++i) {
-                if (seg[pos + i] == ' ') {
-                    escaped[elen++] = static_cast<char>(0xE2);
-                    escaped[elen++] = static_cast<char>(0x96);
-                    escaped[elen++] = static_cast<char>(0x81);
-                } else {
-                    escaped[elen++] = seg[pos + i];
+        }
+        size_t ci = 0;
+        while (ci < elen && n_syms < kMaxSyms) {
+            uint32_t dummy_cp = 0;
+            const size_t cplen = decode_utf8_cp(escaped + ci, elen - ci, &dummy_cp);
+            const int32_t tid  = find_token(escaped + ci, cplen);
+            if (tid >= 0) {
+                syms[n_syms++] = tid;
+            } else {
+                for (size_t bi = 0; bi < cplen && n_syms < kMaxSyms; ++bi) {
+                    const uint8_t bv = static_cast<uint8_t>(escaped[ci + bi]);
+                    syms[n_syms++]   = (byte_ids_[bv] >= 0) ? byte_ids_[bv] : unk_id_;
                 }
             }
-            size_t ci = 0;
-            while (ci < elen) {
-                uint32_t dummy_cp = 0;
-                const size_t cplen = decode_utf8_cp(escaped + ci, elen - ci, &dummy_cp);
-                const int32_t tid = find_token(escaped + ci, cplen);
-                if (tid >= 0) {
-                    syms[n_syms++] = tid;
-                } else {
-                    for (size_t bi = 0; bi < cplen; ++bi) {
-                        const uint8_t bv = static_cast<uint8_t>(escaped[ci + bi]);
-                        syms[n_syms++] = (byte_ids_[bv] >= 0) ? byte_ids_[bv] : unk_id_;
-                    }
+            ci += cplen;
+        }
+    }
+
+    for (uint32_t i = 0; i < n_syms; ++i) {
+        next_idx[i] = (i + 1 < n_syms) ? static_cast<int32_t>(i + 1) : -1;
+    }
+
+    // Greedy best-rank BPE merge loop
+    while (n_syms > 1) {
+        uint32_t best_rank   = 0xFFFFFFFFu;
+        int32_t  best_pos    = -1;
+        int32_t  best_merged = -1;
+
+        for (int32_t cur = 0; cur >= 0 && next_idx[cur] >= 0; cur = next_idx[cur]) {
+            const int32_t nxt = next_idx[cur];
+            uint32_t rnk = 0xFFFFFFFFu;
+            const int32_t mid = find_merge(syms[cur], syms[nxt], &rnk);
+            if (mid >= 0 && rnk < best_rank) {
+                best_rank   = rnk;
+                best_pos    = cur;
+                best_merged = mid;
+            }
+        }
+        if (best_pos < 0) break;
+        const int32_t nxt  = next_idx[best_pos];
+        syms[best_pos]     = best_merged;
+        next_idx[best_pos] = next_idx[nxt];
+    }
+
+    uint32_t emitted = 0;
+    for (int32_t cur = 0; cur >= 0 && n_syms > 0; cur = next_idx[cur]) {
+        if (emitted >= cap) break;
+        out[emitted++] = syms[cur];
+    }
+    return static_cast<int32_t>(emitted);
+}
+
+int32_t Tokenizer::encode_segment(const char* seg, size_t seg_len, bool prepend_space,
+                                  int32_t* out, uint32_t cap) const noexcept {
+    if (seg_len == 0 || cap == 0) return 0;
+
+    uint32_t total_out = 0;
+    size_t   pos       = 0;
+
+    if (kind_ == TokModelKind::GPT2_BPE) {
+        while (pos < seg_len && total_out < cap) {
+            const size_t piece_len = next_gpt2_pretoken_len(seg + pos, seg_len - pos, digit_group_);
+            if (piece_len == 0) break;
+            const int32_t n = encode_bpe_piece(seg + pos, piece_len, false,
+                                               out + total_out, cap - total_out);
+            if (n > 0) total_out += static_cast<uint32_t>(n);
+            pos += piece_len;
+        }
+        return static_cast<int32_t>(total_out);
+    }
+
+    // SentencePiece BPE: chunk long segments preferentially at ASCII space boundaries (<= 256 bytes)
+    while (pos < seg_len && total_out < cap) {
+        size_t chunk_len = seg_len - pos;
+        if (chunk_len > 252) {
+            size_t last_sp = 0;
+            for (size_t k = 1; k <= 252; ++k) {
+                if (seg[pos + k] == ' ') last_sp = k;
+            }
+            if (last_sp > 0) {
+                chunk_len = last_sp;
+            } else {
+                chunk_len = 252;
+                size_t ext = 0;
+                while (ext < 3 && chunk_len < seg_len - pos &&
+                       (static_cast<uint8_t>(seg[pos + chunk_len]) & 0xC0u) == 0x80u) {
+                    chunk_len++;
+                    ext++;
                 }
-                ci += cplen;
             }
         }
 
-        for (uint32_t i = 0; i < n_syms; ++i) {
-            next_idx[i] = (i + 1 < n_syms) ? static_cast<int32_t>(i + 1) : -1;
-        }
-
-        // Greedy best-rank BPE merge loop
-        while (n_syms > 1) {
-            uint32_t best_rank   = 0xFFFFFFFFu;
-            int32_t  best_pos    = -1;
-            int32_t  best_merged = -1;
-
-            for (int32_t cur = 0; cur >= 0 && next_idx[cur] >= 0; cur = next_idx[cur]) {
-                const int32_t nxt = next_idx[cur];
-                uint32_t rnk = 0xFFFFFFFFu;
-                const int32_t mid = find_merge(syms[cur], syms[nxt], &rnk);
-                if (mid >= 0 && rnk < best_rank) {
-                    best_rank   = rnk;
-                    best_pos    = cur;
-                    best_merged = mid;
-                }
-            }
-            if (best_pos < 0) break;
-            const int32_t nxt = next_idx[best_pos];
-            syms[best_pos]     = best_merged;
-            next_idx[best_pos] = next_idx[nxt];
-        }
-
-        for (int32_t cur = 0; cur >= 0 && n_syms > 0; cur = next_idx[cur]) {
-            if (total_out >= cap) return static_cast<int32_t>(total_out);
-            out[total_out++] = syms[cur];
-        }
-
+        const int32_t n = encode_bpe_piece(seg + pos, chunk_len, (pos == 0) && prepend_space,
+                                           out + total_out, cap - total_out);
+        if (n > 0) total_out += static_cast<uint32_t>(n);
         pos += chunk_len;
     }
 
@@ -418,7 +647,7 @@ int32_t Tokenizer::encode(const char* text, size_t text_len, bool add_bos,
 
         if (matched_special >= 0) {
             if (i > seg_start) {
-                const bool prep_sp = (kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
+                const bool prep_sp = (seg_start == 0 && kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
                 const int32_t n = encode_segment(text + seg_start, i - seg_start, prep_sp,
                                                  out_tokens + count, max_tokens - count);
                 if (n > 0) count += static_cast<uint32_t>(n);
@@ -434,7 +663,7 @@ int32_t Tokenizer::encode(const char* text, size_t text_len, bool add_bos,
     }
 
     if (seg_start < text_len && count < max_tokens) {
-        const bool prep_sp = (kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
+        const bool prep_sp = (seg_start == 0 && kind_ == TokModelKind::SPM_BPE && add_space_prefix_);
         const int32_t n = encode_segment(text + seg_start, text_len - seg_start, prep_sp,
                                          out_tokens + count, max_tokens - count);
         if (n > 0) count += static_cast<uint32_t>(n);

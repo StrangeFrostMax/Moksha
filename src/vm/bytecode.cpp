@@ -232,9 +232,24 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, const GgufReader& gg
         lb.is_moe = true;
         if (hp.hadamard.enabled) {
             std::snprintf(name, sizeof(name), "blk.%u.ffn_up_exps.weight", l);
-            lb.ffn_exps_in_hadamard = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            bool in_had = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            if (!in_had) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_exps.weight", l);
+                in_had = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            }
+            if (!in_had) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.0.weight", l);
+                in_had = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            }
+            lb.ffn_exps_in_hadamard = in_had;
+
             std::snprintf(name, sizeof(name), "blk.%u.ffn_down_exps.weight", l);
-            lb.ffn_exps_down_hadamard = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            bool dn_had = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            if (!dn_had) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.0.weight", l);
+                dn_had = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            }
+            lb.ffn_exps_down_hadamard = dn_had;
         }
 
         std::snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);

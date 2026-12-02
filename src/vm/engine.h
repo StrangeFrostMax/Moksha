@@ -169,7 +169,7 @@ private:
     SplitMix64        sample_rng_{0x9E3779B97F4A7C15ULL};
     bool              rng_seeded_   = false;
 
-    static constexpr uint32_t kPrefillChunk = 16;
+    static constexpr uint32_t kPrefillChunk = 32;
     static constexpr uint32_t kMaxSpecBatch = 9; // Up to K=8 draft + 1 input token
     float*            pf_h_         = nullptr;
     float*            pf_h_prev_    = nullptr;

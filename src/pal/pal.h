@@ -55,6 +55,7 @@ uint32_t      io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* ou
 // Drain all in-flight operations
 void          io_queue_WaitAll(AsyncIoQueue* q);
 bool          io_queue_uses_kernel_ring(const AsyncIoQueue* q);
+bool          io_queue_consume_error(AsyncIoQueue* q);
 
 // Futex synchronization on a 32-bit atomic word
 void     futex_wait(volatile uint32_t* addr, uint32_t expected_val);

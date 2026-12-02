@@ -88,7 +88,8 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
                               const SelectedExpert* selected_sorted,
                               const float* x_norm, MoeWorkspace& ws, float* y_accum,
                               uint64_t* io_hits, uint64_t* io_misses,
-                              uint64_t* io_cold_bytes, double* io_stall_ms) noexcept {
+                              uint64_t* io_cold_bytes, double* io_stall_ms,
+                              bool down_hadamard) noexcept {
     const uint32_t max_k = hp.n_experts_used;
     const uint32_t d_mod = hp.d_model;
     const uint32_t n_ff  = hp.n_ff_exp;
@@ -135,11 +136,12 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     // 2. Quantize intermediate activations + extract Track-A exact_zero_mask per expert
     const uint32_t q8k_stride = (n_ff + QK_K - 1) / QK_K;
     const uint32_t q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
-    const int32_t* down_signs = hp.hadamard.enabled ? hp.hadamard.find_signs(n_ff) : nullptr;
+    const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
+    const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
     uint64_t mid_zmasks[LogicalCache::kMaxTopK] = {};
     for (uint32_t k = 0; k < active_k; ++k) {
         float* mid_k = ws.exp_mid + static_cast<size_t>(k) * n_ff;
-        if (down_signs && ws.exp_gate) {
+        if (apply_down_had && ws.exp_gate) {
             prism_fwht_forward(mid_k, ws.exp_gate, n_ff, hp.hadamard.block_size, down_signs);
             std::memcpy(mid_k, ws.exp_gate, n_ff * sizeof(float));
         }
@@ -178,8 +180,21 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                      const float* x_norm_batch, MoeWorkspace& ws,
                                      float* y_accum_batch, bool policy_votes,
                                      uint64_t* io_hits, uint64_t* io_misses,
-                                     uint64_t* io_cold_bytes, double* io_stall_ms) noexcept {
+                                     uint64_t* io_cold_bytes, double* io_stall_ms,
+                                     bool down_hadamard) noexcept {
     if (n_tokens == 0) return;
+    if (n_tokens > 64) {
+        for (uint32_t off = 0; off < n_tokens; off += 64) {
+            const uint32_t sub = (n_tokens - off > 64) ? 64u : (n_tokens - off);
+            execute_moe_prefill_layer_major(
+                layer, sub, hp, kernels, pool, pstore,
+                token_routes + static_cast<size_t>(off) * hp.n_experts_used,
+                x_norm_batch + static_cast<size_t>(off) * hp.d_model, ws,
+                y_accum_batch + static_cast<size_t>(off) * hp.d_model, policy_votes,
+                io_hits, io_misses, io_cold_bytes, io_stall_ms, down_hadamard);
+        }
+        return;
+    }
     const uint32_t top_k = hp.n_experts_used;
     const uint32_t d_mod = hp.d_model;
     const uint32_t n_ff  = hp.n_ff_exp;
@@ -187,7 +202,6 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
     const uint32_t x_q8k_stride = (d_mod + QK_K - 1) / QK_K;
     const uint32_t x_q80_stride = (d_mod + QK8_0 - 1) / QK8_0;
     uint64_t x_zmasks[64] = {};
-    MOKSHA_ASSERT(n_tokens <= 64, "n_tokens exceeds 64 in execute_moe_prefill_layer_major");
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const float* xt = x_norm_batch + static_cast<size_t>(t) * d_mod;
@@ -289,11 +303,12 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
             };
             pool.parallel_for_tiles(up_tiles, up_fn, &uctx);
 
-            const int32_t* down_signs = hp.hadamard.enabled ? hp.hadamard.find_signs(n_ff) : nullptr;
+            const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
+            const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
             uint64_t mid_z[16] = {};
             for (uint32_t m = 0; m < mb; ++m) {
                 float* mid_m = ws.exp_mid + static_cast<size_t>(m) * n_ff;
-                if (down_signs && ws.exp_gate) {
+                if (apply_down_had && ws.exp_gate) {
                     prism_fwht_forward(mid_m, ws.exp_gate, n_ff, hp.hadamard.block_size, down_signs);
                     std::memcpy(mid_m, ws.exp_gate, n_ff * sizeof(float));
                 }

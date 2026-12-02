@@ -122,10 +122,12 @@ int main() {
         moksha::test::fill_deterministic_weights(up_v, K, 0x99887766ULL, 0.9f);
         for (auto kind : {moksha::ActKind::SWIGLU, moksha::ActKind::RELU2,
                           moksha::ActKind::GELU, moksha::ActKind::SWIGLU_OAI}) {
-            scalar.act_fused(kind, x_f32.data(), up_v.data(), act_ref.data(), K);
-            opt.act_fused(kind, x_f32.data(), up_v.data(), act_opt.data(), K);
-            CHECK(cosine_similarity(act_ref.data(), act_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
-                  "Fused activation SIMD mismatch");
+            for (float lim : {7.0f, 3.5f}) {
+                scalar.act_fused(kind, x_f32.data(), up_v.data(), act_ref.data(), K, lim);
+                opt.act_fused(kind, x_f32.data(), up_v.data(), act_opt.data(), K, lim);
+                CHECK(cosine_similarity(act_ref.data(), act_opt.data(), K, &max_err) > 0.999999f && max_err < 1e-5f,
+                      "Fused activation SIMD mismatch");
+            }
         }
 
         // L1D Fused Gate+Up Tile Kernel vs FP64 Oracle

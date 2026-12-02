@@ -927,7 +927,7 @@ void scalar_rope_inplace(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint32_t h
 
 void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
                       const float* MOKSHA_RESTRICT up, float* MOKSHA_RESTRICT out,
-                      size_t n) noexcept {
+                      size_t n, float swiglu_limit) noexcept {
     if (kind == ActKind::RELU2) {
         for (size_t i = 0; i < n; ++i) {
             const float u = up ? up[i] : gate[i];
@@ -945,9 +945,10 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
         return;
     }
     if (kind == ActKind::SWIGLU_OAI) {
+        const float lim = (swiglu_limit > 0.0f) ? swiglu_limit : 7.0f;
         for (size_t i = 0; i < n; ++i) {
-            const float g = (gate[i] > 7.0f) ? 7.0f : gate[i];
-            const float u = (up[i] > 7.0f) ? 7.0f : ((up[i] < -7.0f) ? -7.0f : up[i]);
+            const float g = (gate[i] > lim) ? lim : gate[i];
+            const float u = (up[i] > lim) ? lim : ((up[i] < -lim) ? -lim : up[i]);
             const float silu = g / (1.0f + std::exp(-1.702f * g));
             out[i] = silu * (u + 1.0f);
         }
@@ -982,9 +983,9 @@ void scalar_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_
         if (g_ptr && act != ActKind::RELU2) {
             kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
                          g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
-            kt.act_fused(act, g_tile, u_tile, hidden_out + r, chunk);
+            kt.act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         } else {
-            kt.act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk);
+            kt.act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }
     }
 }
@@ -1001,7 +1002,8 @@ const KernelTable& get_scalar_kernels() noexcept {
         &scalar_rmsnorm,
         &scalar_rope_inplace,
         &scalar_act_fused,
-        &scalar_fused_gate_up
+        &scalar_fused_gate_up,
+        7.0f
     };
     return kScalar;
 }

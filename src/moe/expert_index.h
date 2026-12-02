@@ -17,6 +17,9 @@ struct ExpertSlice {
 struct ExpertEntry {
     ExpertSlice slices[3]; // [0]=gate (optional if RELU2), [1]=up, [2]=down
     uint64_t    bp_offset; // 4096B-aligned offset inside .moksha.bp sidecar (if attached)
+    uint32_t    bp_plane0_bytes;
+    uint32_t    bp_slot_bytes;
+    bool        bp_two_plane;
     bool        pinned_layer0;
 };
 

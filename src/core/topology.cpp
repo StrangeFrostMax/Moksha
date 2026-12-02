@@ -109,6 +109,14 @@ CpuFeatures probe_once() noexcept {
     f.has_arm_dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
     f.has_arm_fp16    = (hwcap & HWCAP_FPHP) != 0;
     f.has_arm_i8mm    = (hwcap2 & HWCAP2_I8MM) != 0;
+#elif defined(_WIN32)
+#ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
+#endif
+    f.has_arm_dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#elif defined(__APPLE__)
+    f.has_arm_dotprod = true;
+    f.has_arm_fp16    = true;
 #endif
 #else
     std::snprintf(f.arch_name, sizeof(f.arch_name), "generic");
@@ -120,10 +128,14 @@ CpuFeatures probe_once() noexcept {
     f.logical_cpus = (nprocs > 0) ? static_cast<uint32_t>(nprocs) : 1u;
 
     // Deduplicate SMT siblings so strictly 1 compute worker binds per physical core,
-    // and sort P-cores ahead of E-cores on hybrid Intel/ARM systems via cpu_capacity / max_freq.
-    bool sibling_seen[256] = {};
-    uint32_t phys_count = 0;
+    // exclude SoC LP-E island cores lacking L3 LLC on hybrid Intel CPUs (INV-6),
+    // and sort P-cores ahead of ring-bus E-cores via cpuinfo_max_freq / cpu_capacity.
+    bool     sibling_seen[256]    = {};
+    uint32_t phys_count           = 0;
     uint64_t core_perf_score[128] = {};
+    bool     core_has_l3[128]     = {};
+    bool     any_has_l3           = false;
+
     for (uint32_t cpu = 0; cpu < f.logical_cpus && cpu < 128; ++cpu) {
         char path[160];
         std::snprintf(path, sizeof(path),
@@ -139,6 +151,13 @@ CpuFeatures probe_once() noexcept {
                 std::fclose(fp);
             }
         }
+
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%u/cache/index3/size", cpu);
+        fp = std::fopen(path, "r");
+        const bool has_l3 = (fp != nullptr);
+        if (fp) std::fclose(fp);
+        any_has_l3 |= has_l3;
 
         uint64_t score = 1024;
         std::snprintf(path, sizeof(path),
@@ -158,10 +177,31 @@ CpuFeatures probe_once() noexcept {
                 std::fclose(fp);
             }
         }
-        core_perf_score[phys_count] = score;
+        core_has_l3[phys_count]       = has_l3;
+        core_perf_score[phys_count]   = score;
         f.compute_cpu_ids[phys_count] = static_cast<int32_t>(cpu);
         ++phys_count;
     }
+
+    // INV-6: Filter out SoC LP-E cores lacking shared L3 cache when >= 4 ring-bus LLC cores exist
+    if (any_has_l3 && phys_count > 4) {
+        uint32_t l3_cnt = 0;
+        for (uint32_t i = 0; i < phys_count; ++i) {
+            if (core_has_l3[i]) l3_cnt++;
+        }
+        if (l3_cnt >= 4 && l3_cnt < phys_count) {
+            uint32_t out_w = 0;
+            for (uint32_t i = 0; i < phys_count; ++i) {
+                if (core_has_l3[i]) {
+                    core_perf_score[out_w]   = core_perf_score[i];
+                    f.compute_cpu_ids[out_w] = f.compute_cpu_ids[i];
+                    ++out_w;
+                }
+            }
+            phys_count = out_w;
+        }
+    }
+
     // Stable descending sort by performance score so P-cores occupy [0 .. n_perf-1]
     for (uint32_t i = 1; i < phys_count; ++i) {
         const uint64_t sc = core_perf_score[i];
@@ -183,7 +223,9 @@ CpuFeatures probe_once() noexcept {
 
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    uint32_t phys_count = 0;
+    uint32_t phys_count     = 0;
+    uint8_t  eff_class[128] = {};
+    uint8_t  max_eff        = 0;
     if (len > 0 && len <= 65536) {
         alignas(8) uint8_t buf[65536];
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf);
@@ -195,14 +237,41 @@ CpuFeatures probe_once() noexcept {
                     KAFFINITY mask = cur->Processor.GroupMask[0].Mask;
                     for (uint32_t bit = 0; bit < 64; ++bit) {
                         if ((mask >> bit) & 1ULL) {
+                            const uint8_t ec                = cur->Processor.EfficiencyClass;
+                            if (ec > max_eff) max_eff       = ec;
+                            eff_class[phys_count]           = ec;
                             f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(bit);
-                            break; // Pick 1st hardware thread per physical core (skip SMT sibling!)
+                            break;
                         }
                     }
                 }
                 ptr += cur->Size;
             }
         }
+    }
+    // Exclude LP-E island cores (EfficiencyClass == 0 when >= 3 hybrid classes exist) & sort P-cores first
+    if (max_eff >= 2 && phys_count > 4) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < phys_count; ++i) {
+            if (eff_class[i] > 0) {
+                eff_class[w]         = eff_class[i];
+                f.compute_cpu_ids[w] = f.compute_cpu_ids[i];
+                ++w;
+            }
+        }
+        if (w >= 4) phys_count = w;
+    }
+    for (uint32_t i = 1; i < phys_count; ++i) {
+        const uint8_t ec = eff_class[i];
+        const int32_t id = f.compute_cpu_ids[i];
+        uint32_t j = i;
+        while (j > 0 && eff_class[j - 1] < ec) {
+            eff_class[j]         = eff_class[j - 1];
+            f.compute_cpu_ids[j] = f.compute_cpu_ids[j - 1];
+            --j;
+        }
+        eff_class[j]         = ec;
+        f.compute_cpu_ids[j] = id;
     }
     f.physical_compute_cores = (phys_count > 0) ? phys_count : f.logical_cpus;
 #else

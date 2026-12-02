@@ -41,7 +41,7 @@ using RopeInplaceFn = void (*)(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint
 
 using ActFusedFn = void (*)(ActKind kind, const float* MOKSHA_RESTRICT gate,
                             const float* MOKSHA_RESTRICT up, float* MOKSHA_RESTRICT out,
-                            size_t n) noexcept;
+                            size_t n, float swiglu_limit) noexcept;
 
 struct KernelTable;
 
@@ -63,6 +63,7 @@ struct KernelTable {
     RopeInplaceFn rope_inplace;
     ActFusedFn    act_fused;
     FusedGateUpFn fused_gate_up;
+    float         swiglu_limit = 7.0f;
 };
 
 const KernelTable& get_scalar_kernels() noexcept;
@@ -83,7 +84,8 @@ void avx2_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t 
                        uint32_t pos, float freq_base, bool neox_style) noexcept;
 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                               uint32_t pos, float freq_base, float freq_scale, bool neox_style) noexcept;
-void avx2_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n) noexcept;
+void avx2_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n,
+                    float swiglu_limit = 7.0f) noexcept;
 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
                         GgmlType up_t, const void* w_up,
                         const float* x_f32, const block_q8_K* x_q8k, const block_q8_0* x_q80,
@@ -97,6 +99,7 @@ void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+void fill_arm_neon_base_kernels(KernelTable* tbl) noexcept;
 void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept;
 void fill_arm_i8mm_kernels(KernelTable* tbl) noexcept;
 #endif

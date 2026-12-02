@@ -828,8 +828,14 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                 const __m256i ws = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qs));
                 const __m256i aw = _mm256_abs_epi8(ws);
 
+                const size_t sb = b >> 3;
                 size_t t = 0;
                 for (; t + 4 <= batch_m; t += 4) {
+                    if (sb < 64 && zero_masks) {
+                        const uint64_t all_z = zero_masks[t + 0] & zero_masks[t + 1] &
+                                               zero_masks[t + 2] & zero_masks[t + 3];
+                        if ((all_z >> sb) & 1ULL) continue;
+                    }
                     const block_q8_0& xb0 = x_q80_batch[(t + 0) * q80_stride + b];
                     const block_q8_0& xb1 = x_q80_batch[(t + 1) * q80_stride + b];
                     const block_q8_0& xb2 = x_q80_batch[(t + 2) * q80_stride + b];

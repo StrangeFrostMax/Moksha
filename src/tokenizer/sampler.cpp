@@ -48,7 +48,9 @@ int32_t sample_logits(const float* logits, uint32_t n_vocab, const moksha_sample
                       CandToken* cands) noexcept {
     if (n_vocab == 0) return 0;
 
-    if (sp.temperature <= 0.0f && (sp.repeat_penalty <= 1.0f || n_recent == 0)) {
+    const bool has_rep = (sp.repeat_penalty > 0.0f && std::fabs(sp.repeat_penalty - 1.0f) > 1e-6f &&
+                          recent_tokens != nullptr && n_recent > 0);
+    if (sp.temperature <= 0.0f && !has_rep) {
         return sample_greedy_argmax(logits, n_vocab);
     }
 
@@ -57,7 +59,7 @@ int32_t sample_logits(const float* logits, uint32_t n_vocab, const moksha_sample
         cands[i].val = logits[i];
     }
 
-    if (sp.repeat_penalty > 1.0f && recent_tokens && n_recent > 0) {
+    if (has_rep) {
         for (uint32_t r = 0; r < n_recent; ++r) {
             const int32_t tid = recent_tokens[r];
             if (tid >= 0 && static_cast<uint32_t>(tid) < n_vocab) {

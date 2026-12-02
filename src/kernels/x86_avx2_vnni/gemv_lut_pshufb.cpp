@@ -453,7 +453,7 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                 for (size_t sub = 0; sub < 4; ++sub) {
                     const block_q8_0& xb = x_q80[b * 4 + sub];
                     const float dx       = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb.d)));
-                    const __m256i wu     = _mm256_load_si256(reinterpret_cast<const __m256i*>(u_trits + sub * 32));
+                    const __m256i wu     = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_trits + sub * 32));
                     const __m256i xv     = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
                     const int32_t u_dot  = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu, xv), ones16));
                     const int32_t x_sum  = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16));
