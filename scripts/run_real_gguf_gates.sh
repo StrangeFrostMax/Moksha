@@ -117,7 +117,7 @@ run_gate_on_model() {
         rm -f "${bp_file}"
         echo "  [PASS] Gate 3: .moksha.bp sidecar pack + PAGED Plane-0 cold-tail (--bp-tail-thresh 0.25) passed"
     else
-        echo "  [SKIP] Gate 3: Dense checkpoint (no MoE experts to pack into .moksha.bp)"
+        echo "  [SKIP] Gate 3: Checkpoint has no Q4_0/Q4_K MoE or Dense FFN tensors for .moksha.bp"
     fi
 
     # 4. Dual-Regime Throughput & Memory Telemetry Gate

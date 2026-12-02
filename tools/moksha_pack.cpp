@@ -21,8 +21,8 @@ int main(int argc, char** argv) {
     if (!in_gguf || !out_bp) {
         std::fprintf(stderr,
             "Usage: %s --in <model.gguf> --out <model.moksha.bp> [--coalesce-only]\n"
-            "Transcodes scattered MoE expert slices into 4096B-aligned contiguous\n"
-            "records (and optional Q4_0/Q4_K Plane-0 MSB + Plane-1 LSB prefix bitplanes).\n",
+            "Transcodes scattered MoE expert slices OR Dense FFN layers into 4096B-aligned\n"
+            "contiguous records (and optional Q4_0/Q4_K Plane-0 MSB + Plane-1 LSB bitplanes).\n",
             argv[0]);
         return 1;
     }

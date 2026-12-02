@@ -88,7 +88,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateD_phase2_tasks \
 	$(BIN_DIR)/test_gateE_prism_qwen35 \
 	$(BIN_DIR)/test_kv_mrr \
-	$(BIN_DIR)/test_gateF_hardening
+	$(BIN_DIR)/test_gateF_hardening \
+	$(BIN_DIR)/test_gateG_dense_streaming
 
 .PHONY: all tools tests check check-asan clean
 
@@ -133,6 +134,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateE_prism_qwen35
 	$(BIN_DIR)/test_kv_mrr
 	$(BIN_DIR)/test_gateF_hardening
+	$(BIN_DIR)/test_gateG_dense_streaming
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \

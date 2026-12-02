@@ -61,7 +61,8 @@ public:
                             const float* v_heads, const float* alpha_per_head,
                             const float* beta_per_head, float default_decay,
                             const float* z_gate, const float* ssm_norm_f32,
-                            bool l2_norm_q, float* attn_out) noexcept;
+                            bool l2_norm_q, float* attn_out,
+                            ThreadPool* pool = nullptr) noexcept;
 
     void advance_pos(uint32_t delta = 1) noexcept { cur_pos_ += delta; }
 

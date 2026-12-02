@@ -56,6 +56,7 @@ public:
     GgufReader& operator=(const GgufReader&) = delete;
 
     bool open(const char* path, bool enable_mmap, bool try_direct_io) noexcept;
+    bool enable_mmap() noexcept;
     void close() noexcept;
 
     uint32_t version() const noexcept { return version_; }

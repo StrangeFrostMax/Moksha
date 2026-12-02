@@ -4,8 +4,6 @@
 
 namespace moksha {
 
-namespace {
-
 void split_q4_0_to_bitplanes(const block_q4_0* src, size_t n_blocks, uint8_t* p0, uint8_t* p1) noexcept {
     // Plane 0 layout per block (10 bytes): [uint16_t d (2B)] + [packed 2-bit MSBs of 32 weights (8B)]
     // Plane 1 layout per block (8 bytes):  [packed 2-bit LSBs of 32 weights (8B)]
@@ -54,6 +52,8 @@ void split_q4_K_to_bitplanes(const block_q4_K* src, size_t n_blocks, uint8_t* p0
         }
     }
 }
+
+namespace {
 
 void slice_plane_sizes(GgmlType t, size_t raw_bytes, bool want_split, size_t* out_p0, size_t* out_p1) noexcept {
     if (want_split && t == GgmlType::Q4_0 && (raw_bytes % sizeof(block_q4_0)) == 0) {
@@ -120,7 +120,8 @@ void reconstruct_q4_0_from_bitplanes(const uint8_t* plane0, const uint8_t* plane
         const uint8_t* lsb_in = plane1 ? (plane1 + b * 8) : nullptr;
         for (size_t j = 0; j < 8; ++j) {
             const uint8_t m  = msb_in[j];
-            const uint8_t l  = lsb_in ? lsb_in[j] : 0x55u;
+            // Unbiased +1.5 midpoint reconstruction ({1,2,2,1}/{2,1,1,2} -> exact mean +1.5, 0 DC bias!)
+            const uint8_t l  = lsb_in ? lsb_in[j] : (((b + j) & 1u) ? 0x69u : 0x96u);
             const uint8_t w0 = static_cast<uint8_t>(((m & 0x3u) << 2) | (l & 0x3u));
             const uint8_t w1 = static_cast<uint8_t>((((m >> 2) & 0x3u) << 2) | ((l >> 2) & 0x3u));
             const uint8_t w2 = static_cast<uint8_t>((((m >> 4) & 0x3u) << 2) | ((l >> 4) & 0x3u));
@@ -162,7 +163,8 @@ void reconstruct_q4_K_from_bitplanes(const uint8_t* plane0, const uint8_t* plane
         const uint8_t* lsb_in = plane1 ? (plane1 + b * 64) : nullptr;
         for (size_t j = 0; j < 64; ++j) {
             const uint8_t m  = msb_in[j];
-            const uint8_t l  = lsb_in ? lsb_in[j] : 0x55u;
+            // Unbiased +1.5 midpoint reconstruction ({1,2,2,1}/{2,1,1,2} -> exact mean +1.5, 0 DC bias!)
+            const uint8_t l  = lsb_in ? lsb_in[j] : (((b + j) & 1u) ? 0x69u : 0x96u);
             const uint8_t w0 = static_cast<uint8_t>(((m & 0x3u) << 2) | (l & 0x3u));
             const uint8_t w1 = static_cast<uint8_t>((((m >> 2) & 0x3u) << 2) | ((l >> 2) & 0x3u));
             const uint8_t w2 = static_cast<uint8_t>((((m >> 4) & 0x3u) << 2) | ((l >> 4) & 0x3u));
@@ -200,13 +202,16 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     if (!gguf.open(gguf_path, true, false)) return false;
 
     ModelHParams hp{};
-    if (!parse_model_hparams(gguf, &hp) || !hp.is_moe()) return false;
+    if (!parse_model_hparams(gguf, &hp) || hp.n_layers == 0) return false;
 
-    const bool     has_gate   = (hp.act_kind != ActKind::RELU2);
-    const uint32_t tot_layers = hp.n_layers + hp.nextn_predict_layers;
-    const size_t   n_entries  = static_cast<size_t>(tot_layers) * hp.n_experts;
-    const size_t   data_off   = align_up(sizeof(BitplaneFileHeader) + n_entries * sizeof(BitplaneEntryDesc),
-                                         kSectorSize);
+    const bool     is_dense    = !hp.is_moe();
+    const bool     has_gate    = (hp.act_kind != ActKind::RELU2);
+    const uint32_t tot_layers  = is_dense ? hp.n_layers : (hp.n_layers + hp.nextn_predict_layers);
+    const uint32_t eff_experts = is_dense ? 1u : hp.n_experts;
+    if (eff_experts == 0) return false;
+    const size_t   n_entries   = static_cast<size_t>(tot_layers) * eff_experts;
+    const size_t   data_off    = align_up(sizeof(BitplaneFileHeader) + n_entries * sizeof(BitplaneEntryDesc),
+                                          kSectorSize);
 
     const size_t descs_alloc_bytes = align_up(n_entries * sizeof(BitplaneEntryDesc), kSectorSize);
     auto* descs = static_cast<BitplaneEntryDesc*>(pal::vm_alloc(descs_alloc_bytes));
@@ -217,11 +222,55 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     size_t   max_slot_bytes = 0;
     size_t   max_p0_bytes   = 0;
     bool     any_two_plane  = false;
-    bool     any_moe_found  = false;
+    bool     any_found      = false;
     uint64_t cur_off        = data_off;
     char     tname[96];
 
     for (uint32_t l = 0; l < tot_layers; ++l) {
+        if (is_dense) {
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
+            const GgufTensorInfo* tu = gguf.find_tensor(tname);
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.weight", l);
+            const GgufTensorInfo* td = gguf.find_tensor(tname);
+            if (!tu || !td || tu->byte_size == 0 || td->byte_size == 0) continue;
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.weight", l);
+            const GgufTensorInfo* tg = gguf.find_tensor(tname);
+            any_found = true;
+
+            const size_t g_bytes = tg ? static_cast<size_t>(tg->byte_size) : 0u;
+            const size_t u_bytes = static_cast<size_t>(tu->byte_size);
+            const size_t d_bytes = static_cast<size_t>(td->byte_size);
+            const size_t raw_sum = g_bytes + u_bytes + d_bytes;
+            if (raw_sum > max_raw_sum) max_raw_sum = raw_sum;
+
+            size_t p0_g = 0, p1_g = 0, p0_u = 0, p1_u = 0, p0_d = 0, p1_d = 0;
+            if (tg && g_bytes > 0) slice_plane_sizes(tg->type, g_bytes, split_two_planes, &p0_g, &p1_g);
+            slice_plane_sizes(tu->type, u_bytes, split_two_planes, &p0_u, &p1_u);
+            slice_plane_sizes(td->type, d_bytes, split_two_planes, &p0_d, &p1_d);
+
+            const size_t p0_raw      = p0_g + p0_u + p0_d;
+            const size_t p1_raw      = p1_g + p1_u + p1_d;
+            const bool   entry_split = (p1_raw > 0);
+            const size_t p0_bytes    = align_up(p0_raw, kSectorSize);
+            const size_t p1_bytes    = entry_split ? align_up(p1_raw, kSectorSize) : 0u;
+            const size_t slot_bytes  = p0_bytes + p1_bytes;
+
+            if (slot_bytes > max_slot_bytes) max_slot_bytes = slot_bytes;
+            if (p0_bytes > max_p0_bytes) max_p0_bytes = p0_bytes;
+            any_two_plane |= entry_split;
+
+            BitplaneEntryDesc& d = descs[l];
+            d.abs_offset         = cur_off;
+            d.gate_bytes         = static_cast<uint32_t>(g_bytes);
+            d.up_bytes           = static_cast<uint32_t>(u_bytes);
+            d.down_bytes         = static_cast<uint32_t>(d_bytes);
+            d.plane0_bytes       = static_cast<uint32_t>(p0_bytes);
+            d.slot_bytes         = static_cast<uint32_t>(slot_bytes);
+            d.entry_flags        = entry_split ? 1u : 0u;
+            cur_off += slot_bytes;
+            continue;
+        }
+
         bool packed_3d             = false;
         const GgufTensorInfo* tg_0 = nullptr;
         const GgufTensorInfo* tu_0 = nullptr;
@@ -233,7 +282,7 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
             }
             continue;
         }
-        any_moe_found = true;
+        any_found = true;
 
         for (uint32_t e = 0; e < hp.n_experts; ++e) {
             const GgufTensorInfo* tg = tg_0;
@@ -292,7 +341,7 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
         }
     }
 
-    if (!any_moe_found || max_slot_bytes == 0) {
+    if (!any_found || max_slot_bytes == 0) {
         pal::vm_free(descs, descs_alloc_bytes);
         return false;
     }
@@ -306,11 +355,11 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     BitplaneFileHeader hdr{};
     std::memcpy(hdr.magic, "MOKSHABP", 8);
     hdr.version      = 2;
-    hdr.flags        = any_two_plane ? 1u : 0u;
+    hdr.flags        = (any_two_plane ? kBpFlagTwoPlane : 0u) | (is_dense ? kBpFlagDenseFfn : 0u);
     hdr.model_hash   = gguf.model_hash();
     hdr.quant_hash   = gguf.quant_hash();
     hdr.n_layers     = tot_layers;
-    hdr.n_experts    = hp.n_experts;
+    hdr.n_experts    = eff_experts;
     hdr.slot_bytes   = max_slot_bytes;
     hdr.plane0_bytes = max_p0_bytes;
     hdr.data_offset  = data_off;
@@ -366,6 +415,41 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     };
 
     for (uint32_t l = 0; l < tot_layers && io_ok; ++l) {
+        if (is_dense) {
+            const BitplaneEntryDesc& d = descs[l];
+            if (d.slot_bytes == 0) continue;
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.weight", l);
+            const GgufTensorInfo* tg = (d.gate_bytes > 0) ? gguf.find_tensor(tname) : nullptr;
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
+            const GgufTensorInfo* tu = gguf.find_tensor(tname);
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.weight", l);
+            const GgufTensorInfo* td = gguf.find_tensor(tname);
+            if (!tu || !td || (d.gate_bytes > 0 && !tg)) {
+                io_ok = false;
+                break;
+            }
+            if (d.gate_bytes > 0 && !pal::file_pread_sync(&gguf.file(), raw_buf, d.gate_bytes, tg->abs_offset, false)) {
+                io_ok = false;
+                break;
+            }
+            if (!pal::file_pread_sync(&gguf.file(), raw_buf + d.gate_bytes, d.up_bytes, tu->abs_offset, false) ||
+                !pal::file_pread_sync(&gguf.file(), raw_buf + d.gate_bytes + d.up_bytes, d.down_bytes, td->abs_offset, false)) {
+                io_ok = false;
+                break;
+            }
+            std::memset(slot_buf, 0, d.slot_bytes);
+            const bool entry_split = (d.entry_flags & 1u) != 0;
+            uint8_t* p0_cur        = slot_buf;
+            uint8_t* p1_cur        = slot_buf + d.plane0_bytes;
+            if (d.gate_bytes > 0 && tg) {
+                pack_slice(tg->type, raw_buf, d.gate_bytes, entry_split, &p0_cur, &p1_cur);
+            }
+            pack_slice(tu->type, raw_buf + d.gate_bytes, d.up_bytes, entry_split, &p0_cur, &p1_cur);
+            pack_slice(td->type, raw_buf + d.gate_bytes + d.up_bytes, d.down_bytes, entry_split, &p0_cur, &p1_cur);
+            io_ok = write_exact(slot_buf, 1, d.slot_bytes, fp);
+            continue;
+        }
+
         bool packed_3d             = false;
         const GgufTensorInfo* tg_0 = nullptr;
         const GgufTensorInfo* tu_0 = nullptr;

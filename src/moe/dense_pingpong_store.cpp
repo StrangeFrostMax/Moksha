@@ -1,4 +1,5 @@
 #include "src/moe/dense_pingpong_store.h"
+#include "src/gguf/bitplane_pack.h"
 
 #include <cstdio>
 #include <cstring>
@@ -132,21 +133,31 @@ DensePingPongStore::Plan DensePingPongStore::compute_plan(
         if (k_pin >= p.n_dense_layers) k_pin = p.n_dense_layers - 1;
     }
 
-    // Prefix + Strided Anchor layout (v3.1 RAM-Spine):
-    // First 75% of k_pin form a contiguous prefix for 0-NVMe self-speculative drafting;
-    // remaining 25% act as evenly spaced depth anchors!
+    // Prefix + Strided Interior + Final Alignment Anchor layout (v3.1 RAM-Spine, Spec §3.2.A.2):
+    //   1. Early syntax/lexical prefix (~50% of k_pin, >= 1)
+    //   2. Final LM_head alignment layer (dense_list[n_dense_layers - 1]) when k_pin >= 2
+    //   3. Evenly spaced interior depth anchors across the remaining layers
     if (k_pin > 0) {
-        const uint32_t n_prefix  = (k_pin * 3 + 3) / 4;
-        const uint32_t n_anchors = k_pin - n_prefix;
-        for (uint32_t i = 0; i < n_prefix && i < p.n_dense_layers; ++i) {
+        const bool pin_final    = (k_pin >= 2 && p.n_dense_layers >= 2);
+        const uint32_t rem_pins = pin_final ? (k_pin - 1u) : k_pin;
+        const uint32_t n_prefix = (k_pin <= 2) ? rem_pins : ((rem_pins + 1u) / 2u);
+        const uint32_t end_excl = pin_final ? (p.n_dense_layers - 1u) : p.n_dense_layers;
+
+        for (uint32_t i = 0; i < n_prefix && i < end_excl; ++i) {
             p.is_pinned[dense_list[i]] = true;
             p.n_pinned++;
         }
-        if (n_anchors > 0 && p.n_dense_layers > n_prefix) {
-            const uint32_t span = p.n_dense_layers - n_prefix;
+        if (pin_final && !p.is_pinned[dense_list[p.n_dense_layers - 1u]]) {
+            p.is_pinned[dense_list[p.n_dense_layers - 1u]] = true;
+            p.n_pinned++;
+        }
+        const uint32_t n_anchors = (k_pin > p.n_pinned) ? (k_pin - p.n_pinned) : 0u;
+        if (n_anchors > 0 && end_excl > n_prefix) {
+            const uint32_t span = end_excl - n_prefix;
             for (uint32_t a = 0; a < n_anchors; ++a) {
-                const uint32_t idx = n_prefix + ((a + 1) * span) / (n_anchors + 1);
-                if (idx < p.n_dense_layers && !p.is_pinned[dense_list[idx]]) {
+                uint32_t idx = n_prefix + ((a + 1u) * span) / (n_anchors + 1u);
+                while (idx < end_excl && p.is_pinned[dense_list[idx]]) ++idx;
+                if (idx < end_excl && !p.is_pinned[dense_list[idx]]) {
                     p.is_pinned[dense_list[idx]] = true;
                     p.n_pinned++;
                 }
@@ -175,12 +186,15 @@ DensePingPongStore::Plan DensePingPongStore::compute_plan(
 
 bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
                               const Plan& plan, uint32_t io_threads,
-                              StaticArena& arena) noexcept {
+                              StaticArena& arena, const char* sidecar_path,
+                              bool try_direct_io, float bitplane_tail_threshold) noexcept {
     shutdown();
+    gguf_           = &gguf;
     n_layers_       = hp.n_layers;
     n_dense_layers_ = plan.n_dense_layers;
     n_pinned_       = plan.n_pinned;
     n_streamed_     = 0;
+    bp_plane0_mode_ = (bitplane_tail_threshold >= 1.0f);
 
     for (uint32_t l = 0; l < kMaxLayers; ++l) {
         is_dense_[l]     = plan.is_dense_ffn[l];
@@ -189,6 +203,20 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
     }
 
     if (!plan.active || plan.n_streamed == 0 || plan.slot_stride_bytes == 0) {
+        if (sidecar_path && sidecar_path[0]) {
+            // Still validate explicit sidecar integrity when provided!
+            pal::FileHandle vfh{};
+            if (!pal::file_open(sidecar_path, false, false, &vfh)) return false;
+            BitplaneFileHeader vhdr{};
+            const bool ok = pal::file_pread_sync(&vfh, &vhdr, sizeof(vhdr), 0, false) &&
+                            std::memcmp(vhdr.magic, "MOKSHABP", 8) == 0 && vhdr.version == 2 &&
+                            (vhdr.flags & kBpFlagDenseFfn) != 0 &&
+                            vhdr.model_hash == gguf.model_hash() &&
+                            vhdr.quant_hash == gguf.quant_hash() &&
+                            vhdr.n_layers == n_layers_ && vhdr.n_experts == 1u;
+            pal::file_close(&vfh);
+            if (!ok) return false;
+        }
         active_ = false;
         return true;
     }
@@ -199,31 +227,98 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         descs_[l] = LayerDmaDesc{};
     }
 
+    BitplaneEntryDesc* bp_descs = nullptr;
+    size_t bp_desc_alloc        = 0;
+    size_t max_bp_unpack_bytes  = 0;
+
+    if (sidecar_path && sidecar_path[0]) {
+        if (!pal::file_open(sidecar_path, false, try_direct_io, &bp_file_)) {
+            return false;
+        }
+        BitplaneFileHeader hdr{};
+        if (!pal::file_pread_sync(&bp_file_, &hdr, sizeof(hdr), 0, false) ||
+            std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 2 ||
+            (hdr.flags & kBpFlagDenseFfn) == 0 ||
+            hdr.model_hash != gguf.model_hash() || hdr.quant_hash != gguf.quant_hash() ||
+            hdr.n_layers != n_layers_ || hdr.n_experts != 1u || hdr.slot_bytes == 0) {
+            pal::file_close(&bp_file_);
+            return false;
+        }
+        bp_desc_alloc = align_up_4k(static_cast<size_t>(n_layers_) * sizeof(BitplaneEntryDesc));
+        bp_descs      = static_cast<BitplaneEntryDesc*>(pal::vm_alloc(bp_desc_alloc));
+        if (!bp_descs) {
+            pal::file_close(&bp_file_);
+            return false;
+        }
+        if (!pal::file_pread_sync(&bp_file_, bp_descs,
+                                  static_cast<size_t>(n_layers_) * sizeof(BitplaneEntryDesc),
+                                  sizeof(BitplaneFileHeader), false)) {
+            pal::vm_free(bp_descs, bp_desc_alloc);
+            pal::file_close(&bp_file_);
+            return false;
+        }
+        bp_active_ = true;
+    }
+
     const uint64_t fsize = gguf.file().file_size;
     for (uint32_t l = 0; l < n_layers_; ++l) {
         if (!is_dense_[l] || is_pinned_[l]) continue;
 
         const GgufTensorInfo* arr[3] = {nullptr, nullptr, nullptr};
-        if (!layer_has_dense_ffn(gguf, hp, l, &arr[0], &arr[1], &arr[2])) return false;
+        if (!layer_has_dense_ffn(gguf, hp, l, &arr[0], &arr[1], &arr[2])) {
+            if (bp_descs) pal::vm_free(bp_descs, bp_desc_alloc);
+            if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
+            return false;
+        }
 
         LayerDmaDesc& d = descs_[l];
         size_t dst_off  = 0;
         for (int c = 0; c < 3; ++c) {
             if (!arr[c] || arr[c]->byte_size == 0) continue;
             CompExtent& ce     = d.comp[c];
+            d.comp_type[c]     = arr[c]->type;
             ce.present         = true;
             ce.raw_bytes       = static_cast<size_t>(arr[c]->byte_size);
-            const uint64_t raw = arr[c]->abs_offset;
-            ce.aligned_off     = raw & ~static_cast<uint64_t>(kPageAlign - 1);
-            ce.lead_pad        = static_cast<uint32_t>(raw - ce.aligned_off);
-            size_t env_len     = align_up_4k(static_cast<size_t>(ce.lead_pad) + ce.raw_bytes);
-            if (ce.aligned_off + env_len > fsize) {
-                env_len = static_cast<size_t>(fsize - ce.aligned_off);
+            if (bp_active_) {
+                ce.aligned_off  = 0;
+                ce.lead_pad     = 0;
+                ce.aligned_len  = ce.raw_bytes;
+                ce.slot_dst_off = dst_off;
+                dst_off        += ce.raw_bytes; // Contiguous packed layout inside slot!
+            } else {
+                const uint64_t raw = arr[c]->abs_offset;
+                ce.aligned_off     = raw & ~static_cast<uint64_t>(kPageAlign - 1);
+                ce.lead_pad        = static_cast<uint32_t>(raw - ce.aligned_off);
+                size_t env_len     = align_up_4k(static_cast<size_t>(ce.lead_pad) + ce.raw_bytes);
+                if (ce.aligned_off + env_len > fsize) {
+                    env_len = static_cast<size_t>(fsize - ce.aligned_off);
+                }
+                ce.aligned_len  = env_len;
+                ce.slot_dst_off = dst_off;
+                dst_off        += align_up_4k(static_cast<size_t>(ce.lead_pad) + ce.raw_bytes);
             }
-            ce.aligned_len  = env_len;
-            ce.slot_dst_off = dst_off;
-            dst_off        += align_up_4k(static_cast<size_t>(ce.lead_pad) + ce.raw_bytes);
             d.raw_total_bytes += ce.raw_bytes;
+        }
+
+        if (bp_active_) {
+            const BitplaneEntryDesc& bd = bp_descs[l];
+            const size_t exp_g = d.comp[0].present ? d.comp[0].raw_bytes : 0u;
+            if (bd.gate_bytes != exp_g || bd.up_bytes != d.comp[1].raw_bytes ||
+                bd.down_bytes != d.comp[2].raw_bytes || bd.slot_bytes == 0 ||
+                (bd.abs_offset & (kPageAlign - 1)) != 0 ||
+                bd.abs_offset + bd.slot_bytes > bp_file_.file_size) {
+                pal::vm_free(bp_descs, bp_desc_alloc);
+                pal::file_close(&bp_file_);
+                bp_active_ = false;
+                return false;
+            }
+            d.bp_offset       = bd.abs_offset;
+            d.bp_plane0_bytes = bd.plane0_bytes;
+            d.bp_slot_bytes   = bd.slot_bytes;
+            d.bp_two_plane    = (bd.entry_flags & 1u) != 0;
+            if (d.bp_two_plane && bd.slot_bytes > max_bp_unpack_bytes) {
+                max_bp_unpack_bytes = bd.slot_bytes;
+            }
         }
 
         const uint32_t ord       = n_streamed_++;
@@ -231,19 +326,50 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         stream_schedule_[ord]    = l;
     }
 
+    if (bp_descs) {
+        pal::vm_free(bp_descs, bp_desc_alloc);
+    }
+
     slot_stride_ = plan.slot_stride_bytes;
+    if (bp_active_) {
+        for (uint32_t i = 0; i < n_streamed_; ++i) {
+            const LayerDmaDesc& d = descs_[stream_schedule_[i]];
+            if (!d.bp_two_plane && d.bp_slot_bytes > slot_stride_) {
+                slot_stride_ = d.bp_slot_bytes;
+            }
+        }
+    }
+
     uint8_t* raw_pool = static_cast<uint8_t*>(arena.alloc(2 * slot_stride_, kPageAlign));
-    if (!raw_pool) return false;
+    if (!raw_pool) {
+        if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
+        return false;
+    }
+
+    uint8_t* bp_raw_pool = nullptr;
+    if (bp_active_ && max_bp_unpack_bytes > 0) {
+        bp_raw_stride_ = align_up_4k(max_bp_unpack_bytes);
+        bp_raw_pool    = static_cast<uint8_t*>(arena.alloc(2 * bp_raw_stride_, kPageAlign));
+        if (!bp_raw_pool) {
+            pal::file_close(&bp_file_);
+            bp_active_ = false;
+            return false;
+        }
+    }
 
     for (int s = 0; s < 2; ++s) {
         slots_[s]            = PingPongSlot{};
         slots_[s].base       = raw_pool + static_cast<size_t>(s) * slot_stride_;
+        slots_[s].bp_raw     = bp_raw_pool ? (bp_raw_pool + static_cast<size_t>(s) * bp_raw_stride_) : nullptr;
         slots_[s].loaded_ord = -1;
     }
 
     const uint32_t eff_io = (io_threads > 0) ? io_threads : 2u;
-    io_q_ = pal::io_queue_create(&gguf.file(), 16, eff_io);
-    if (!io_q_) return false;
+    io_q_ = pal::io_queue_create(bp_active_ ? &bp_file_ : &gguf.file(), 16, eff_io);
+    if (!io_q_) {
+        if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
+        return false;
+    }
 
     active_ = true;
     // Kick off initial cold prefetch of stream_schedule_[0] immediately!
@@ -253,14 +379,58 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
 
 void DensePingPongStore::shutdown() noexcept {
     if (io_q_) {
-        pal::io_queue_WaitAll(io_q_);
+        while (pal::io_queue_in_flight(io_q_) > 0) {
+            drain_completions(true);
+        }
         pal::io_queue_destroy(io_q_);
         io_q_ = nullptr;
     }
-    active_      = false;
-    slot_stride_ = 0;
+    if (bp_active_) {
+        pal::file_close(&bp_file_);
+        bp_active_ = false;
+    }
+    active_         = false;
+    bp_plane0_mode_ = false;
+    gguf_           = nullptr;
+    slot_stride_    = 0;
+    bp_raw_stride_  = 0;
+    plane0_reads_   = 0;
     for (int s = 0; s < 2; ++s) {
         slots_[s] = PingPongSlot{};
+    }
+}
+
+void DensePingPongStore::unpack_slot_if_needed(uint32_t s) noexcept {
+    PingPongSlot& sl = slots_[s];
+    if (!sl.needs_unpack) return;
+    sl.needs_unpack = false;
+    if (!sl.bp_raw || sl.loaded_ord < 0 || static_cast<uint32_t>(sl.loaded_ord) >= n_streamed_) return;
+
+    const uint32_t      layer  = stream_schedule_[sl.loaded_ord];
+    const LayerDmaDesc& d      = descs_[layer];
+    const uint8_t*      p0_cur = sl.bp_raw;
+    const uint8_t*      p1_cur = sl.is_plane0_only ? nullptr : (sl.bp_raw + d.bp_plane0_bytes);
+
+    for (int c = 0; c < 3; ++c) {
+        if (!d.comp[c].present || d.comp[c].raw_bytes == 0) continue;
+        const size_t   raw_b = d.comp[c].raw_bytes;
+        const GgmlType ct    = d.comp_type[c];
+        uint8_t*       dst   = sl.base + d.comp[c].slot_dst_off;
+
+        if (d.bp_two_plane && ct == GgmlType::Q4_0 && (raw_b % sizeof(block_q4_0)) == 0) {
+            const size_t nb = raw_b / sizeof(block_q4_0);
+            reconstruct_q4_0_from_bitplanes(p0_cur, p1_cur, reinterpret_cast<block_q4_0*>(dst), nb);
+            p0_cur += nb * 10;
+            if (p1_cur) p1_cur += nb * 8;
+        } else if (d.bp_two_plane && ct == GgmlType::Q4_K && (raw_b % sizeof(block_q4_K)) == 0) {
+            const size_t nb = raw_b / sizeof(block_q4_K);
+            reconstruct_q4_K_from_bitplanes(p0_cur, p1_cur, reinterpret_cast<block_q4_K*>(dst), nb);
+            p0_cur += nb * 80;
+            if (p1_cur) p1_cur += nb * 64;
+        } else {
+            std::memcpy(dst, p0_cur, raw_b);
+            p0_cur += raw_b;
+        }
     }
 }
 
@@ -268,13 +438,44 @@ void DensePingPongStore::drain_completions(bool wait_at_least_one) noexcept {
     if (!io_q_) return;
     uint64_t tags[16];
     const uint32_t got = pal::io_queue_reap(io_q_, wait_at_least_one ? 1u : 0u, tags, 16);
+    if (pal::io_queue_consume_error(io_q_)) {
+        io_error_ = true;
+    }
     for (uint32_t i = 0; i < got; ++i) {
         const uint32_t s     = static_cast<uint32_t>(tags[i] & 1ULL);
         const uint32_t epoch = static_cast<uint32_t>(tags[i] >> 8);
         if (slots_[s].epoch == epoch && slots_[s].pending_reqs > 0) {
             slots_[s].pending_reqs--;
             if (slots_[s].pending_reqs == 0) {
+                if (slots_[s].loaded_ord >= 0 &&
+                    static_cast<uint32_t>(slots_[s].loaded_ord) < n_streamed_) {
+                    const uint32_t      layer = stream_schedule_[slots_[s].loaded_ord];
+                    const LayerDmaDesc& d     = descs_[layer];
+                    if (bp_active_) {
+                        if (!bp_file_.direct_io_active) {
+                            const size_t rlen = slots_[s].is_plane0_only ? d.bp_plane0_bytes : d.bp_slot_bytes;
+                            if (rlen > 0) pal::file_drop_cache(&bp_file_, d.bp_offset, rlen);
+                        }
+                    } else if (gguf_ && !gguf_->file().direct_io_active) {
+                        for (int c = 0; c < 3; ++c) {
+                            if (d.comp[c].present && d.comp[c].aligned_len > 0) {
+                                pal::file_drop_cache(&gguf_->file(), d.comp[c].aligned_off, d.comp[c].aligned_len);
+                            }
+                        }
+                    }
+                }
                 slots_[s].ready = true;
+            }
+        }
+    }
+    if (wait_at_least_one && got == 0 && pal::io_queue_in_flight(io_q_) == 0) {
+        // Defensive guard: never allow pending_reqs > 0 to spin if the OS queue is already empty
+        for (int s = 0; s < 2; ++s) {
+            if (slots_[s].pending_reqs > 0) {
+                slots_[s].pending_reqs = 0;
+                slots_[s].loaded_ord   = -1;
+                slots_[s].ready        = false;
+                io_error_              = true;
             }
         }
     }
@@ -295,8 +496,13 @@ void DensePingPongStore::dispatch_ord(uint32_t ord, bool is_prefetch) noexcept {
     }
 
     // Drain any prior in-flight DMA into this slot before reusing its buffer
-    while (sl.pending_reqs > 0) {
+    while (sl.pending_reqs > 0 && !io_error_) {
         drain_completions(true);
+    }
+    if (sl.pending_reqs > 0) {
+        sl.pending_reqs = 0;
+        sl.loaded_ord   = -1;
+        sl.ready        = false;
     }
 
     const uint32_t      layer = stream_schedule_[ord];
@@ -304,14 +510,26 @@ void DensePingPongStore::dispatch_ord(uint32_t ord, bool is_prefetch) noexcept {
     const uint32_t      ep    = ++epoch_counter_;
 
     pal::IoReadReq reqs[3];
-    uint32_t       n_req = 0;
-    for (int c = 0; c < 3; ++c) {
-        if (!d.comp[c].present) continue;
-        reqs[n_req].dst      = sl.base + d.comp[c].slot_dst_off;
-        reqs[n_req].offset   = d.comp[c].aligned_off;
-        reqs[n_req].len      = d.comp[c].aligned_len;
-        reqs[n_req].user_tag = (static_cast<uint64_t>(ep) << 8) | static_cast<uint64_t>(s);
-        n_req++;
+    uint32_t       n_req   = 0;
+    bool           p0_only = false;
+    if (bp_active_) {
+        p0_only = bp_plane0_mode_ && d.bp_two_plane;
+        const size_t rlen = p0_only ? d.bp_plane0_bytes : d.bp_slot_bytes;
+        if (rlen == 0 || !sl.bp_raw) return;
+        reqs[0].dst      = sl.bp_raw;
+        reqs[0].offset   = d.bp_offset;
+        reqs[0].len      = rlen;
+        reqs[0].user_tag = (static_cast<uint64_t>(ep) << 8) | static_cast<uint64_t>(s);
+        n_req = 1;
+    } else {
+        for (int c = 0; c < 3; ++c) {
+            if (!d.comp[c].present) continue;
+            reqs[n_req].dst      = sl.base + d.comp[c].slot_dst_off;
+            reqs[n_req].offset   = d.comp[c].aligned_off;
+            reqs[n_req].len      = d.comp[c].aligned_len;
+            reqs[n_req].user_tag = (static_cast<uint64_t>(ep) << 8) | static_cast<uint64_t>(s);
+            n_req++;
+        }
     }
     if (n_req == 0) return;
 
@@ -319,12 +537,17 @@ void DensePingPongStore::dispatch_ord(uint32_t ord, bool is_prefetch) noexcept {
     sl.pending_reqs   = n_req;
     sl.ready          = false;
     sl.was_prefetched = is_prefetch;
+    sl.needs_unpack   = bp_active_;
+    sl.is_plane0_only = p0_only;
     sl.epoch          = ep;
 
     if (!pal::io_queue_submit(io_q_, reqs, n_req)) {
         io_error_       = true;
         sl.pending_reqs = 0;
         sl.loaded_ord   = -1;
+        sl.needs_unpack = false;
+    } else if (p0_only) {
+        plane0_reads_++;
     }
 }
 
@@ -356,10 +579,17 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
 
     drain_completions(false);
 
+    auto cold_bytes_for_slot = [&]() noexcept -> size_t {
+        if (bp_active_) {
+            return sl.is_plane0_only ? d.bp_plane0_bytes : d.bp_slot_bytes;
+        }
+        return d.raw_total_bytes;
+    };
+
     if (sl.loaded_ord == ord_i && sl.ready) {
         if (io_hits) (*io_hits)++;
         if (sl.was_prefetched) {
-            if (io_cold_bytes) *io_cold_bytes += d.raw_total_bytes;
+            if (io_cold_bytes) *io_cold_bytes += cold_bytes_for_slot();
             sl.was_prefetched = false;
         }
     } else {
@@ -375,7 +605,7 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
             *io_stall_ms += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
         }
         if (io_cold_bytes) {
-            *io_cold_bytes += d.raw_total_bytes;
+            *io_cold_bytes += cold_bytes_for_slot();
         }
         sl.was_prefetched = false;
     }
@@ -386,22 +616,29 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
     if (io_error_ || !sl.ready) return false;
 
     sl.leased = true;
+    if (bp_active_) {
+        unpack_slot_if_needed(s);
+    }
 
     // Immediately kick off async DMA for the NEXT streamed Dense FFN layer into the opposite slot!
     if (ord + 1 < n_streamed_) {
         dispatch_ord(ord + 1, true);
     }
 
+    const size_t pad0 = bp_active_ ? 0u : d.comp[0].lead_pad;
+    const size_t pad1 = bp_active_ ? 0u : d.comp[1].lead_pad;
+    const size_t pad2 = bp_active_ ? 0u : d.comp[2].lead_pad;
+
     if (out_gate) {
         *out_gate = d.comp[0].present
-                        ? (sl.base + d.comp[0].slot_dst_off + d.comp[0].lead_pad)
+                        ? (sl.base + d.comp[0].slot_dst_off + pad0)
                         : nullptr;
     }
     if (out_up) {
-        *out_up = sl.base + d.comp[1].slot_dst_off + d.comp[1].lead_pad;
+        *out_up = sl.base + d.comp[1].slot_dst_off + pad1;
     }
     if (out_down) {
-        *out_down = sl.base + d.comp[2].slot_dst_off + d.comp[2].lead_pad;
+        *out_down = sl.base + d.comp[2].slot_dst_off + pad2;
     }
     return true;
 }
@@ -415,7 +652,9 @@ void DensePingPongStore::release_layer(uint32_t layer) noexcept {
 
 uint64_t DensePingPongStore::trim_memory() noexcept {
     if (!active_ || !io_q_ || slot_stride_ == 0) return 0;
-    pal::io_queue_WaitAll(io_q_);
+    while (pal::io_queue_in_flight(io_q_) > 0) {
+        drain_completions(true);
+    }
     drain_completions(false);
     uint64_t freed = 0;
     for (int s = 0; s < 2; ++s) {

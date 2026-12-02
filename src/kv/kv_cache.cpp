@@ -1,16 +1,135 @@
 #include "src/kv/kv_cache.h"
+#include "src/core/topology.h"
 #include <cmath>
 #include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 namespace moksha {
 
 namespace {
 
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+#define MOKSHA_KV_AVX2 __attribute__((target("avx2")))
+#else
+#define MOKSHA_KV_AVX2
+#endif
+
+MOKSHA_KV_AVX2 void gdn_decay_pred_avx2(float* MOKSHA_RESTRICT S, float* MOKSHA_RESTRICT v_pred,
+                                        const float* MOKSHA_RESTRICT k_hat,
+                                        float alpha, uint32_t kd, uint32_t vd) noexcept {
+    const __m256 valpha = _mm256_set1_ps(alpha);
+    for (uint32_t r = 0; r < kd; ++r) {
+        const __m256 vkr = _mm256_set1_ps(k_hat[r]);
+        float* sr = S + static_cast<size_t>(r) * vd;
+        uint32_t c = 0;
+        for (; c + 8 <= vd; c += 8) {
+            __m256 vs  = _mm256_mul_ps(_mm256_loadu_ps(sr + c), valpha);
+            _mm256_storeu_ps(sr + c, vs);
+            __m256 vp  = _mm256_loadu_ps(v_pred + c);
+            _mm256_storeu_ps(v_pred + c, _mm256_add_ps(vp, _mm256_mul_ps(vs, vkr)));
+        }
+        const float kr = k_hat[r];
+        for (; c < vd; ++c) {
+            sr[c] *= alpha;
+            v_pred[c] += sr[c] * kr;
+        }
+    }
+}
+
+MOKSHA_KV_AVX2 void gdn_delta_query_avx2(float* MOKSHA_RESTRICT S, const float* MOKSHA_RESTRICT v,
+                                         const float* MOKSHA_RESTRICT v_pred,
+                                         const float* MOKSHA_RESTRICT k_hat,
+                                         const float* MOKSHA_RESTRICT q_hat,
+                                         float* MOKSHA_RESTRICT oh,
+                                         float beta, uint32_t kd, uint32_t vd) noexcept {
+    for (uint32_t r = 0; r < kd; ++r) {
+        const __m256 vbkr = _mm256_set1_ps(beta * k_hat[r]);
+        const __m256 vqr  = _mm256_set1_ps(q_hat[r]);
+        float* sr = S + static_cast<size_t>(r) * vd;
+        uint32_t c = 0;
+        for (; c + 8 <= vd; c += 8) {
+            __m256 vdlt = _mm256_sub_ps(_mm256_loadu_ps(v + c), _mm256_loadu_ps(v_pred + c));
+            __m256 vs   = _mm256_add_ps(_mm256_loadu_ps(sr + c), _mm256_mul_ps(vbkr, vdlt));
+            _mm256_storeu_ps(sr + c, vs);
+            __m256 vo   = _mm256_loadu_ps(oh + c);
+            _mm256_storeu_ps(oh + c, _mm256_add_ps(vo, _mm256_mul_ps(vs, vqr)));
+        }
+        const float b_kr = beta * k_hat[r];
+        const float qr   = q_hat[r];
+        for (; c < vd; ++c) {
+            sr[c] += b_kr * (v[c] - v_pred[c]);
+            oh[c] += sr[c] * qr;
+        }
+    }
+}
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline void gdn_decay_pred_neon(float* MOKSHA_RESTRICT S, float* MOKSHA_RESTRICT v_pred,
+                                const float* MOKSHA_RESTRICT k_hat,
+                                float alpha, uint32_t kd, uint32_t vd) noexcept {
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    for (uint32_t r = 0; r < kd; ++r) {
+        const float32x4_t vkr = vdupq_n_f32(k_hat[r]);
+        float* sr = S + static_cast<size_t>(r) * vd;
+        uint32_t c = 0;
+        for (; c + 4 <= vd; c += 4) {
+            float32x4_t vs = vmulq_f32(vld1q_f32(sr + c), valpha);
+            vst1q_f32(sr + c, vs);
+            float32x4_t vp = vld1q_f32(v_pred + c);
+            vst1q_f32(v_pred + c, vaddq_f32(vp, vmulq_f32(vs, vkr)));
+        }
+        const float kr = k_hat[r];
+        for (; c < vd; ++c) {
+            sr[c] *= alpha;
+            v_pred[c] += sr[c] * kr;
+        }
+    }
+}
+
+inline void gdn_delta_query_neon(float* MOKSHA_RESTRICT S, const float* MOKSHA_RESTRICT v,
+                                 const float* MOKSHA_RESTRICT v_pred,
+                                 const float* MOKSHA_RESTRICT k_hat,
+                                 const float* MOKSHA_RESTRICT q_hat,
+                                 float* MOKSHA_RESTRICT oh,
+                                 float beta, uint32_t kd, uint32_t vd) noexcept {
+    for (uint32_t r = 0; r < kd; ++r) {
+        const float32x4_t vbkr = vdupq_n_f32(beta * k_hat[r]);
+        const float32x4_t vqr  = vdupq_n_f32(q_hat[r]);
+        float* sr = S + static_cast<size_t>(r) * vd;
+        uint32_t c = 0;
+        for (; c + 4 <= vd; c += 4) {
+            float32x4_t vdlt = vsubq_f32(vld1q_f32(v + c), vld1q_f32(v_pred + c));
+            float32x4_t vs   = vaddq_f32(vld1q_f32(sr + c), vmulq_f32(vbkr, vdlt));
+            vst1q_f32(sr + c, vs);
+            float32x4_t vo   = vld1q_f32(oh + c);
+            vst1q_f32(oh + c, vaddq_f32(vo, vmulq_f32(vs, vqr)));
+        }
+        const float b_kr = beta * k_hat[r];
+        const float qr   = q_hat[r];
+        for (; c < vd; ++c) {
+            sr[c] += b_kr * (v[c] - v_pred[c]);
+            oh[c] += sr[c] * qr;
+        }
+    }
+}
+#endif
+
 uint32_t compute_layer_kv_cap(const ModelHParams& hp, uint32_t l, uint32_t max_seq_len) noexcept {
     if (l < hp.n_layers) {
         if (hp.layer_is_gdn(l)) return 0u;
         const uint32_t win = hp.layers[l].sliding_window;
-        if (win > 0 && win < max_seq_len) return win;
+        if (win > 0 && win < max_seq_len) {
+            // Reserve 16 slots of speculative ring slack so draft/verify writes never overwrite live SWA keys
+            const uint32_t slack = win + 16u;
+            return (slack < max_seq_len) ? slack : max_seq_len;
+        }
         return max_seq_len;
     }
     // NextN MTP layers force full causal attention
@@ -434,10 +553,14 @@ void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const flo
                                  const float* v_heads, const float* alpha_per_head,
                                  const float* beta_per_head, float default_decay,
                                  const float* z_gate, const float* ssm_norm_f32,
-                                 bool l2_norm_q, float* attn_out) noexcept {
+                                 bool l2_norm_q, float* attn_out,
+                                 ThreadPool* pool) noexcept {
     MOKSHA_ASSERT(gdn_state_ != nullptr && layer < n_kv_layers_ && gdn_layer_slot_[layer] >= 0,
                   "gdn_step_and_query called on non-GDN layer or without GDN state allocated");
     const size_t gslot = static_cast<size_t>(gdn_layer_slot_[layer]);
+#if defined(__x86_64__) || defined(_M_X64)
+    const bool use_avx2 = detect_cpu_features().has_avx2;
+#endif
 
     if (hp_.ssm_dt_rank > 0) {
         const uint32_t nk     = hp_.gdn_n_k_heads();
@@ -447,69 +570,115 @@ void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const flo
         const uint32_t rep    = (nk > 0 && nv >= nk) ? (nv / nk) : 1u;
         const float    inv_sq = l2_norm_q ? (1.0f / std::sqrt(static_cast<float>(dk))) : 1.0f;
 
-        float k_hat[kMaxHeadDim];
-        float v_pred[kMaxHeadDim];
-        float q_hat[kMaxHeadDim];
+        struct GdnVHeadCtx {
+            KvCache*     self;
+            size_t       gslot;
+            uint32_t     nk, nv, dk, dv, rep;
+            float        inv_sq;
+            const float* q_heads;
+            const float* k_heads;
+            const float* v_heads;
+            const float* alpha_per_head;
+            const float* beta_per_head;
+            float        default_decay;
+            const float* z_gate;
+            const float* ssm_norm_f32;
+            bool         l2_norm_q;
+            float*       attn_out;
+#if defined(__x86_64__) || defined(_M_X64)
+            bool         use_avx2;
+#endif
+        } ctx{this, gslot, nk, nv, dk, dv, rep, inv_sq, q_heads, k_heads, v_heads,
+              alpha_per_head, beta_per_head, default_decay, z_gate, ssm_norm_f32,
+              l2_norm_q, attn_out
+#if defined(__x86_64__) || defined(_M_X64)
+              , use_avx2
+#endif
+        };
 
-        for (uint32_t vh = 0; vh < nv; ++vh) {
-            const uint32_t kh = hp_.gdn_tiled_kv_heads ? (vh % nk) : (vh / rep);
-            float* S          = gdn_state_ + (gslot * nv + vh) * dk * dv;
-            const float* qh   = q_heads + static_cast<size_t>(kh) * dk;
-            const float* kh_p = k_heads + static_cast<size_t>(kh) * dk;
-            const float* vh_p = v_heads + static_cast<size_t>(vh) * dv;
-            float* oh         = attn_out + static_cast<size_t>(vh) * dv;
+        auto run_vhead = [](uint32_t vh, uint32_t /*tid*/, void* raw) noexcept {
+            auto* c = static_cast<GdnVHeadCtx*>(raw);
+            float k_hat[kMaxHeadDim];
+            float v_pred[kMaxHeadDim];
+            float q_hat[kMaxHeadDim];
 
-            const float alpha = alpha_per_head ? alpha_per_head[vh] : default_decay;
-            const float beta  = beta_per_head  ? beta_per_head[vh]  : 1.0f;
+            const uint32_t kh = c->self->hp_.gdn_tiled_kv_heads ? (vh % c->nk) : (vh / c->rep);
+            float* S          = c->self->gdn_state_ + (c->gslot * c->nv + vh) * c->dk * c->dv;
+            const float* qh   = c->q_heads + static_cast<size_t>(kh) * c->dk;
+            const float* kh_p = c->k_heads + static_cast<size_t>(kh) * c->dk;
+            const float* vh_p = c->v_heads + static_cast<size_t>(vh) * c->dv;
+            float* oh         = c->attn_out + static_cast<size_t>(vh) * c->dv;
+
+            const float alpha = c->alpha_per_head ? c->alpha_per_head[vh] : c->default_decay;
+            const float beta  = c->beta_per_head  ? c->beta_per_head[vh]  : 1.0f;
 
             float kn2 = 0.0f;
-            for (uint32_t i = 0; i < dk; ++i) kn2 += kh_p[i] * kh_p[i];
-            const float inv_kn = 1.0f / std::sqrt(kn2 + hp_.rms_eps);
-            for (uint32_t i = 0; i < dk; ++i) k_hat[i] = kh_p[i] * inv_kn;
+            for (uint32_t i = 0; i < c->dk; ++i) kn2 += kh_p[i] * kh_p[i];
+            const float inv_kn = 1.0f / std::sqrt(kn2 + c->self->hp_.rms_eps);
+            for (uint32_t i = 0; i < c->dk; ++i) k_hat[i] = kh_p[i] * inv_kn;
 
-            if (l2_norm_q) {
+            if (c->l2_norm_q) {
                 float qn2 = 0.0f;
-                for (uint32_t i = 0; i < dk; ++i) qn2 += qh[i] * qh[i];
-                const float sc = inv_sq / std::sqrt(qn2 + hp_.rms_eps);
-                for (uint32_t i = 0; i < dk; ++i) q_hat[i] = qh[i] * sc;
+                for (uint32_t i = 0; i < c->dk; ++i) qn2 += qh[i] * qh[i];
+                const float sc = c->inv_sq / std::sqrt(qn2 + c->self->hp_.rms_eps);
+                for (uint32_t i = 0; i < c->dk; ++i) q_hat[i] = qh[i] * sc;
             } else {
-                std::memcpy(q_hat, qh, dk * sizeof(float));
+                std::memcpy(q_hat, qh, c->dk * sizeof(float));
             }
 
-            std::memset(v_pred, 0, dv * sizeof(float));
-            for (uint32_t r = 0; r < dk; ++r) {
-                const float kr = k_hat[r];
-                float* sr      = S + static_cast<size_t>(r) * dv;
-                for (uint32_t c = 0; c < dv; ++c) {
-                    sr[c] *= alpha;
-                    v_pred[c] += sr[c] * kr;
+            std::memset(v_pred, 0, c->dv * sizeof(float));
+            std::memset(oh, 0, c->dv * sizeof(float));
+#if defined(__x86_64__) || defined(_M_X64)
+            if (c->use_avx2) {
+                gdn_decay_pred_avx2(S, v_pred, k_hat, alpha, c->dk, c->dv);
+                gdn_delta_query_avx2(S, vh_p, v_pred, k_hat, q_hat, oh, beta, c->dk, c->dv);
+            } else
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            {
+                gdn_decay_pred_neon(S, v_pred, k_hat, alpha, c->dk, c->dv);
+                gdn_delta_query_neon(S, vh_p, v_pred, k_hat, q_hat, oh, beta, c->dk, c->dv);
+            }
+            if (false)
+#endif
+            {
+                for (uint32_t r = 0; r < c->dk; ++r) {
+                    const float kr = k_hat[r];
+                    float* sr      = S + static_cast<size_t>(r) * c->dv;
+                    for (uint32_t col = 0; col < c->dv; ++col) {
+                        sr[col] *= alpha;
+                        v_pred[col] += sr[col] * kr;
+                    }
+                }
+                for (uint32_t r = 0; r < c->dk; ++r) {
+                    const float b_kr = beta * k_hat[r];
+                    const float qr   = q_hat[r];
+                    float* sr        = S + static_cast<size_t>(r) * c->dv;
+                    for (uint32_t col = 0; col < c->dv; ++col) {
+                        sr[col] += b_kr * (vh_p[col] - v_pred[col]);
+                        oh[col] += sr[col] * qr;
+                    }
                 }
             }
 
-            std::memset(oh, 0, dv * sizeof(float));
-            for (uint32_t r = 0; r < dk; ++r) {
-                const float b_kr = beta * k_hat[r];
-                const float qr   = q_hat[r];
-                float* sr        = S + static_cast<size_t>(r) * dv;
-                for (uint32_t c = 0; c < dv; ++c) {
-                    sr[c] += b_kr * (vh_p[c] - v_pred[c]);
-                    oh[c] += sr[c] * qr;
-                }
-            }
-
-            if (ssm_norm_f32) {
+            if (c->ssm_norm_f32) {
                 float ss = 0.0f;
-                for (uint32_t c = 0; c < dv; ++c) ss += oh[c] * oh[c];
-                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(dv) + hp_.rms_eps);
-                for (uint32_t c = 0; c < dv; ++c) oh[c] = oh[c] * inv_rms * ssm_norm_f32[c];
+                for (uint32_t col = 0; col < c->dv; ++col) ss += oh[col] * oh[col];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(c->dv) + c->self->hp_.rms_eps);
+                for (uint32_t col = 0; col < c->dv; ++col) oh[col] = oh[col] * inv_rms * c->ssm_norm_f32[col];
             }
-            if (z_gate) {
-                const float* zh = z_gate + static_cast<size_t>(vh) * dv;
-                for (uint32_t c = 0; c < dv; ++c) {
-                    const float z = zh[c];
-                    oh[c] *= z / (1.0f + std::exp(-z));
+            if (c->z_gate) {
+                const float* zh = c->z_gate + static_cast<size_t>(vh) * c->dv;
+                for (uint32_t col = 0; col < c->dv; ++col) {
+                    const float z = zh[col];
+                    oh[col] *= z / (1.0f + std::exp(-z));
                 }
             }
+        };
+
+        if (pool && nv > 1) {
+            pool->parallel_for_tiles(nv, run_vhead, &ctx);
+        } else {
+            for (uint32_t vh = 0; vh < nv; ++vh) run_vhead(vh, 0, &ctx);
         }
         return;
     }
@@ -519,78 +688,123 @@ void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const flo
     const uint32_t gqa = hp_.n_heads / hp_.n_kv_heads;
     const float inv_sq = l2_norm_q ? (1.0f / std::sqrt(static_cast<float>(kd))) : 1.0f;
 
-    float k_hat[kMaxHeadDim];
-    float v_pred[kMaxHeadDim];
-    float q_hat[kMaxHeadDim];
+    struct GdnKhCtx {
+        KvCache*     self;
+        size_t       gslot;
+        uint32_t     kd, vd, gqa;
+        float        inv_sq;
+        const float* q_heads;
+        const float* k_heads;
+        const float* v_heads;
+        const float* alpha_per_head;
+        const float* beta_per_head;
+        float        default_decay;
+        const float* z_gate;
+        const float* ssm_norm_f32;
+        bool         l2_norm_q;
+        float*       attn_out;
+#if defined(__x86_64__) || defined(_M_X64)
+        bool         use_avx2;
+#endif
+    } kctx{this, gslot, kd, vd, gqa, inv_sq, q_heads, k_heads, v_heads,
+           alpha_per_head, beta_per_head, default_decay, z_gate, ssm_norm_f32,
+           l2_norm_q, attn_out
+#if defined(__x86_64__) || defined(_M_X64)
+           , use_avx2
+#endif
+    };
 
-    for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
-        float* S       = gdn_state_ + (gslot * hp_.n_kv_heads + kh) * kd * vd;
-        const float* k = k_heads + static_cast<size_t>(kh) * kd;
-        const float* v = v_heads + static_cast<size_t>(kh) * vd;
+    auto run_khead = [](uint32_t kh, uint32_t /*tid*/, void* raw) noexcept {
+        auto* c = static_cast<GdnKhCtx*>(raw);
+        float k_hat[kMaxHeadDim];
+        float v_pred[kMaxHeadDim];
+        float q_hat[kMaxHeadDim];
 
-        const float alpha = alpha_per_head ? alpha_per_head[kh] : default_decay;
-        const float beta  = beta_per_head  ? beta_per_head[kh]  : 1.0f;
+        float* S       = c->self->gdn_state_ + (c->gslot * c->self->hp_.n_kv_heads + kh) * c->kd * c->vd;
+        const float* k = c->k_heads + static_cast<size_t>(kh) * c->kd;
+        const float* v = c->v_heads + static_cast<size_t>(kh) * c->vd;
+
+        const float alpha = c->alpha_per_head ? c->alpha_per_head[kh] : c->default_decay;
+        const float beta  = c->beta_per_head  ? c->beta_per_head[kh]  : 1.0f;
 
         float kn2 = 0.0f;
-        for (uint32_t i = 0; i < kd; ++i) kn2 += k[i] * k[i];
+        for (uint32_t i = 0; i < c->kd; ++i) kn2 += k[i] * k[i];
         const float inv_kn = 1.0f / std::sqrt(kn2 + 1e-6f);
-        for (uint32_t i = 0; i < kd; ++i) k_hat[i] = k[i] * inv_kn;
+        for (uint32_t i = 0; i < c->kd; ++i) k_hat[i] = k[i] * inv_kn;
 
-        std::memset(v_pred, 0, vd * sizeof(float));
-        for (uint32_t r = 0; r < kd; ++r) {
-            const float kr = k_hat[r];
-            float* sr      = S + static_cast<size_t>(r) * vd;
-            for (uint32_t c = 0; c < vd; ++c) {
-                sr[c] *= alpha;
-                v_pred[c] += sr[c] * kr;
+        std::memset(v_pred, 0, c->vd * sizeof(float));
+#if defined(__x86_64__) || defined(_M_X64)
+        if (c->use_avx2) {
+            gdn_decay_pred_avx2(S, v_pred, k_hat, alpha, c->kd, c->vd);
+        } else
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        {
+            gdn_decay_pred_neon(S, v_pred, k_hat, alpha, c->kd, c->vd);
+        }
+        if (false)
+#endif
+        {
+            for (uint32_t r = 0; r < c->kd; ++r) {
+                const float kr = k_hat[r];
+                float* sr      = S + static_cast<size_t>(r) * c->vd;
+                for (uint32_t col = 0; col < c->vd; ++col) {
+                    sr[col] *= alpha;
+                    v_pred[col] += sr[col] * kr;
+                }
             }
         }
 
-        for (uint32_t r = 0; r < kd; ++r) {
+        for (uint32_t r = 0; r < c->kd; ++r) {
             const float b_kr = beta * k_hat[r];
-            float* sr        = S + static_cast<size_t>(r) * vd;
-            for (uint32_t c = 0; c < vd; ++c) {
-                sr[c] += b_kr * (v[c] - v_pred[c]);
+            float* sr        = S + static_cast<size_t>(r) * c->vd;
+            for (uint32_t col = 0; col < c->vd; ++col) {
+                sr[col] += b_kr * (v[col] - v_pred[col]);
             }
         }
 
-        for (uint32_t g = 0; g < gqa; ++g) {
-            const uint32_t h  = kh * gqa + g;
-            const float*   qh = q_heads + static_cast<size_t>(h) * kd;
-            float*         oh = attn_out + static_cast<size_t>(h) * vd;
+        for (uint32_t g = 0; g < c->gqa; ++g) {
+            const uint32_t h  = kh * c->gqa + g;
+            const float*   qh = c->q_heads + static_cast<size_t>(h) * c->kd;
+            float*         oh = c->attn_out + static_cast<size_t>(h) * c->vd;
 
-            if (l2_norm_q) {
+            if (c->l2_norm_q) {
                 float qn2 = 0.0f;
-                for (uint32_t i = 0; i < kd; ++i) qn2 += qh[i] * qh[i];
-                const float sc = inv_sq / std::sqrt(qn2 + 1e-6f);
-                for (uint32_t i = 0; i < kd; ++i) q_hat[i] = qh[i] * sc;
+                for (uint32_t i = 0; i < c->kd; ++i) qn2 += qh[i] * qh[i];
+                const float sc = c->inv_sq / std::sqrt(qn2 + 1e-6f);
+                for (uint32_t i = 0; i < c->kd; ++i) q_hat[i] = qh[i] * sc;
             } else {
-                std::memcpy(q_hat, qh, kd * sizeof(float));
+                std::memcpy(q_hat, qh, c->kd * sizeof(float));
             }
 
-            std::memset(oh, 0, vd * sizeof(float));
-            for (uint32_t r = 0; r < kd; ++r) {
+            std::memset(oh, 0, c->vd * sizeof(float));
+            for (uint32_t r = 0; r < c->kd; ++r) {
                 const float qr  = q_hat[r];
-                const float* sr = S + static_cast<size_t>(r) * vd;
-                for (uint32_t c = 0; c < vd; ++c) {
-                    oh[c] += sr[c] * qr;
+                const float* sr = S + static_cast<size_t>(r) * c->vd;
+                for (uint32_t col = 0; col < c->vd; ++col) {
+                    oh[col] += sr[col] * qr;
                 }
             }
 
-            if (ssm_norm_f32) {
+            if (c->ssm_norm_f32) {
                 float ss = 0.0f;
-                for (uint32_t c = 0; c < vd; ++c) ss += oh[c] * oh[c];
-                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(vd) + hp_.rms_eps);
-                for (uint32_t c = 0; c < vd; ++c) oh[c] = oh[c] * inv_rms * ssm_norm_f32[c];
+                for (uint32_t col = 0; col < c->vd; ++col) ss += oh[col] * oh[col];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(c->vd) + c->self->hp_.rms_eps);
+                for (uint32_t col = 0; col < c->vd; ++col) oh[col] = oh[col] * inv_rms * c->ssm_norm_f32[col];
             }
-            if (z_gate) {
-                const float* zh = z_gate + static_cast<size_t>(h) * vd;
-                for (uint32_t c = 0; c < vd; ++c) {
-                    const float z = zh[c];
-                    oh[c] *= z / (1.0f + std::exp(-z));
+            if (c->z_gate) {
+                const float* zh = c->z_gate + static_cast<size_t>(h) * c->vd;
+                for (uint32_t col = 0; col < c->vd; ++col) {
+                    const float z = zh[col];
+                    oh[col] *= z / (1.0f + std::exp(-z));
                 }
             }
         }
+    };
+
+    if (pool && hp_.n_kv_heads > 1) {
+        pool->parallel_for_tiles(hp_.n_kv_heads, run_khead, &kctx);
+    } else {
+        for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) run_khead(kh, 0, &kctx);
     }
 }
 

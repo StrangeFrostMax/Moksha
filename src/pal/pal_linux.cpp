@@ -120,6 +120,32 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
     return true;
 }
 
+bool file_enable_mmap(FileHandle* fh) {
+    if (!fh || fh->os_fd < 0 || fh->file_size == 0) return false;
+    if (fh->mapped_base) return true;
+    void* base = ::mmap(nullptr, static_cast<size_t>(fh->file_size), PROT_READ, MAP_SHARED,
+                        static_cast<int>(fh->os_fd), 0);
+    if (base == MAP_FAILED) return false;
+    fh->mapped_base = base;
+    return true;
+}
+
+void file_drop_cache(const FileHandle* fh, uint64_t offset, size_t len) {
+    if (!fh || fh->os_fd < 0 || len == 0 || fh->mapped_base != nullptr) return;
+#if defined(POSIX_FADV_DONTNEED) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+    const uint64_t page_off = offset & ~uint64_t(kSectorSize - 1);
+    const uint64_t end_off  = offset + len;
+    if (end_off <= page_off) return;
+    const size_t page_len = static_cast<size_t>((end_off - page_off) & ~uint64_t(kSectorSize - 1));
+    if (page_len > 0) {
+        (void)posix_fadvise(static_cast<int>(fh->os_fd), static_cast<off_t>(page_off),
+                            static_cast<off_t>(page_len), POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)offset;
+#endif
+}
+
 void file_close(FileHandle* fh) {
     if (!fh) return;
     if (fh->mapped_base && fh->file_size > 0) {
@@ -539,7 +565,20 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
             const uint32_t wait_nr = min_complete - reaped;
             int ret = static_cast<int>(
                 syscall(__NR_io_uring_enter, q->ring_fd, 0, wait_nr, IORING_ENTER_GETEVENTS, nullptr, 0));
-            if (ret < 0 && errno != EINTR) break;
+            if (ret < 0 && errno != EINTR) {
+                q->io_error.store(true, std::memory_order_relaxed);
+                // Rescue any orphaned in-flight SQEs via synchronous fallback so callers never spin forever
+                for (uint32_t slot = 0; slot < AsyncIoQueue::kMaxUringSlots && reaped < max_tags; ++slot) {
+                    if (!q->uring_busy[slot]) continue;
+                    const IoReadReq req = q->uring_reqs[slot];
+                    q->uring_busy[slot] = false;
+                    (void)file_pread_sync(q->fh, req.dst, req.len, req.offset, false);
+                    if (out_tags) out_tags[reaped] = req.user_tag;
+                    reaped++;
+                    if (q->in_flight > 0) q->in_flight--;
+                }
+                break;
+            }
         }
         return reaped;
     }
@@ -565,8 +604,12 @@ void io_queue_WaitAll(AsyncIoQueue* q) {
     if (!q) return;
     uint64_t tags[32];
     while (q->in_flight > 0) {
-        (void)io_queue_reap(q, 1, tags, 32);
+        if (io_queue_reap(q, 1, tags, 32) == 0) break;
     }
+}
+
+uint32_t io_queue_in_flight(const AsyncIoQueue* q) {
+    return q ? q->in_flight : 0u;
 }
 
 bool io_queue_uses_kernel_ring(const AsyncIoQueue* q) {

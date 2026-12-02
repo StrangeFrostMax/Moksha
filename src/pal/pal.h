@@ -33,6 +33,8 @@ struct FileHandle {
 };
 
 bool     file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandle* out_fh);
+bool     file_enable_mmap(FileHandle* fh);
+void     file_drop_cache(const FileHandle* fh, uint64_t offset, size_t len);
 void     file_close(FileHandle* fh);
 bool     file_pread_sync(const FileHandle* fh, void* dst, size_t len, uint64_t offset, bool use_direct);
 
@@ -54,6 +56,7 @@ bool          io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n
 uint32_t      io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tags, uint32_t max_tags);
 // Drain all in-flight operations
 void          io_queue_WaitAll(AsyncIoQueue* q);
+uint32_t      io_queue_in_flight(const AsyncIoQueue* q);
 bool          io_queue_uses_kernel_ring(const AsyncIoQueue* q);
 bool          io_queue_consume_error(AsyncIoQueue* q);
 

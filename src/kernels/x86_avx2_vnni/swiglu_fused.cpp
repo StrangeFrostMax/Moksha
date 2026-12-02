@@ -126,6 +126,8 @@ MOKSHA_TARGET_AVX2 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_
             kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
                          g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
             avx2_act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
+        } else if (act == ActKind::GELU) {
+            avx2_act_fused(ActKind::GELU, u_tile, nullptr, hidden_out + r, chunk, kt.swiglu_limit);
         } else {
             avx2_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }

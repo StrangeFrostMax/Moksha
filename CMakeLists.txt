@@ -132,6 +132,7 @@ foreach(t
     test_gateE_prism_qwen35
     test_kv_mrr
     test_gateF_hardening
+    test_gateG_dense_streaming
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

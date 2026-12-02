@@ -68,6 +68,11 @@ public:
 
     void release_layer_leases(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
+    // INV-2 Zero-I/O Drafter Peek: returns true ONLY if expert is already resident & unpacked in RAM!
+    // Never issues disk I/O, never evicts, and never mutates freq_count or last_touch!
+    bool try_peek_resident_expert(uint32_t layer, uint32_t expert_id,
+                                  ExpertPtrs* out_ptrs) const noexcept;
+
     uint64_t trim_memory(uint64_t target_free_bytes) noexcept;
 
 private:

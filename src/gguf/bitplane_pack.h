@@ -13,18 +13,21 @@ namespace moksha {
 //   Plane 0 (Scales + Top 2 MSB bits) -> ~53% bytes for emergency cold-miss turbo
 //   Plane 1 (Refinement 2 LSB bits)   -> ~47% bytes for exact 4-bit upgrade
 // ============================================================================
+static constexpr uint32_t kBpFlagTwoPlane = 1u; // bit 0: 2-plane MSB+LSB split active on >= 1 entry
+static constexpr uint32_t kBpFlagDenseFfn = 2u; // bit 1: Dense FFN sidecar (1 coalesced FFN record/layer)
+
 #pragma pack(push, 1)
 struct BitplaneFileHeader {
     char     magic[8];        // "MOKSHABP"
-    uint32_t version;         // 2 (per-entry mixed-quant & Q4_0 + Q4_K 2-plane support)
-    uint32_t flags;           // bit 0: 1 = two-plane split active on >= 1 expert
+    uint32_t version;         // 2 (per-entry mixed-quant & Q4_0 + Q4_K 2-plane support; MoE + Dense)
+    uint32_t flags;           // kBpFlagTwoPlane | kBpFlagDenseFfn
     uint64_t model_hash;
     uint64_t quant_hash;
-    uint32_t n_layers;        // hp.n_layers + hp.nextn_predict_layers
-    uint32_t n_experts;
-    uint64_t slot_bytes;      // Max 4096B-aligned full expert byte footprint across all entries
+    uint32_t n_layers;        // hp.n_layers + hp.nextn_predict_layers (MoE) or hp.n_layers (Dense)
+    uint32_t n_experts;       // hp.n_experts (MoE) or 1 (Dense FFN)
+    uint64_t slot_bytes;      // Max 4096B-aligned full entry byte footprint across all entries
     uint64_t plane0_bytes;    // Max 4096B-aligned Plane 0 byte footprint across all entries
-    uint64_t data_offset;     // 4096B-aligned start of expert records
+    uint64_t data_offset;     // 4096B-aligned start of records
 };
 
 struct BitplaneEntryDesc {
@@ -38,9 +41,13 @@ struct BitplaneEntryDesc {
 };
 #pragma pack(pop)
 
-// Transcode a GGUF MoE model into a 4096B-aligned contiguous/bitplane .moksha.bp file
+// Transcode a GGUF MoE or Dense model into a 4096B-aligned contiguous/bitplane .moksha.bp file
 bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool split_two_planes,
                             bool* out_any_two_plane = nullptr) noexcept;
+
+// Split Q4_0 / Q4_K blocks into Plane0 (scales + 2-bit MSBs) and Plane1 (2-bit LSBs)
+void split_q4_0_to_bitplanes(const block_q4_0* src, size_t n_blocks, uint8_t* p0, uint8_t* p1) noexcept;
+void split_q4_K_to_bitplanes(const block_q4_K* src, size_t n_blocks, uint8_t* p0, uint8_t* p1) noexcept;
 
 // Reconstruct Q4_0 blocks from Plane0 (+ optional Plane1; if plane1 == nullptr, reconstructs 2-bit MSB!)
 void reconstruct_q4_0_from_bitplanes(const uint8_t* plane0, const uint8_t* plane1,
