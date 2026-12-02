@@ -14,6 +14,7 @@
 
 #include "src/core/arena.h"
 #include "src/kernels/dispatch.h"
+#include "src/moe/expert_index.h"
 #include "src/moe/expert_policy.h"
 
 #include <cstring>

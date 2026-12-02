@@ -10,6 +10,15 @@
 
 namespace moksha {
 
+// Forward declarations. Two rules, both learned from CI failures:
+//   1. the class-key MUST match the definition exactly -- clang diagnoses a
+//      mismatch (-Wmismatched-tags) as an error under -Werror on Android NDK;
+//   2. they MUST live inside `namespace moksha`, or every method below silently
+//      refers to ::ExpertPolicy and fails to match its definition.
+struct ExpertEntry;   // struct in src/moe/expert_index.h
+class  ExpertPolicy;  // class  in src/moe/expert_policy.h
+class  StaticArena;   // class  in src/core/arena.h
+
 // ============================================================================
 // ============================================================================
 //   GPU HALF OF ACTIVATION-AWARE EXPERT BALANCING
@@ -151,7 +160,7 @@ public:
     // budget and refuses (returns false, leaves the feature off) when the arena
     // cannot hold it. Never partially enables:
     bool init(const ModelHParams& hp, const VulkanExpertConfig& cfg, VulkanUmaContext* vk,
-              class StaticArena& arena) noexcept;
+              StaticArena& arena) noexcept;
     void shutdown() noexcept;
 
     bool enabled() const noexcept { return enabled_; }
@@ -171,7 +180,7 @@ public:
     // Re-rank the per-layer hot set from the policy's activation heat and
     // dequantize any newly promoted experts into their mirrors. Called on the
     // refresh cadence; safe to call at any time (no-op when disabled).
-    void refresh_hot_set(const class ExpertPolicy& policy, uint32_t tick) noexcept;
+    void refresh_hot_set(const ExpertPolicy& policy, uint32_t tick) noexcept;
 
     // Is (layer, expert) currently mirrored, i.e. eligible for the device path?
     const ExpertMirror* find_mirror(uint32_t layer, uint32_t expert_id) const noexcept;
@@ -213,7 +222,7 @@ public:
 
 private:
     bool dequantize_expert_into_mirror(uint32_t layer, uint32_t expert_id,
-                                       const class ExpertEntry& ent, const void* gguf_base,
+                                       const ExpertEntry& ent, const void* gguf_base,
                                        ExpertMirror& out) noexcept;
 
     VulkanExpertConfig   cfg_{};
