@@ -11,8 +11,13 @@
 // ============================================================================
 #include "include/moksha.h"
 #include "src/server/chat_template.h"
-#include "src/server/http.h"
 #include "src/server/json.h"
+
+// The HTTP server + socket client only exist on POSIX (Linux / Android). Every other
+// platform compiles this file as a no-op so the gate matrix stays uniform.
+#if !defined(_WIN32)
+
+#include "src/server/http.h"
 #include "src/server/openai_server.h"
 #include "src/pal/pal.h"
 #include "src/vm/engine.h"
@@ -23,13 +28,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <chrono>
+#include <pthread.h>
+
 #include <csignal>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
-#include <thread>
 #include <vector>
 
 #define CHECK(cond, msg)                                                                           \
@@ -165,6 +171,7 @@ std::string json_field(const std::string& body, const char* key) {
 }
 
 } // namespace
+#endif // !_WIN32
 
 int main() {
 #if defined(_WIN32)
@@ -411,7 +418,17 @@ int main() {
         const uint16_t port = server.port();
         CHECK(port != 0, "ephemeral port must resolve");
 
-        std::thread th([&] { server.serve_loop(); });
+        // A plain pthread keeps this free of <thread>'s exception machinery, which matters
+        // when the engine and the test are compiled under -fno-exceptions.
+        struct LoopArg {
+            moksha::server::OpenAIServer* server;
+        } larg{&server};
+        auto loop_trampoline = [](void* raw) -> void* {
+            static_cast<LoopArg*>(raw)->server->serve_loop();
+            return nullptr;
+        };
+        pthread_t th{};
+        CHECK(pthread_create(&th, nullptr, loop_trampoline, &larg) == 0, "serve thread");
 
         // ---- health (no auth) ------------------------------------------------
         ClientResponse r = http_call(port, "GET", "/health", nullptr, nullptr);
@@ -572,7 +589,7 @@ int main() {
         }
 
         server.request_stop();
-        th.join();
+        (void)pthread_join(th, nullptr);
         std::printf("  [I5] all routes live: /health /v1/models /v1/models/{id} /v1/completions "
                     "/v1/chat/completions (401/404/400/501/204 verified)\n");
         std::printf("  [I6] SSE: chunked framing, JSON-only payloads, [DONE] terminator\n");
