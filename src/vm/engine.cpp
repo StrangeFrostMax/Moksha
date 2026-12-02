@@ -3075,8 +3075,13 @@ const char* moksha_last_error(const moksha_context_t* ctx) {
     return g_tls_last_open_err;
 }
 
+#define MOKSHA_STR_IMPL(x) #x
+#define MOKSHA_STR(x) MOKSHA_STR_IMPL(x)
+
 const char* moksha_version_string(void) {
-    return "1.2.0";
+    return MOKSHA_STR(MOKSHA_VERSION_MAJOR) "."
+           MOKSHA_STR(MOKSHA_VERSION_MINOR) "."
+           MOKSHA_STR(MOKSHA_VERSION_PATCH);
 }
 
 } // extern "C"

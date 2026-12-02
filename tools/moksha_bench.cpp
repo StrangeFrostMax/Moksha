@@ -1,8 +1,10 @@
 #include "include/moksha.h"
 #include "src/core/topology.h"
+#include "src/gguf/bitplane_pack.h"
 #include "src/kernels/dispatch.h"
 #include "src/kv/kv_cache.h"
 #include "src/pal/pal.h"
+#include "src/vm/engine.h"
 #include "tests/synthetic_gguf.h"
 
 #include <cmath>
@@ -428,6 +430,135 @@ int run_eval_matrix() {
                             r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), max_c / 1024);
             }
         }
+
+        // Qwen 3.5-27B / Gemma 3-27B Dense Q4_K_M: 64L, d=5120, n_ff=17408, GQA 40/8, d_head=128
+        moksha::ModelHParams hp27{};
+        hp27.n_layers   = 64;
+        hp27.d_model    = 5120;
+        hp27.n_heads    = 40;
+        hp27.n_kv_heads = 8;
+        hp27.head_dim   = 128;
+        hp27.n_ff       = 17408;
+        const double fixed_27b_gib = 3.80;
+        const double ffn_27b_gib   = 11.50;
+        const double slot_27b_gib  = 2.0 * (ffn_27b_gib / 64.0);
+
+        std::printf("\n  [4] 27B Dense Q4_K_M (64L, GQA 8x128, Total = 15.30 GiB: 3.80 GiB Trunk + 11.50 GiB FFN):\n");
+        std::printf("      %-26s | %9s | %9s | %9s | %9s | %14s\n",
+                    "Configuration", "ctx=4K", "ctx=32K", "ctx=64K", "ctx=128K", "Max Ctx in 12GB");
+        std::printf("      ---------------------------+-----------+-----------+-----------+-----------+----------------\n");
+        const PRow rows27[] = {
+            {"Regular + FP16 KV",          fixed_27b_gib + ffn_27b_gib,                           MOKSHA_KV_FP16},
+            {"Ping-Pong (25% Pin) + FP16", fixed_27b_gib + 0.25 * ffn_27b_gib + slot_27b_gib,     MOKSHA_KV_FP16},
+            {"Ping-Pong (25% Pin) + ROTO4",fixed_27b_gib + 0.25 * ffn_27b_gib + slot_27b_gib,     MOKSHA_KV_ROTO4},
+            {"Ping-Pong (25% Pin) + TURBO4",fixed_27b_gib + 0.25 * ffn_27b_gib + slot_27b_gib,    MOKSHA_KV_TURBO4},
+            {"Ping-Pong ( 0% Pin) + TURBO4",fixed_27b_gib + slot_27b_gib,                         MOKSHA_KV_TURBO4},
+        };
+        for (const auto& r : rows27) {
+            auto tot_gib = [&](uint32_t c) {
+                const double kv_g = double(moksha::KvCache::estimate_arena_bytes(hp27, c, r.kv)) / double(1ULL << 30);
+                return r.w_gib + kv_g + 0.25;
+            };
+            uint32_t max_c = 0;
+            for (uint32_t c = 1024; c <= 524288; c *= 2) {
+                if (tot_gib(c) <= 12.0) max_c = c;
+            }
+            if (max_c == 0) {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %14s\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), "OOM (>12 GB)");
+            } else {
+                std::printf("      %-26s | %7.2f G | %7.2f G | %7.2f G | %7.2f G | %9uK tok\n",
+                            r.name, tot_gib(4096), tot_gib(32768), tot_gib(65536), tot_gib(131072), max_c / 1024);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Live v3.1 Dense .moksha.bp Sidecar & RAM-Spine Self-Speculative Gate
+    // ------------------------------------------------------------------------
+    std::printf("\n--- [D] LIVE v3.1 DENSE .moksha.bp SIDECAR & RAM-SPINE SELF-SPECULATIVE SCORECARD ---\n");
+    {
+        const std::string dense_bp_path = moksha::test::temp_file_path("moksha_eval_dense.moksha.bp");
+        bool any_two = false;
+        if (moksha::build_bitplane_sidecar(dense_path.c_str(), dense_bp_path.c_str(), true, &any_two) && any_two) {
+            auto eval_bp = [&](float tail_thresh, std::vector<float>& out_lgt, moksha_stats_t& out_st) {
+                moksha_config_t cfg{};
+                moksha_default_config(&cfg);
+                cfg.io_regime               = MOKSHA_IO_PAGED_ASYNC;
+                cfg.expert_slot_fraction    = 0.25f;
+                cfg.kv_mode                 = MOKSHA_KV_FP16;
+                cfg.max_seq_len             = 1024;
+                cfg.enable_speculative      = false;
+                cfg.bitplane_sidecar_path   = dense_bp_path.c_str();
+                cfg.bitplane_tail_threshold = tail_thresh;
+
+                moksha_context_t* ctx = nullptr;
+                if (moksha_open(dense_path.c_str(), &cfg, &ctx) != MOKSHA_OK) return false;
+                out_lgt.resize(moksha_vocab_size(ctx));
+                (void)moksha_prefill(ctx, prompt, 16, out_lgt.data());
+                for (int s = 0; s < 8; ++s) {
+                    (void)moksha_decode_step(ctx, 25 + s * 7, out_lgt.data());
+                }
+                moksha_get_stats(ctx, &out_st);
+                moksha_close(ctx);
+                return true;
+            };
+
+            std::vector<float> lgt_full, lgt_p0;
+            moksha_stats_t st_full{}, st_p0{};
+            if (eval_bp(0.0f, lgt_full, st_full) && eval_bp(1.0f, lgt_p0, st_p0)) {
+                const double io_pct = 100.0 * double(st_p0.cold_bytes_read) /
+                                      double(st_full.cold_bytes_read ? st_full.cold_bytes_read : 1);
+                std::printf("  * Dense .moksha.bp Full (P0+P1) : ColdRead=%6.2f MB | MaxErr vs Resident = %.2e | Cos = %.6f\n",
+                            double(st_full.cold_bytes_read) / (1024.0 * 1024.0),
+                            max_abs_diff(lgt_full, dense_ref_fp16),
+                            cosine_sim(lgt_full, dense_ref_fp16));
+                std::printf("  * Dense .moksha.bp Plane-0 MSB  : ColdRead=%6.2f MB (%.1f%% I/O) | P0 Reads=%llu | Cos = %.6f\n",
+                            double(st_p0.cold_bytes_read) / (1024.0 * 1024.0), io_pct,
+                            static_cast<unsigned long long>(st_p0.bitplane_plane0_reads),
+                            cosine_sim(lgt_p0, dense_ref_fp16));
+            }
+
+            moksha_config_t scfg{};
+            moksha_default_config(&scfg);
+            scfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+            scfg.expert_slot_fraction = 0.25f;
+            scfg.kv_mode              = MOKSHA_KV_TURBO4;
+            scfg.max_seq_len          = 1024;
+            scfg.enable_speculative   = true;
+            scfg.max_draft_tokens     = 3;
+
+            moksha::MokshaEngine eng;
+            if (eng.open(dense_path.c_str(), &scfg) == MOKSHA_OK) {
+                moksha_sample_params_t sp{};
+                moksha_default_sample_params(&sp);
+                sp.temperature = 0.0f;
+                std::vector<float> slgt(eng.vocab_size());
+                (void)eng.prefill(prompt, 16, slgt.data());
+                int32_t cur = eng.sample(slgt.data(), &sp, nullptr, 0);
+                (void)eng.decode_step(cur, slgt.data());
+                cur = eng.sample(slgt.data(), &sp, nullptr, 0);
+
+                moksha_stats_t b0{}, b1{};
+                eng.get_stats(&b0);
+                int32_t drafts[8]{};
+                const uint32_t nd = eng.preview_draft_tokens(cur, 3, drafts);
+                eng.get_stats(&b1);
+                const uint64_t cold_draft = b1.cold_bytes_read - b0.cold_bytes_read;
+
+                int32_t emitted[8]{};
+                const int32_t n_acc = eng.decode_speculative(cur, &sp, emitted, 8);
+                moksha_stats_t b2{};
+                eng.get_stats(&b2);
+                eng.close();
+
+                std::printf("  * RAM-Spine Drafter (INV-2 K=%u) : Draft ColdRead = %llu B | Batched Verify Misses = %llu (for %u verify toks, %d emitted)\n",
+                            nd, static_cast<unsigned long long>(cold_draft),
+                            static_cast<unsigned long long>(b2.physical_slot_misses - b1.physical_slot_misses),
+                            nd + 1u, n_acc);
+            }
+        }
+        (void)std::remove(dense_bp_path.c_str());
     }
 
     (void)std::remove(dense_path.c_str());

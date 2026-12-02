@@ -1,56 +1,184 @@
-# Moksha
+# Moksha (`v1.3.0`)
 
-**Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and dense/hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python** and **zero third-party runtime dependencies**.
+**Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, **zero post-init heap allocations**, and **strictly zero `AVX-512` / `AMX` instructions**.
+
+---
 
 ## Target Hardware Baseline
 
-- **Laptop x86-64 Floor:** Intel Core Ultra 5 **235U** (Arrow Lake-U) and **135H** (Meteor Lake-H) — `AVX2`, `FMA3`, `F16C`, `BMI2`, and **256-bit VEX `AVX-VNNI` (`VPDPBUSD`)** with runtime CPUID fallback to pure `AVX2 + FMA3` (**strictly zero `AVX-512` and zero `AMX` assumptions**).
-- **Mobile ARM64 Floor:** `ARMv8.2-A` / `ARMv9` (`NEON`, `DotProd`, `I8MM`) + Android NDK / `mzCache` memory-pressure elasticity.
-- **Zero-Copy UMA iGPU Path:** Dynamic runtime Vulkan 1.3 loader (`VK_EXT_external_memory_host`, zero build-time SDK dependency) + pre-assembled SPIR-V 1.3 subgroup compute shader (`vk_spirv_gemm.h`, zero `glslang`/`shaderc` dependency) + COPE crossover scheduler.
+- **Laptop x86-64 Floor:** Intel Core Ultra 5 **235U** (Arrow Lake-U) and **135H** (Meteor Lake-H) — `AVX2`, `FMA3`, `F16C`, `BMI2`, and **256-bit VEX `AVX-VNNI` (`VPDPBUSD`)** with runtime CPUID fallback to pure `AVX2 + FMA3` (**0 `zmm` / `AVX-512` / `AMX` instructions verified via `objdump` CI gate**).
+- **Mobile ARM64 Floor:** `ARMv8.2-A` / `ARMv9` (`NEON`, `DotProd` `SDOT`/`UDOT`, `I8MM` `SMMLA`/`USMMLA`) + Android NDK Bionic (`arm64-v8a`) + `mzCache` memory-pressure elasticity (`moksha_trim_memory`).
+- **Zero-Copy UMA iGPU Co-Processor:** Dynamic runtime Vulkan 1.3 loader (`VK_EXT_external_memory_host`, zero build-time Vulkan SDK dependency) + pre-assembled SPIR-V 1.3 subgroup compute shader (`vk_spirv_gemm.h`, zero `glslang`/`shaderc` dependency) + empirical `COPE` CPU-vs-iGPU crossover scheduler.
 
-## Core Subsystems Implemented
+---
 
-1. **Static `4096B`-Aligned Virtual Arena (`src/core/arena.*`):** Single upfront reservation; `arena.freeze()` at the end of `moksha_open()` guarantees **zero heap allocations on the inference hot path**.
-2. **Asymmetric Hybrid Thread Pool (`src/core/topology.*`, `src/core/threadpool.*`):** P/E/LP-E core discovery, physical-core pinning (SMT excluded), spin-then-futex barrier, and lock-free atomic `fetch_add` micro-tile dispenser.
-3. **Cross-Platform OS PAL (`src/pal/`):** Linux (`io_uring` raw syscall ring + `preadv` fallback), Windows (`IoRing` / Overlapped IOCP + `MEM_RESET`), and Android (`MADV_DONTNEED` + thermal/trim hooks).
-4. **Zero-Copy GGUF v2/v3 Parser & `.moksha.bp` Sidecar (`src/gguf/`):** Bounds-checked GGUF reader (up to `512 MiB` headers; zero `mmap` in `PAGED_ASYNC`), first-class modern MoE architecture registry (**Qwen 3.8 Flash** 3:1 `Gated DeltaNet` + `conv1d` + projected $\alpha_t, \beta_t$ + QK-norm + gated shared expert, **DeepSeek V4 / V4.1 / V3 / R1** `MLA` + Aux-Loss-Free `exp_probs_b.bias` + group-limited top-$K$ + `MTP`, **FLINT MoE** adaptive variable-$K$ + null experts, **Llama-4** `iRoPE` + sigmoid MoE, **Kimi-K2**, **GLM-4.5 / GLM-5**, **MiniMax-M1 / M2**, **GPT-OSS**, **Step-3.5-Flash**, **Dots.llm1**, **Qwen3 / Qwen3.5 MoE**, **Nemotron-H**, **Gemma 3 / 4**, **Mixtral**, **OLMoE**), and `4096B`-aligned 1-extent Plane-0 MSB / Plane-1 LSB `.moksha.bp` sidecar streaming (`--sidecar`).
-5. **Quantized SIMD Microkernels (`src/kernels/`):** Full support across all **22** quantized formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `TQ1_0`, `TQ2_0`, and PrismML Bonsai `Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`, `PTQ1_0`), PrismML Hadamard v2 online block-FWHT rotation (`hadamard_block_size`, `tied_output`, `gdn_v_grouped`), fused `quantize_q8_K` + `ArdPanelMask` exact-zero screening, native 256-bit VEX `AVX-VNNI` (`VPDPBUSD`) & ARMv8.6-A `+i8mm` (`SMMLA`/`USMMLA`) INT8 dot products, `VPSHUFB` in-register non-linear LUT decode, L1D-resident 16-row `fused_gate_up` tile, `RMSNorm`, full/partial/YaRN `RoPE` (normal & NeoX up to `head_dim=1024`), `SwiGLU` / `SwiGLU-OAI` / `ReLU²` / `GELU`, and `fp64` reference oracle.
-6. **Dual-Regime `L`+`P` MoE Engine (`src/moe/`):**
-   - **Logical Cache `L` (`INV-1`):** Pure deterministic Prefetch-Steered Routing (`PSR`) state with `SafeStart` warmup and `Fate` adjacent-layer (`l+1, l+2`) lookahead.
-   - **Physical Store `P` (`INV-2`, `INV-3`):** Auto-switches between zero-copy `RESIDENT` and `PAGED_ASYNC` (`HOT + STAGE` 1-expert-per-slot arena, LFU-with-aging, prefill vote-freeze, `QD=32` async DMA, adaptive two-phase `.moksha.bp` Plane-0 MSB cold-tail streaming + on-demand Plane-1 LSB upgrade via `--bp-tail-thresh`, and `mzCache` page discard) while preserving **0-byte logit & route diff (`Gate B`)** via canonical ascending `expert_id` reduction (`INV-7`).
-   - **Layer-Major Prefill Sweep:** Loads each active expert at most once per layer across prompt chunks.
-7. **SIMD `TurboQuant` (`turbo3`) + `Roto4` / `Roto3` Context Memory (`src/kv/`):** Multi-resolution exact-FP16 attention sinks (`kv_exact_sink_tokens`) + recent local window (`kv_exact_local_tokens`) with transparent compressed archival demotion, seeded diagonal sign-flip + orthogonal block-FWHT ($R = \frac{1}{\sqrt{c}} H S$, exact non-commuting inverse $R^{-1} = S \frac{1}{\sqrt{c}} H$), Gaussian $N(0,1)$ Lloyd-Max codebooks (`vpshufb` rotated-domain Flash-Decode), 1-bit `QJL` inner-product residual correction, SWA circular ring, Gated DeltaNet (`GDN`) linear recurrent state with speculative checkpoint/rollback, and sub-linear 64-bit POPCNT `KVFetch` sparse long-context recall (`--kv-top-m`).
+## Core Architecture & Subsystems
+
+1. **Static `4096B`-Aligned Virtual Arena (`src/core/arena.*`):** Single upfront reservation; `arena.freeze()` at the end of `moksha_open()` guarantees **zero heap allocations on the inference hot path** and enforces hard `Gate F0` RAM budgets.
+2. **Asymmetric Hybrid Thread Pool (`src/core/topology.*`, `src/core/threadpool.*`):** P/E/LP-E core discovery, physical-core pinning (SMT excluded), spin-then-futex barrier, and lock-free atomic `fetch_add` micro-tile dispenser across GEMV, GEMM, ARD panel sweeps, and Gated DeltaNet heads.
+3. **Hardened Cross-Platform OS PAL (`src/pal/`):**
+   - **Linux & Android Bionic:** Raw `io_uring` syscall ring + worker-pool `pread` fallback + `O_DIRECT` / `POSIX_FADV_DONTNEED`.
+   - **Windows x64:** Native Overlapped IOCP (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` + `FILE_FLAG_NO_BUFFERING`) + `WaitOnAddress` + `MEM_RESET`.
+   - **Strict DMA Safety:** Validates `4096B` sector alignment (`dst`, `offset`, `len`, and `offset + len <= file_size`) before direct I/O with automatic buffered tail fallback, exact `in_flight` tracking, and short/corrupt read propagation (`MOKSHA_ERR_IO`).
+4. **Bounds-Verified GGUF v2/v3 Reader & Coalesced `.moksha.bp` Sidecars (`src/gguf/`, `tools/moksha_pack.cpp`):**
+   - Zero-copy (`RESIDENT`) or zero-`mmap` (`PAGED_ASYNC`) GGUF parser with header-overlap and file-truncation guards plus weight-sensitive `quant_hash` binding.
+   - First-class architecture support for **18+ modern MoE, Dense & Hybrid families**: **Qwen 3.8 Flash** (3:1 `Gated DeltaNet` + `conv1d` + projected $\alpha_t, \beta_t$ + QK-norm + gated shared expert), **DeepSeek V4 / V4.1 / V3 / R1** (`MLA` up to `head_dim=576` + Aux-Loss-Free `exp_probs_b.bias` + group-limited top-$K$ + `MTP`), **FLINT MoE** (adaptive variable-$K$ + null experts + `ReLU²`), **Llama-4** (`iRoPE` chunked SWA/NoPE + sigmoid MoE), **Qwen 3 / 3.5** (`NextN` MTP + PrismML Hadamard v2), **Kimi-K2**, **GLM-4.5 / GLM-5**, **MiniMax-M1 / M2**, **GPT-OSS**, **Step-3.5-Flash**, **Dots.llm1**, **Nemotron-H**, **Gemma 3 / 4**, **Llama-3**, **Mixtral**, and **OLMoE**.
+   - **Unified MoE & Dense `.moksha.bp` Sidecar (`--sidecar`):** Packs MoE experts or Dense `Q4_0`/`Q4_K` FFN layers (`kBpFlagDenseFfn`) into `4096B`-aligned 1-extent Plane-0 (scales + 2-bit MSBs) + Plane-1 (2-bit LSBs) slabs with **unbiased `+1.5` checker-midpoint** Plane-0 reconstruction (`0.0` DC bias) and **100% bit-exact** in-place Plane-1 upgrade.
+5. **22-Format Quantized SIMD Microkernels (`src/kernels/`):**
+   - Full support across **`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `TQ1_0`, `TQ2_0`**, and **PrismML Bonsai `Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`, `PTQ1_0`** + online Sylvester Walsh-Hadamard rotations (`hadamard_block_size`, `tied_output`, `gdn_v_grouped`).
+   - Native x86 `AVX2` / VEX256 `AVX-VNNI` (`VPDPBUSD`, `VPSHUFB` LUTs, `BF16` GEMV/GEMM, NTA cold-stream loads) and ARM64 `NEON` / `SDOT` / `I8MM` (`Q8_K`/`Q8_0` SIMD quantizers, `Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` `SDOT` + `SMMLA`/`USMMLA` GEMV & batched GEMM).
+   - Multi-word 256-panel exact-zero superblock skipping (`gemv_rows_mask256`, up to `k = 65,536`), L1D-resident 16-row `fused_gate_up` tiles, and `SwiGLU` / `SwiGLU-OAI` / `ReLU²` / gated & non-gated `GELU`.
+6. **Dual-Regime `L`+`P` MoE Store & `DensePingPongStore` (`src/moe/`):**
+   - **MoE `LogicalCache L` + `PhysicalStore P` (`INV-1..INV-10`):** Pure deterministic Prefetch-Steered Routing (`PSR`) + `Fate` (`l+1, l+2`) lookahead decoupled from `HOT + STAGE` physical DMA slots, adaptive cold-tail Plane-0 streaming (`--bp-tail-thresh`), and canonical ascending `expert_id` reduction — guaranteeing **0-byte logit & route diff (`Gate B`)** across `RESIDENT`, `PAGED_ASYNC`, and `TRIMMED`.
+   - **Dense Ping-Pong Streaming (`DensePingPongStore`):** Pins prefix/strided/final alignment anchor FFNs in RAM while streaming interior Dense FFNs across two `4096B`-aligned Ping-Pong DMA buffers with **Cross-Step Keep-Busy** overlap across `LM_head`, sampling, and drafting — preserving **0-ULP parity (`Gate G1`)** even on unaligned `32B` GGUFs.
+7. **Multi-Resolution SIMD `TurboQuant` (`turbo4` / `turbo3`) & `Roto4` / `Roto3` KV Cache (`src/kv/`):**
+   - Exact-FP16 attention sinks + recent local window with transparent archival demotion into seeded sign-flip + orthogonal block-FWHT ($R = \frac{1}{\sqrt{c}} H S$, $R^{-1} = S \frac{1}{\sqrt{c}} H$) Gaussian Lloyd-Max codebooks (`roto4`, `turbo4`, `roto3`, `turbo3` w/ 1-bit `QJL` key residual).
+   - Direct in-register AVX2 (`_mm256_permutevar8x32_ps` + `vpshufb`) and ARM64 NEON (`vqtbl1q_s8`) rotated-domain Q·K dot and V-madd Flash-Decode microkernels (zero scalar decode scratch on `roto4`/`turbo4`).
+   - SWA circular ring with `+16` speculative slack (`Gate G4`), multi-threaded AVX2/NEON **Gated DeltaNet (`GDN`)** recurrence with exact speculative checkpoint/rollback, and sub-linear 64-bit POPCNT `KVFetch` (`--kv-top-m`).
 8. **Activation Relevance Directory `ARD v0.2` (`src/ard/`):**
-   - **512-Panel Bitset (`ArdPanelMask`, up to 131,072 FFN hidden dims):** Zero-truncation superblock screening across ultra-wide dense & shared-expert FFNs.
-   - **Track A (`MOKSHA_ARD_EXACT_ZERO`, default):** Lossless 256-dim superblock skip (`0.0f` error) across both decode GEMV and batched prefill GEMM.
-   - **Track B (`MOKSHA_ARD_CERT_FROBENIUS` / `STATELESS_GATE`):** Shared cumulative Frobenius upper-bound certificate ($\sum_{i \in D} \|W_i\|_F \|a_i\|_2 \le \epsilon_\ell$) and stateless gate screening.
-   - **Track C (`MOKSHA_ARD_STATEFUL_UCB`):** 8-byte UCB directory + rank-4 `Q8_0` input sketch + deterministic `SplitMix64` squared-space Horvitz-Thompson dormant audit.
-9. **Batched Speculative Verification & Drafter Refresh v3.1 (`src/vm/`):** Single-pass $(K+1)$-token Layer-Major verification (amortizing MoE SSD loads across draft tokens) with transactional KV / `GDN` / `conv1d` / `PSR` state rollback, exact Leviathan et al. lossless stochastic rejection sampling (including `top-k` / `top-p` / `min-p` / `XTC`), native `MTP` / `NextN` decoder block + zero-weight Suffix N-Gram drafter, and non-blocking `W = 64` verified segment capture (`mlock` per-shard ephemeral DEKs, 256 MiB shard rotation, `.idx` index, `0600` **RFC 8439 ChaCha20-Poly1305 AEAD** shards + volatile crypto-shredding).
-10. **Unified Information-Proportional MoE & Dense Execution Roadmap (`docs/DENSE_STREAMING_SPEC.md` v3.1):** Extends sub-RAM `PAGED_ASYNC` to 27B–34B Dense & Hybrid models and unifies MoE/Dense acceleration via `DensePingPongStore`, `16 GB` Split-Plane `Plane-0` Residency, Zero-I/O `RAM-Spine` drafting (Dense Damped `(Q_l, P_l)` Secant Subspace + `B<=16` Compute-Bubble Token Tree; MoE `INV-2` `LogicalCache L`-Spine + `SpecFit` `B=1..6` EWMA), Two-Stage `LM_head` (`4,096`-token shortlist + $\ell_1$ `Plane-0` interval bound), Soft-Aged Session Specialization, and `.moksha.bp --dense-panels [--permute-ffn]` Super-Weight Quarantine + Spherical $k$-Means slabs.
+   - **`320`-Panel Bitset (`ArdPanelMask`, up to `81,920` FFN dims)**, zero-read cold startup on streamed layers, 1-pass Frobenius panel norms, parallel active-panel `w_down` GEMVs, and Tracks **A** (`EXACT_ZERO`, lossless `0.0f` diff), **B** (`CERT_FROBENIUS` / `STATELESS_GATE`), and **C** (`STATEFUL_UCB` + Horvitz-Thompson audit).
+9. **Zero-I/O `RAM-Spine` Self-Speculative Drafter, Batched Verify & Drafter Refresh v3.1 (`src/vm/`):**
+   - **4-Tier Drafter Hierarchy:** (1a) `NextN` full decoder block -> (1b) shared `MTP` head -> (2) zero-weight Prompt/Context Suffix N-Gram lookup -> (3) **`RAM-Spine` Zero-I/O Self-Speculative Drafter (`INV-2`: strictly `0 B` cold storage read during drafting)** combining resident Attention, pinned Anchor FFNs, online **Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)`** on streamed Dense layers, `try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and a **Lazy 64-Row `Q8_0` `LM_head` Cluster Shortlist** (`n_vocab >= 4096`).
+   - **Single-Pass Batched $(K+1)$ Verification:** Unpacks each active MoE expert and each streamed Dense FFN layer **at most once** across all verify tokens (`parallel_gemm_gate_up` + `parallel_gemm` + `output_lm_head` GEMM) with Leviathan et al. lossless rejection sampling.
+   - **Discard-Driven Drafter Refresh v3.1:** Non-blocking `W = 64` verified segment logger with `mlock` per-shard ephemeral DEKs, `.idx` index, `0600` **RFC 8439 ChaCha20-Poly1305 AEAD** encryption, and volatile crypto-shredding.
 
-## Build & Run Verification Gates
+---
 
-### GNU Make (Linux / macOS)
+## Verification & Empirical Benchmark Scorecard (`v1.3.0`)
+
+### 1. Multi-Platform CI & Verification Gate Matrix (`9/9` Suites Passing)
+
+| Gate Suite | Binary | Core Invariants Verified | Status |
+| :--- | :--- | :--- | :---: |
+| **Gate F0 / 0 / M0** | `test_gate0_tokenizer` | Corrupt/truncated GGUF refusal, sub-floor RAM OOM guard, GPT-2 BPE UTF-8 exact round-trip, SplitMix64 `top-k`/`top-p`/`min-p`/`XTC`, `.moksha.bp` Q4_0 round-trip | **PASS** |
+| **Gate A** | `test_gateA_kernels` | All **22** quant formats vs `FP64` scalar oracle (`cos = 1.0000000`), `RMSNorm`, Full/Partial/Scaled `RoPE`, `FWHT`, `SwiGLU`/`OAI`/`ReLU²`/`GELU`, `ARD v0.2` Tracks A & B | **PASS** |
+| **Gate B** | `test_gateB_determinism` | `RESIDENT` vs `PAGED_ASYNC` vs `TRIMMED` (`0-byte` logit & route diff across 176 selections), lossless speculative verify, ChaCha20 `0600` crypto-shred | **PASS** |
+| **Gate C** | `test_gateC_modern_moes` | Qwen 3.8 Flash `GDN`, DeepSeek V4 `MLA` (`d=576`), FLINT null-expert MoE, Llama-4 `iRoPE`, Kimi-K2, GLM-5, MiniMax-M2, GPT-OSS, Step-3.5, Dots1, `.moksha.bp` 1-extent `0-byte` diff | **PASS** |
+| **Gate D** | `test_gateD_phase2_tasks` | Pre-assembled SPIR-V 1.3 UMA GEMM (`cos = 1.0000000`), adaptive cold-tail Plane-0/Plane-1 upgrade (`cos = 0.99787`), 64-bit POPCNT `KVFetch` (`16x` scan reduction, `cos > 0.9995`) | **PASS** |
+| **Gate E** | `test_gateE_prism_qwen35` | PrismML Bonsai `Q1_0`/`PQ1_0`/`Q2_0`/`PQ2_0`/`PTQ1_0`, Hadamard v2 (`cos = 1.0000000`, `err = 1.03e-5`), Qwen 3.5 MoE `0-byte` diff, `NextN` MTP verify, 260-panel ARD | **PASS** |
+| **KV Fidelity** | `test_kv_mrr` | FWHT $R / R^{-1}$ orthogonality (`d ∈ {64..256}`), Needle-in-a-Haystack `MRR = 1.0000` across `FP16`/`ROTO4`/`TURBO4`/`ROTO3`/`TURBO3`, 32B-unaligned Dense Ping-Pong `0-byte` diff | **PASS** |
+| **Gate F** | `test_gateF_hardening` | GGUF header/extent hardening, weight-sensitive `quant_hash`, RFC 8439 ChaCha20-Poly1305 AEAD tamper refusal, odd-dim (`d=80`) KV safety, 80-panel ARD UCB certificate | **PASS** |
+| **Gate G** | `test_gateG_dense_streaming` | 8L Dense Ping-Pong `0-ULP` parity, Dense `.moksha.bp` `0-ULP` full + unbiased `+1.5` Plane-0 (`55.6%` I/O) + tamper refusal, `RAM-Spine` **`INV-2` (`0 B` cold read)**, SWA (`win=8`) + GDN wrap rollback, `BF16` GEMM & 256-panel mask | **PASS** |
+
+- **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
+
+---
+
+### 2. SIMD Microkernel Precision Scores (`Gate A` vs `FP64` Oracle)
+
+| Formats | SIMD Backend vs `FP64` Cosine | Worst-Case `max_abs_err` |
+| :--- | :---: | :---: |
+| **`TQ1_0`** | **`1.0000000`** | **`0.000e+00`** |
+| **`Q6_K`** | **`1.0000000`** | **`2.384e-07`** |
+| **`Q4_0`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `TQ2_0`, `Q1_0`, `Q2_0`** | **`1.0000000`** | **`4.768e-07`** |
+| **`Q5_0`, `PTQ1_0`** | **`1.0000000`** | **`7.153e-07`** |
+| **`F32`, `F16`, `BF16`, `Q4_1`, `Q5_1`, `Q8_0`, `IQ4_NL`, `PQ1_0`, `PQ2_0`** | **`1.0000000`** | **`9.537e-07`** |
+
+---
+
+### 3. KV Cache Compression & Needle-in-a-Haystack Recall Scores (`test_kv_mrr`)
+
+*(Includes exact-FP16 attention sinks + local window + compressed archival tier; live measured bytes and long-context Needle MRR)*
+
+| KV Mode | Live KV Footprint | Effective Compression | Needle Recall (`MRR`) | Logit Cosine vs `FP16` |
+| :--- | ---: | :---: | :---: | :---: |
+| **`FP16`** | `532,480 B` | `1.00x` | **`1.0000`** | `1.000000` |
+| **`ROTO4`** | `192,512 B` | **`2.77x`** (`3.56x` raw) | **`1.0000`** | **`0.995531`** |
+| **`TURBO4`** | `180,224 B` | **`2.95x`** (`3.76x` raw) | **`1.0000`** | **`0.995410`** |
+| **`TURBO3`** | `169,984 B` | **`3.13x`** (`4.57x` K / `5.12x` V raw) | **`1.0000`** | **`0.983033`** |
+| **`ROTO3`** | `159,744 B` | **`3.33x`** (`4.57x` raw) | **`1.0000`** | **`0.983709`** |
+
+---
+
+### 4. Live Empirical Dense & Sparse MoE Scorecard (`moksha-bench --eval-matrix`)
+
+*(Measured on 2-vCPU x86-64 `AVX2 + FMA3 + F16C` sandbox @ `ctx = 16,384`; `MaxErr` compares streamed Ping-Pong / Paged Async against 100% Resident at the same KV mode — confirming **exact `0.00e+00` streaming parity** across every configuration)*
+
+#### A. Live 12-Layer Qwen3 Dense Model (`d=512`, `d_head=128`, `Q4_K`, `ctx=16,384`)
+
+| Weight Loading Mode | KV Mode | Arena Used | Cold Read | Hit / Miss | `MaxErr` vs Resident | Cosine vs `FP16` | Decode (`2 vCPU`) |
+| :--- | :--- | ---: | ---: | ---: | :---: | :---: | ---: |
+| **Regular (`100%` Resident)** | `FP16` | `216.87 MB` | `0.00 MB` | `0/0` | **`0.00e+00`** | `1.000000` | `390.7 tok/s` |
+| **Regular (`100%` Resident)** | `ROTO4` | `79.29 MB` | `0.00 MB` | `0/0` | **`0.00e+00`** | `0.982244` | `385.2 tok/s` |
+| **Regular (`100%` Resident)** | `TURBO4` | `74.79 MB` | `0.00 MB` | `0/0` | **`0.00e+00`** | `0.985543` | `405.6 tok/s` |
+| **Regular (`100%` Resident)** | `TURBO3` | `71.04 MB` | `0.00 MB` | `0/0` | **`0.00e+00`** | `0.944848` | `426.1 tok/s` |
+| **Ping-Pong (`50%` Pinned)** | `TURBO4` | `69.92 MB` | `68.34 MB` | `100/8` | **`0.00e+00`** | `0.985543` | `333.4 tok/s` |
+| **Ping-Pong (`25%` Pinned)** | `FP16` | `208.20 MB` | `102.52 MB` | `76/32` | **`0.00e+00`** | `1.000000` | `291.1 tok/s` |
+| **Ping-Pong (`25%` Pinned)** | `TURBO4` | **`66.12 MB`** | `102.52 MB` | `72/36` | **`0.00e+00`** | `0.985543` | `286.1 tok/s` |
+| **Ping-Pong (`0%` Pure 2-Slot)** | `ROTO4` | **`66.82 MB`** | `136.69 MB` | `84/24` | **`0.00e+00`** | `0.982244` | `245.1 tok/s` |
+
+- **Dense `.moksha.bp` Full (`Plane-0 + Plane-1`):** `MaxErr vs Resident = 0.00e+00` (`Cos = 1.000000`, 1-extent `4096B` DMA).
+- **Dense `.moksha.bp` Plane-0 MSB Mode:** Cuts cold I/O from `102.52 MB` -> **`56.95 MB` (`55.6%` I/O — `44.4%` bandwidth saved)**.
+- **`RAM-Spine` Self-Speculative Drafter (`K = 3`):** **`0 B` cold bytes read during drafting (`INV-2`)**; Cross-Step Keep-Busy + batched verify yielded **`0` stall misses** across `4` verified tokens.
+
+#### B. Live 8-Layer × 16-Expert Sparse MoE Model (`Top-2`, `d=512`, `ctx=16,384`)
+
+| MoE Residency Mode | KV Mode | Arena Used | Cold Read | `MaxErr` vs Resident | Cosine vs `FP16` | Decode (`2 vCPU`) | Tight-RAM Max Context (`152 MiB` Cap) |
+| :--- | :--- | ---: | ---: | :---: | :---: | ---: | ---: |
+| **Regular (`100%` Experts)** | `FP16` | `223.77 MB` | `62.65 MB` | **`0.00e+00`** | `1.000000` | `136.8 tok/s` | `4,096` tokens |
+| **Regular (`100%` Experts)** | `TURBO4` | `129.05 MB` | `60.12 MB` | **`0.00e+00`** | **`0.990991`** | `153.9 tok/s` | — |
+| **Paged (`25%` Experts)** | `FP16` | `163.02 MB` | `76.57 MB` | **`0.00e+00`** | `1.000000` | `131.6 tok/s` | `8,192` tokens (`2x`) |
+| **Paged (`25%` Experts)** | `TURBO4` | **`68.30 MB`** | `72.77 MB` | **`0.00e+00`** | **`0.990991`** | **`139.4 tok/s`** | **`32,768` tokens (`8x`)** |
+
+#### C. Production-Scale Memory & Max-Context Capabilities (`KvCache::estimate_arena_bytes`)
+
+| Production Checkpoint | Baseline (`100% Resident + FP16 KV`) | Moksha (`25% Pinned/Paged + TURBO4 KV`) | Moksha Pure 2-Slot (`0% Pin + TURBO4`) | Max Context Unlocked |
+| :--- | :--- | :--- | :--- | :--- |
+| **8B Dense `Q4_K_M`** (`4.83 GiB`, `6 GB` cap) | `5.46 GiB` @ `4K` / `9.01 GiB` @ `32K` (`8K` max) | **`2.93 GiB`** @ `4K` / **`4.98 GiB`** @ `64K` | **`2.14 GiB`** @ `4K` / **`4.19 GiB`** @ `64K` | **`8K` → `64K` (`8x`)** |
+| **14B Dense `Q4_K_M`** (`8.60 GiB`, `8 GB` cap) | `9.38 GiB` @ `4K` (**OOM**) | **`4.62 GiB`** @ `4K` / **`7.18 GiB`** @ `64K` | **`3.08 GiB`** @ `4K` / **`5.65 GiB`** @ `64K` | **`OOM` → `64K`** |
+| **27B Dense `Q4_K_M`** (`15.30 GiB`, `12 GB` cap) | `16.57 GiB` @ `4K` (**OOM**) | **`7.57 GiB`** @ `4K` / **`11.67 GiB`** @ `64K` | **`4.69 GiB`** @ `4K` / **`8.79 GiB`** @ `64K` | **`OOM` → `64K`** |
+| **30B-A3B MoE `Q4_K`** (`16.80 GiB`, `10 GB` cap) | `17.38 GiB` @ `4K` (**OOM**) | **`5.63 GiB`** @ `4K` / **`8.81 GiB`** @ `128K` | — | **`OOM` → `128K`** |
+
+---
+
+## Build, Benchmark & CLI Usage
+
+### 1. Build & Run All Verification Suites
+
 ```bash
+# GNU Make (Linux / macOS)
 make -j$(nproc)
 make check
 make check-asan
-./build/bin/moksha-bench --synthetic
+./build/bin/moksha-bench --synthetic --pp 16 --tg 16
+./build/bin/moksha-bench --eval-matrix
 ./scripts/run_real_gguf_gates.sh --selftest
-```
 
-### CMake (Linux / Windows MSVC / Android NDK)
-```bash
+# CMake (Linux / Windows MSVC / Android NDK)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+### 2. Pack Coalesced `4096B` `.moksha.bp` Sidecars (MoE or Dense `Q4_0` / `Q4_K`)
+
+```bash
+# Transcodes MoE experts or Dense FFN matrices into 1-extent Plane-0 + Plane-1 slabs
+./build/bin/moksha-pack --in model.gguf --out model.moksha.bp
+```
+
+### 3. Run Sub-RAM Inference (`moksha`)
+
+```bash
+# Paged MoE or Ping-Pong Dense with Turbo4 KV, .moksha.bp sidecar & RAM-Spine speculation
+./build/bin/moksha \
+  --model model.gguf \
+  --sidecar model.moksha.bp \
+  --regime paged \
+  --slot-frac 0.25 \
+  --kv turbo4 \
+  --kv-top-m 64 \
+  --prompt "Explain flash-decoded Hadamard KV caches:" \
+  --max-tokens 256
+```
+
+---
+
 ## Architecture & Specification Documents
 
-1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–G/S contracts.
-2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and honest physical/algorithmic guardrails.
-3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (ARD v0.2) Track A/B/C specification & v3.1 panel/sketch addendum.
-4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (v3.1, RFC 8439 ChaCha20-Poly1305 AEAD) specification.
-5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution v3.1 (`DensePingPongStore`, Split-Plane Residency, `RAM-Spine` Damped Secant & `L`-Spine Speculation, Two-Stage `LM_head` & Coalesced `.moksha.bp` Slabs).
-6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Phased engineering & verification gate roadmap (Phases 1–7).
+1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–G contracts.
+2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
+3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
+4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
+5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
+6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.

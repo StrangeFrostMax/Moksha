@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 #define MOKSHA_VERSION_MAJOR 1
-#define MOKSHA_VERSION_MINOR 2
+#define MOKSHA_VERSION_MINOR 3
 #define MOKSHA_VERSION_PATCH 0
 
 typedef enum moksha_status {
