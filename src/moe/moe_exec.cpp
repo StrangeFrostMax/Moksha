@@ -53,7 +53,7 @@ struct DecodeDownCtx {
     const float*        exp_mid;
     const block_q8_K*   exp_mid_q8k;
     const block_q8_0*   exp_mid_q80;
-    const uint64_t*     mid_zero_masks;
+    const uint64_t      (*mid_zero_masks)[4];
     float*              exp_down;
     uint32_t            tiles_per_exp;
     uint32_t            q8k_stride;
@@ -73,12 +73,12 @@ void decode_down_task(uint32_t flat_tile, uint32_t /*tid*/, void* raw) noexcept 
     const size_t down_rb = ggml_row_bytes(ep.down_type, n_ff);
     const void* down_sub = static_cast<const uint8_t*>(ep.down) + static_cast<size_t>(r0) * down_rb;
 
-    c->kernels->gemv_rows(ep.down_type, down_sub,
-                          c->exp_mid + static_cast<size_t>(k_idx) * n_ff,
-                          c->exp_mid_q8k + static_cast<size_t>(k_idx) * c->q8k_stride,
-                          c->exp_mid_q80 + static_cast<size_t>(k_idx) * c->q80_stride,
-                          c->exp_down + static_cast<size_t>(k_idx) * d_mod + r0,
-                          nr, n_ff, c->mid_zero_masks[k_idx], ep.is_cold_transient);
+    gemv_rows_mask256(*c->kernels, ep.down_type, down_sub,
+                      c->exp_mid + static_cast<size_t>(k_idx) * n_ff,
+                      c->exp_mid_q8k + static_cast<size_t>(k_idx) * c->q8k_stride,
+                      c->exp_mid_q80 + static_cast<size_t>(k_idx) * c->q80_stride,
+                      c->exp_down + static_cast<size_t>(k_idx) * d_mod + r0,
+                      nr, n_ff, c->mid_zero_masks[k_idx], ep.is_cold_transient);
 }
 
 } // namespace
@@ -138,7 +138,7 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     const uint32_t q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
     const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
     const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
-    uint64_t mid_zmasks[LogicalCache::kMaxTopK] = {};
+    uint64_t mid_zmasks[LogicalCache::kMaxTopK][4] = {};
     for (uint32_t k = 0; k < active_k; ++k) {
         float* mid_k = ws.exp_mid + static_cast<size_t>(k) * n_ff;
         if (apply_down_had && ws.exp_gate) {
@@ -146,12 +146,33 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
             std::memcpy(mid_k, ws.exp_gate, n_ff * sizeof(float));
         }
         if ((n_ff % QK_K == 0) && (need_m_q8k || !need_m_q80)) {
-            kernels.quantize_q8_K(mid_k, ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride,
-                                  n_ff, &mid_zmasks[k], nullptr);
+            if (n_ff <= 16384) {
+                kernels.quantize_q8_K(mid_k, ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride,
+                                      n_ff, &mid_zmasks[k][0], nullptr);
+            } else {
+                for (uint32_t c = 0; c * 16384 < n_ff; ++c) {
+                    const uint32_t off = c * 16384;
+                    const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
+                    kernels.quantize_q8_K(mid_k + off,
+                                          ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride + c * 64,
+                                          ck, (c < 4) ? &mid_zmasks[k][c] : nullptr, nullptr);
+                }
+            }
         }
         if ((n_ff % QK8_0 == 0) && need_m_q80) {
-            kernels.quantize_q8_0(mid_k, ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride,
-                                  n_ff, (!need_m_q8k || (n_ff % QK_K != 0)) ? &mid_zmasks[k] : nullptr);
+            const bool write_zm = (!need_m_q8k || (n_ff % QK_K != 0));
+            if (n_ff <= 16384 || !write_zm) {
+                kernels.quantize_q8_0(mid_k, ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride,
+                                      n_ff, write_zm ? &mid_zmasks[k][0] : nullptr);
+            } else {
+                for (uint32_t c = 0; c * 16384 < n_ff; ++c) {
+                    const uint32_t off = c * 16384;
+                    const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
+                    kernels.quantize_q8_0(mid_k + off,
+                                          ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride + c * 512,
+                                          ck, (c < 4) ? &mid_zmasks[k][c] : nullptr);
+                }
+            }
         }
     }
 

@@ -92,6 +92,23 @@ bool file_open(const char* path, bool enable_mmap, bool try_direct_io, FileHandl
     return true;
 }
 
+bool file_enable_mmap(FileHandle* fh) {
+    if (!fh || fh->os_fd == -1 || fh->file_size == 0) return false;
+    if (fh->mapped_base) return true;
+    HANDLE hFile = reinterpret_cast<HANDLE>(fh->os_fd);
+    HANDLE hMap  = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) return false;
+    void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hMap);
+    if (!view) return false;
+    fh->mapped_base = view;
+    return true;
+}
+
+void file_drop_cache(const FileHandle* /*fh*/, uint64_t /*offset*/, size_t /*len*/) {
+    // Win32 streaming uses FILE_FLAG_NO_BUFFERING on os_direct_fd, bypassing OS cache manager.
+}
+
 void file_close(FileHandle* fh) {
     if (!fh) return;
     if (fh->mapped_base) {
@@ -197,7 +214,7 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
              (r.offset + r.len <= q->fh->file_size));
 
         int slot_idx = -1;
-        if (q->iocp && aligned_ok && r.len <= 0x7FFFFFFFU) {
+        if (q->iocp && aligned_ok && r.len <= 0x7FFFFFFFU && q->in_flight < AsyncIoQueue::kMaxSlots) {
             for (uint32_t s = 0; s < AsyncIoQueue::kMaxSlots; ++s) {
                 if (!q->slots[s].active) {
                     slot_idx = static_cast<int>(s);
@@ -219,8 +236,14 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
             BOOL ok   = ReadFile(reinterpret_cast<HANDLE>(q->fh->os_direct_fd),
                                  r.dst, static_cast<DWORD>(r.len), &got, &sl.ov);
             if (ok) {
-                if (q->skip_port_on_sync && static_cast<size_t>(got) == r.len &&
-                    q->sync_cnt < AsyncIoQueue::kMaxSlots) {
+                if (static_cast<size_t>(got) < r.len) {
+                    if (!file_pread_sync(q->fh, static_cast<uint8_t*>(r.dst) + got,
+                                         r.len - static_cast<size_t>(got),
+                                         r.offset + static_cast<uint64_t>(got), false)) {
+                        q->io_error = true;
+                    }
+                }
+                if (q->skip_port_on_sync) {
                     sl.active = false;
                     const uint32_t tail = (q->sync_head + q->sync_cnt) % AsyncIoQueue::kMaxSlots;
                     q->sync_done[tail]  = r.user_tag;
@@ -228,10 +251,8 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
                     q->in_flight++;
                     continue;
                 }
-                if (!q->skip_port_on_sync) {
-                    q->in_flight++;
-                    continue;
-                }
+                q->in_flight++;
+                continue;
             } else if (GetLastError() == ERROR_IO_PENDING) {
                 q->in_flight++;
                 continue;
@@ -293,8 +314,12 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
 void io_queue_WaitAll(AsyncIoQueue* q) {
     uint64_t tags[32];
     while (q && q->in_flight > 0) {
-        (void)io_queue_reap(q, 1, tags, 32);
+        if (io_queue_reap(q, 1, tags, 32) == 0) break;
     }
+}
+
+uint32_t io_queue_in_flight(const AsyncIoQueue* q) {
+    return q ? q->in_flight : 0u;
 }
 
 bool io_queue_uses_kernel_ring(const AsyncIoQueue* q) {

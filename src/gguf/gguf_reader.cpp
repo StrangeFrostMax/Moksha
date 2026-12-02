@@ -426,6 +426,10 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
     return true;
 }
 
+bool GgufReader::enable_mmap() noexcept {
+    return pal::file_enable_mmap(&fh_);
+}
+
 void GgufReader::close() noexcept {
     if (meta_buf_) {
         pal::vm_free(meta_buf_, meta_buf_cap_);

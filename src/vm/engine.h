@@ -47,6 +47,9 @@ public:
     uint64_t        trim_memory(uint64_t target_free_bytes) noexcept;
     void            reset_kv() noexcept;
     void            get_stats(moksha_stats_t* out_stats) const noexcept;
+    uint32_t        preview_draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept {
+        return draft_tokens(cur_token, max_k, out_draft);
+    }
 
     uint32_t            vocab_size() const noexcept { return hp_.n_vocab; }
     int32_t             bos_token() const noexcept { return tokenizer_.bos_id(); }
@@ -60,10 +63,11 @@ private:
                                   float* dst) noexcept;
     const float* prepare_act_for_weights(const float* x_in, uint32_t k, bool hadamard_fwd,
                                          bool gdn_v_grouped, bool need_q8k, bool need_q80,
-                                         uint64_t* out_zero_mask = nullptr) noexcept;
+                                         uint64_t* out_zero_words = nullptr) noexcept;
 
     void parallel_gemv(const TensorBinding& w, const float* x_f32, const block_q8_K* x_q8k,
-                       const block_q8_0* x_q80, float* y_out, uint64_t exact_zero_mask = 0) noexcept;
+                       const block_q8_0* x_q80, float* y_out,
+                       const uint64_t* exact_zero_words = nullptr) noexcept;
     void parallel_gemv_qkv(const TensorBinding& wq, float* yq,
                            const TensorBinding& wk, float* yk,
                            const TensorBinding& wv, float* yv,
@@ -117,6 +121,11 @@ private:
 
     void     record_token_history(int32_t tok) noexcept;
     void     record_route_trace(const SelectedExpert* sel, uint32_t k) noexcept;
+    void     update_dense_secant(uint32_t layer, const float* x_norm, const float* ffn_out) noexcept;
+    void     eval_dense_secant(uint32_t layer, const float* x_norm, float* out_ffn) const noexcept;
+    void     ensure_lm_shortlist_ready() noexcept;
+    int32_t  draft_lm_shortlist_argmax(const float* x_norm) noexcept;
+    uint32_t draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept;
     uint32_t draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept;
 
     moksha_config_t   cfg_{};
@@ -198,6 +207,19 @@ private:
     uint16_t*         route_trace_  = nullptr;
     size_t            route_len_    = 0;
     size_t            route_cap_    = 0;
+
+    // v3.1 RAM-Spine Self-Speculative Drafter state (zero hot-path heap allocs!)
+    static constexpr uint32_t kSecantRank     = 4;
+    static constexpr uint32_t kLmClusterSize  = 64;
+    float*            secant_u_          = nullptr; // [n_layers * kSecantRank * d_model]
+    float*            secant_v_          = nullptr; // [n_layers * kSecantRank * d_model]
+    float*            secant_xnorm_      = nullptr; // [n_layers * kSecantRank]
+    uint8_t           secant_head_[DensePingPongStore::kMaxLayers]{};
+    uint8_t           secant_cnt_[DensePingPongStore::kMaxLayers]{};
+    block_q8_0*       lm_cluster_q8_     = nullptr; // [n_lm_clusters_ * (d_model / 32)]
+    float*            lm_cluster_scores_ = nullptr; // [n_lm_clusters_]
+    uint32_t          n_lm_clusters_     = 0;
+    bool              lm_cluster_ready_  = false;
 
     uint32_t          gen_steps_    = 0;
     uint64_t          seq_id_       = 1;

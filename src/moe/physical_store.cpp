@@ -99,15 +99,28 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
             slots_[s].flags      = 1u;
 
             if (index.has_sidecar()) {
-                (void)pal::file_pread_sync(&index.sidecar_file(), dst,
-                                           ent.bp_slot_bytes, ent.bp_offset, false);
+                if (!pal::file_pread_sync(&index.sidecar_file(), dst,
+                                          ent.bp_slot_bytes, ent.bp_offset, true)) {
+                    shutdown();
+                    return false;
+                }
+                if (!index.sidecar_file().direct_io_active) {
+                    pal::file_drop_cache(&index.sidecar_file(), ent.bp_offset, ent.bp_slot_bytes);
+                }
                 slots_[s].flags |= 4u;
                 unpack_sidecar_slot_if_needed(s);
             } else {
                 for (int r = 0; r < 3; ++r) {
                     if (ent.slices[r].byte_len > 0) {
-                        (void)pal::file_pread_sync(&gguf.file(), dst + index.region_offset(r),
-                                                   ent.slices[r].byte_len, ent.slices[r].file_offset, false);
+                        if (!pal::file_pread_sync(&gguf.file(), dst + index.region_offset(r),
+                                                  ent.slices[r].aligned_len, ent.slices[r].aligned_off, true)) {
+                            shutdown();
+                            return false;
+                        }
+                        if (!gguf.file().direct_io_active) {
+                            pal::file_drop_cache(&gguf.file(), ent.slices[r].aligned_off,
+                                                 ent.slices[r].aligned_len);
+                        }
                     }
                 }
             }
@@ -122,6 +135,9 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
 
 void PhysicalStore::shutdown() noexcept {
     if (io_q_) {
+        while (pal::io_queue_in_flight(io_q_) > 0) {
+            drain_completed_io(true);
+        }
         pal::io_queue_destroy(io_q_);
         io_q_ = nullptr;
     }
@@ -247,6 +263,21 @@ void PhysicalStore::drain_completed_io(bool wait_at_least_one) noexcept {
         const uint16_t s = static_cast<uint16_t>(tags[i] & 0xFFFFu);
         if (s < n_slots_ && slots_[s].pending_reads > 0) {
             if (--slots_[s].pending_reads == 0) {
+                if (slots_[s].layer < n_layers_ && slots_[s].expert_id < n_experts_) {
+                    const ExpertEntry& ent = index_->entry(slots_[s].layer, slots_[s].expert_id);
+                    if (index_->has_sidecar()) {
+                        if (!index_->sidecar_file().direct_io_active) {
+                            pal::file_drop_cache(&index_->sidecar_file(), ent.bp_offset, ent.bp_slot_bytes);
+                        }
+                    } else if (!gguf_->file().direct_io_active) {
+                        for (int r = 0; r < 3; ++r) {
+                            if (ent.slices[r].aligned_len > 0) {
+                                pal::file_drop_cache(&gguf_->file(), ent.slices[r].aligned_off,
+                                                     ent.slices[r].aligned_len);
+                            }
+                        }
+                    }
+                }
                 unpack_sidecar_slot_if_needed(s);
                 slots_[s].state = SlotState::READY;
             }
@@ -297,6 +328,16 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
         const SlotMeta& m = slots_[s];
         if (m.state != SlotState::DISCARDED && m.state != SlotState::INFLIGHT && m.lease_count == 0) {
             evict_slot(s);
+            return s;
+        }
+    }
+
+    // Demand re-activation of an mzCache-discarded virtual slot if all active slots are currently leased
+    for (uint16_t s = 0; s < n_slots_; ++s) {
+        SlotMeta& m = slots_[s];
+        if (m.state == SlotState::DISCARDED && m.lease_count == 0) {
+            m.state = SlotState::FREE;
+            n_active_slots_++;
             return s;
         }
     }
@@ -359,8 +400,8 @@ void PhysicalStore::prefetch_experts_async(uint32_t layer, const uint32_t* exper
                 n_slices++;
                 reqs[n_reqs++] = {
                     dst + index_->region_offset(r),
-                    ent.slices[r].file_offset,
-                    ent.slices[r].byte_len,
+                    ent.slices[r].aligned_off,
+                    ent.slices[r].aligned_len,
                     static_cast<uint64_t>(s)
                 };
             }
@@ -454,15 +495,10 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         was_cold[i] = true;
         s = alloc_victim_slot(!policy_votes);
         if (s == kInvalidSlot) {
-            pal::io_queue_WaitAll(io_q_);
-            drain_completed_io(false);
-            for (uint32_t k = 0; k < n_slots_; ++k) {
-                if (slots_[k].state == SlotState::INFLIGHT) {
-                    slots_[k].pending_reads = 0;
-                    unpack_sidecar_slot_if_needed(static_cast<uint16_t>(k));
-                    slots_[k].state = SlotState::READY;
-                }
+            while (pal::io_queue_in_flight(io_q_) > 0) {
+                drain_completed_io(true);
             }
+            drain_completed_io(false);
             s = alloc_victim_slot(false);
         }
         MOKSHA_ASSERT(s != kInvalidSlot, "PhysicalStore exhausted all slots during acquire!");
@@ -492,9 +528,17 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             if (n_miss_reqs < 96) {
                 miss_reqs[n_miss_reqs++] = {dst, ent.bp_offset, sb, static_cast<uint64_t>(s)};
             } else {
-                (void)pal::file_pread_sync(&index_->sidecar_file(), dst, sb, ent.bp_offset, false);
+                if (!pal::file_pread_sync(&index_->sidecar_file(), dst, sb, ent.bp_offset, true)) {
+                    io_error_ = true;
+                    std::memset(dst, 0, slot_bytes_);
+                    slots_[s].flags &= ~(4u | 8u | 16u);
+                } else {
+                    if (!index_->sidecar_file().direct_io_active) {
+                        pal::file_drop_cache(&index_->sidecar_file(), ent.bp_offset, sb);
+                    }
+                    unpack_sidecar_slot_if_needed(s);
+                }
                 slots_[s].pending_reads = 0;
-                unpack_sidecar_slot_if_needed(s);
                 slots_[s].state = SlotState::READY;
             }
         } else {
@@ -509,15 +553,18 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
                 if (n_miss_reqs < 96) {
                     miss_reqs[n_miss_reqs++] = {
                         dst + index_->region_offset(r),
-                        ent.slices[r].file_offset,
-                        ent.slices[r].byte_len,
+                        ent.slices[r].aligned_off,
+                        ent.slices[r].aligned_len,
                         static_cast<uint64_t>(s)
                     };
                 } else {
                     if (!pal::file_pread_sync(&gguf_->file(), dst + index_->region_offset(r),
-                                              ent.slices[r].byte_len, ent.slices[r].file_offset, false)) {
+                                              ent.slices[r].aligned_len, ent.slices[r].aligned_off, true)) {
                         io_error_ = true;
-                        std::memset(dst + index_->region_offset(r), 0, ent.slices[r].byte_len);
+                        std::memset(dst + index_->region_offset(r), 0, ent.slices[r].aligned_len);
+                    } else if (!gguf_->file().direct_io_active) {
+                        pal::file_drop_cache(&gguf_->file(), ent.slices[r].aligned_off,
+                                             ent.slices[r].aligned_len);
                     }
                     if (--slots_[s].pending_reads == 0) slots_[s].state = SlotState::READY;
                 }
@@ -582,9 +629,13 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         }
         const uint8_t* base = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
         const ExpertEntry& ent        = index_->entry(layer, expert_ids[i]);
-        out_ptrs[i].gate              = ent.slices[0].byte_len ? (base + index_->region_offset(0)) : nullptr;
-        out_ptrs[i].up                = base + index_->region_offset(1);
-        out_ptrs[i].down              = base + index_->region_offset(2);
+        const bool has_sc             = index_->has_sidecar();
+        const size_t pad0             = has_sc ? 0u : ent.slices[0].lead_pad;
+        const size_t pad1             = has_sc ? 0u : ent.slices[1].lead_pad;
+        const size_t pad2             = has_sc ? 0u : ent.slices[2].lead_pad;
+        out_ptrs[i].gate              = ent.slices[0].byte_len ? (base + index_->region_offset(0) + pad0) : nullptr;
+        out_ptrs[i].up                = base + index_->region_offset(1) + pad1;
+        out_ptrs[i].down              = base + index_->region_offset(2) + pad2;
         out_ptrs[i].gate_type         = ent.slices[0].type;
         out_ptrs[i].up_type           = ent.slices[1].type;
         out_ptrs[i].down_type         = ent.slices[2].type;
@@ -604,9 +655,50 @@ void PhysicalStore::release_layer_leases(uint32_t layer, const uint32_t* expert_
     }
 }
 
+bool PhysicalStore::try_peek_resident_expert(uint32_t layer, uint32_t expert_id,
+                                             ExpertPtrs* out_ptrs) const noexcept {
+    if (!index_ || !out_ptrs || layer >= n_layers_ || expert_id >= n_experts_) return false;
+    const ExpertEntry& ent = index_->entry(layer, expert_id);
+    if (zero_copy_) {
+        const auto* fbase           = static_cast<const uint8_t*>(gguf_->file().mapped_base);
+        if (!fbase) return false;
+        out_ptrs->gate              = ent.slices[0].byte_len ? (fbase + ent.slices[0].file_offset) : nullptr;
+        out_ptrs->up                = fbase + ent.slices[1].file_offset;
+        out_ptrs->down              = fbase + ent.slices[2].file_offset;
+        out_ptrs->gate_type         = ent.slices[0].type;
+        out_ptrs->up_type           = ent.slices[1].type;
+        out_ptrs->down_type         = ent.slices[2].type;
+        out_ptrs->is_cold_transient = false;
+        return true;
+    }
+    if (!slot_table_ || !slots_ || !slot_arena_) return false;
+    const uint16_t s = slot_table_[static_cast<size_t>(layer) * n_experts_ + expert_id];
+    if (s == kInvalidSlot || s >= n_slots_) return false;
+    if (slots_[s].state != SlotState::READY || (slots_[s].flags & 0x0Cu) != 0) return false;
+
+    const uint8_t* base         = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
+    const bool     has_sc       = index_->has_sidecar();
+    const size_t   pad0         = has_sc ? 0u : ent.slices[0].lead_pad;
+    const size_t   pad1         = has_sc ? 0u : ent.slices[1].lead_pad;
+    const size_t   pad2         = has_sc ? 0u : ent.slices[2].lead_pad;
+    out_ptrs->gate              = ent.slices[0].byte_len ? (base + index_->region_offset(0) + pad0) : nullptr;
+    out_ptrs->up                = base + index_->region_offset(1) + pad1;
+    out_ptrs->down              = base + index_->region_offset(2) + pad2;
+    out_ptrs->gate_type         = ent.slices[0].type;
+    out_ptrs->up_type           = ent.slices[1].type;
+    out_ptrs->down_type         = ent.slices[2].type;
+    out_ptrs->is_cold_transient = false;
+    return true;
+}
+
 uint64_t PhysicalStore::trim_memory(uint64_t target_free_bytes) noexcept {
     if (zero_copy_ || !slot_arena_ || target_free_bytes == 0) return 0;
-    if (io_q_) pal::io_queue_WaitAll(io_q_);
+    if (io_q_) {
+        while (pal::io_queue_in_flight(io_q_) > 0) {
+            drain_completed_io(true);
+        }
+        drain_completed_io(false);
+    }
 
     uint64_t reclaimed = 0;
     for (int32_t s = static_cast<int32_t>(n_hot_slots_) - 1;

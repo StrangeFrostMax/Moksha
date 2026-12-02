@@ -16,9 +16,27 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
     if (!entries_) return false;
     std::memset(entries_, 0, total_entries * sizeof(ExpertEntry));
 
-    size_t max_len[3]  = {0, 0, 0};
-    uint64_t sum_bytes = 0;
+    size_t max_env_len[3] = {0, 0, 0};
+    uint64_t sum_bytes    = 0;
+    const uint64_t fsize  = gguf.file().file_size;
     char tname[96];
+
+    auto init_slice = [fsize](uint64_t foff, uint32_t blen, GgmlType t) noexcept -> ExpertSlice {
+        ExpertSlice sl{};
+        sl.file_offset = foff;
+        sl.byte_len    = blen;
+        sl.type        = t;
+        if (blen > 0) {
+            sl.aligned_off = foff & ~uint64_t(kSectorSize - 1);
+            sl.lead_pad    = static_cast<uint16_t>(foff - sl.aligned_off);
+            size_t env     = align_up(static_cast<size_t>(sl.lead_pad) + blen, kSectorSize);
+            if (fsize > sl.aligned_off && sl.aligned_off + env > fsize) {
+                env = static_cast<size_t>(fsize - sl.aligned_off);
+            }
+            sl.aligned_len = static_cast<uint32_t>(env);
+        }
+        return sl;
+    };
 
     for (uint32_t l = 0; l < n_layers_; ++l) {
         if (l < hp.n_layers) {
@@ -51,41 +69,43 @@ bool ExpertIndex::init(const GgufReader& gguf, const ModelHParams& hp, StaticAre
             if (packed_3d) {
                 if (has_gate_) {
                     const uint32_t gb = static_cast<uint32_t>(tg_3d->byte_size / n_experts_);
-                    ent.slices[0]     = {tg_3d->abs_offset + static_cast<uint64_t>(e) * gb, gb, tg_3d->type};
+                    ent.slices[0]     = init_slice(tg_3d->abs_offset + static_cast<uint64_t>(e) * gb, gb, tg_3d->type);
                 }
                 const uint32_t ub = static_cast<uint32_t>(tu_3d->byte_size / n_experts_);
                 const uint32_t db = static_cast<uint32_t>(td_3d->byte_size / n_experts_);
-                ent.slices[1]     = {tu_3d->abs_offset + static_cast<uint64_t>(e) * ub, ub, tu_3d->type};
-                ent.slices[2]     = {td_3d->abs_offset + static_cast<uint64_t>(e) * db, db, td_3d->type};
+                ent.slices[1]     = init_slice(tu_3d->abs_offset + static_cast<uint64_t>(e) * ub, ub, tu_3d->type);
+                ent.slices[2]     = init_slice(td_3d->abs_offset + static_cast<uint64_t>(e) * db, db, td_3d->type);
             } else {
                 if (has_gate_) {
                     std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.%u.weight", l, e);
                     const GgufTensorInfo* tg = gguf.find_tensor(tname);
                     if (!tg) return false;
-                    ent.slices[0] = {tg->abs_offset, static_cast<uint32_t>(tg->byte_size), tg->type};
+                    ent.slices[0] = init_slice(tg->abs_offset, static_cast<uint32_t>(tg->byte_size), tg->type);
                 }
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.%u.weight", l, e);
                 const GgufTensorInfo* tu = gguf.find_tensor(tname);
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.%u.weight", l, e);
                 const GgufTensorInfo* td = gguf.find_tensor(tname);
                 if (!tu || !td) return false;
-                ent.slices[1] = {tu->abs_offset, static_cast<uint32_t>(tu->byte_size), tu->type};
-                ent.slices[2] = {td->abs_offset, static_cast<uint32_t>(td->byte_size), td->type};
+                ent.slices[1] = init_slice(tu->abs_offset, static_cast<uint32_t>(tu->byte_size), tu->type);
+                ent.slices[2] = init_slice(td->abs_offset, static_cast<uint32_t>(td->byte_size), td->type);
             }
 
             for (int s = 0; s < 3; ++s) {
-                if (ent.slices[s].byte_len > max_len[s]) max_len[s] = ent.slices[s].byte_len;
+                const size_t full_env = align_up(
+                    static_cast<size_t>(ent.slices[s].lead_pad) + ent.slices[s].byte_len, kSectorSize);
+                if (full_env > max_env_len[s]) max_env_len[s] = full_env;
                 sum_bytes += ent.slices[s].byte_len;
             }
         }
     }
 
     region_off_[0]      = 0;
-    region_len_[0]      = align_up(max_len[0], kCacheLine);
+    region_len_[0]      = align_up(max_env_len[0], kSectorSize);
     region_off_[1]      = region_off_[0] + region_len_[0];
-    region_len_[1]      = align_up(max_len[1], kCacheLine);
+    region_len_[1]      = align_up(max_env_len[1], kSectorSize);
     region_off_[2]      = region_off_[1] + region_len_[1];
-    region_len_[2]      = align_up(max_len[2], kCacheLine);
+    region_len_[2]      = align_up(max_env_len[2], kSectorSize);
     slot_bytes_         = align_up(region_off_[2] + region_len_[2], kSectorSize);
     total_expert_bytes_ = sum_bytes;
 

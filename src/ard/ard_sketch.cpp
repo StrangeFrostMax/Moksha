@@ -58,8 +58,9 @@ bool build_ard_layer_meta(const KernelTable& kernels, GgmlType gate_type, const 
     // 4-step Simultaneous Power Iteration across all M panels of W_down [d_model x (n_panels*256)]
     // Step 0 simultaneously accumulates exact Frobenius norm ||W_down[:, p]||_F!
     const size_t down_row_bytes = ggml_row_bytes(down_type, n_ff);
+    const int    n_iters        = build_track_c_sketch ? 4 : 1;
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < n_iters; ++iter) {
         std::memset(v_next, 0, static_cast<size_t>(n_panels) * 256 * sizeof(float));
         std::memset(u_norm_sq, 0, static_cast<size_t>(n_panels) * sizeof(double));
 

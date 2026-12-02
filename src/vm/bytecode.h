@@ -1,6 +1,7 @@
 #ifndef MOKSHA_VM_BYTECODE_H
 #define MOKSHA_VM_BYTECODE_H
 
+#include "include/moksha.h"
 #include "src/ard/ard_sketch.h"
 #include "src/core/arena.h"
 #include "src/gguf/arch_registry.h"
@@ -116,7 +117,7 @@ struct ModelBindings {
 };
 
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
-                            const KernelTable& kernels, bool build_ard_track_c,
+                            const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
                             const bool* stream_dense_ffn = nullptr) noexcept;

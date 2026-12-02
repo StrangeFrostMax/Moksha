@@ -48,10 +48,14 @@ public:
     DensePingPongStore& operator=(const DensePingPongStore&) = delete;
 
     bool init(const GgufReader& gguf, const ModelHParams& hp, const Plan& plan,
-              uint32_t io_threads, StaticArena& arena) noexcept;
+              uint32_t io_threads, StaticArena& arena,
+              const char* sidecar_path = nullptr, bool try_direct_io = false,
+              float bitplane_tail_threshold = 0.0f) noexcept;
     void shutdown() noexcept;
 
     bool     enabled() const noexcept { return active_; }
+    bool     has_sidecar() const noexcept { return bp_active_; }
+    uint64_t plane0_reads() const noexcept { return plane0_reads_; }
     uint32_t total_dense_layers() const noexcept { return n_dense_layers_; }
     uint32_t pinned_count() const noexcept { return n_pinned_; }
     uint32_t streamed_count() const noexcept { return n_streamed_; }
@@ -104,31 +108,46 @@ private:
 
     struct LayerDmaDesc {
         CompExtent comp[3]{}; // 0: gate (optional), 1: up, 2: down
+        GgmlType   comp_type[3]{};
         size_t     raw_total_bytes = 0;
+        uint64_t   bp_offset       = 0;
+        uint32_t   bp_plane0_bytes = 0;
+        uint32_t   bp_slot_bytes   = 0;
+        bool       bp_two_plane    = false;
     };
 
     struct PingPongSlot {
         uint8_t* base           = nullptr;
+        uint8_t* bp_raw         = nullptr;
         int32_t  loaded_ord     = -1;
         uint32_t pending_reqs   = 0;
         bool     ready          = false;
         bool     leased         = false;
         bool     was_prefetched = false;
+        bool     needs_unpack   = false;
+        bool     is_plane0_only = false;
         uint32_t epoch          = 0;
     };
 
+    void unpack_slot_if_needed(uint32_t s) noexcept;
     void drain_completions(bool wait_at_least_one) noexcept;
     void dispatch_ord(uint32_t ord, bool is_prefetch) noexcept;
 
     bool               active_         = false;
+    bool               bp_active_      = false;
+    bool               bp_plane0_mode_ = false;
     bool               io_error_       = false;
     uint32_t           n_layers_       = 0;
     uint32_t           n_dense_layers_ = 0;
     uint32_t           n_pinned_       = 0;
     uint32_t           n_streamed_     = 0;
     size_t             slot_stride_    = 0;
+    size_t             bp_raw_stride_  = 0;
     uint32_t           epoch_counter_  = 1;
+    uint64_t           plane0_reads_   = 0;
 
+    const GgufReader*  gguf_           = nullptr;
+    pal::FileHandle    bp_file_{};
     pal::AsyncIoQueue* io_q_           = nullptr;
     PingPongSlot       slots_[2]{};
 

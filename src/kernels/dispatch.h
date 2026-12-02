@@ -102,6 +102,16 @@ void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_
 void fill_arm_neon_base_kernels(KernelTable* tbl) noexcept;
 void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept;
 void fill_arm_i8mm_kernels(KernelTable* tbl) noexcept;
+void neon_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
+void neon_quantize_row_q8_K(const float* x, block_q8_K* out_q8,
+                            size_t k, uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
+void neon_quantize_row_q8_0(const float* x, block_q8_0* out_q8,
+                            size_t k, uint64_t* out_exact_zero_mask) noexcept;
+void arm_gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
+                         const float* x_f32_batch, size_t x_f32_stride,
+                         const block_q8_K* x_q8k_batch, const block_q8_0* x_q80_batch,
+                         float* y_batch, size_t y_stride, size_t batch_m,
+                         size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept;
 #endif
 
 void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
@@ -113,6 +123,48 @@ void gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
                      const block_q8_K* x_q8k_batch, const block_q8_0* x_q80_batch,
                      float* y_batch, size_t y_stride, size_t batch_m,
                      size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept;
+
+// Multi-word (up to 256 panels / k <= 65,536) superblock-skipping GEMV wrapper
+inline void gemv_rows_mask256(const KernelTable& kt, GgmlType w_type, const void* w_rows,
+                              const float* x_f32, const block_q8_K* x_q8k, const block_q8_0* x_q80,
+                              float* y_out, size_t n_rows, size_t k,
+                              const uint64_t* zero_words, bool is_cold_stream) noexcept {
+    if (!zero_words || k <= 16384 || (k % QK_K) != 0) {
+        kt.gemv_rows(w_type, w_rows, x_f32, x_q8k, x_q80, y_out, n_rows, k,
+                     zero_words ? zero_words[0] : 0ULL, is_cold_stream);
+        return;
+    }
+    if ((zero_words[0] | zero_words[1] | zero_words[2] | zero_words[3]) == 0ULL) {
+        kt.gemv_rows(w_type, w_rows, x_f32, x_q8k, x_q80, y_out, n_rows, k, 0ULL, is_cold_stream);
+        return;
+    }
+    const size_t full_rb     = ggml_row_bytes(w_type, k);
+    const size_t chunk16k_rb = ggml_row_bytes(w_type, 16384);
+    const size_t n_chunks    = (k + 16383) / 16384;
+    const auto*  w_base      = static_cast<const uint8_t*>(w_rows);
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const uint8_t* wr = w_base + r * full_rb;
+        float acc = 0.0f;
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const size_t c_off      = c * 16384;
+            const size_t ck         = (c_off + 16384 <= k) ? 16384 : (k - c_off);
+            const uint64_t zm       = (c < 4) ? zero_words[c] : 0ULL;
+            const size_t np_c       = ck / QK_K;
+            const uint64_t all_mask = (np_c >= 64) ? ~uint64_t(0) : ((uint64_t(1) << np_c) - 1u);
+            if ((zm & all_mask) == all_mask) continue;
+
+            float part = 0.0f;
+            kt.gemv_rows(w_type, wr + c * chunk16k_rb,
+                         x_f32 ? (x_f32 + c_off) : nullptr,
+                         x_q8k ? (x_q8k + c * 64) : nullptr,
+                         x_q80 ? (x_q80 + c * 512) : nullptr,
+                         &part, 1, ck, zm, is_cold_stream);
+            acc += part;
+        }
+        y_out[r] = acc;
+    }
+}
 
 // PrismML Bonsai normalized Sylvester Walsh-Hadamard online rotations
 void prism_fwht_forward(const float* src, float* dst, uint32_t k, uint32_t block_size,

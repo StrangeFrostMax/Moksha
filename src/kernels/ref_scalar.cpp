@@ -940,7 +940,7 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
         for (size_t i = 0; i < n; ++i) {
             const float g = gate[i];
             const float gelu = 0.5f * g * (1.0f + std::tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
-            out[i] = gelu * up[i];
+            out[i] = up ? (gelu * up[i]) : gelu;
         }
         return;
     }
@@ -984,6 +984,8 @@ void scalar_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_
             kt.gemv_rows(gate_t, g_ptr + r * gate_rb, x_f32, x_q8k, x_q80,
                          g_tile, chunk, n_embd, x_zero_mask, is_cold_stream);
             kt.act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
+        } else if (act == ActKind::GELU) {
+            kt.act_fused(ActKind::GELU, u_tile, nullptr, hidden_out + r, chunk, kt.swiglu_limit);
         } else {
             kt.act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }
@@ -1063,6 +1065,13 @@ void gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
         avx2_gemm_batch_rows(kt, w_type, w_rows, x_f32_batch, x_f32_stride,
                              x_q8k_batch, x_q80_batch, y_batch, y_stride,
                              batch_m, n_rows, k, zero_masks);
+        return;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (kt.rmsnorm == &neon_rmsnorm) {
+        arm_gemm_batch_rows(kt, w_type, w_rows, x_f32_batch, x_f32_stride,
+                            x_q8k_batch, x_q80_batch, y_batch, y_stride,
+                            batch_m, n_rows, k, zero_masks);
         return;
     }
 #endif

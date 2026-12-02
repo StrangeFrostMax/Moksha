@@ -443,6 +443,146 @@ MOKSHA_KV_AVX2 void avx2_madd_f32(float weight, const float* vf, uint32_t head_d
     }
     for (; i < head_dim; ++i) acc[i] += weight * vf[i];
 }
+
+MOKSHA_KV_AVX2 void avx2_madd_lloyd4_block32(float ws, const uint8_t* nib16, float* acc32,
+                                             __m256 lut_lo, __m256 lut_hi) noexcept {
+    const __m256  vws  = _mm256_set1_ps(ws);
+    const __m128i q16  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(nib16));
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+    const __m128i qlo  = _mm_and_si128(q16, m0f);
+    const __m128i qhi  = _mm_and_si128(_mm_srli_epi16(q16, 4), m0f);
+
+    auto madd8 = [&](__m128i idx8, float* dst) MOKSHA_KV_AVX2 {
+        const __m256i idx32 = _mm256_cvtepu8_epi32(idx8);
+        const __m256  clo   = _mm256_permutevar8x32_ps(lut_lo, idx32);
+        const __m256  chi   = _mm256_permutevar8x32_ps(lut_hi, idx32);
+        const __m256  sel   = _mm256_castsi256_ps(_mm256_slli_epi32(idx32, 28));
+        const __m256  cent  = _mm256_blendv_ps(clo, chi, sel);
+        _mm256_storeu_ps(dst, _mm256_fmadd_ps(vws, cent, _mm256_loadu_ps(dst)));
+    };
+
+    madd8(qlo,                        acc32 + 0);
+    madd8(_mm_srli_si128(qlo, 8),     acc32 + 8);
+    madd8(qhi,                        acc32 + 16);
+    madd8(_mm_srli_si128(qhi, 8),     acc32 + 24);
+}
+
+MOKSHA_KV_AVX2 void avx2_madd_roto4(float weight, const BlockRoto4* v_r4, uint32_t nb, float* acc) noexcept {
+    const __m256 lut_lo = _mm256_loadu_ps(kLloydMax4_F32 + 0);
+    const __m256 lut_hi = _mm256_loadu_ps(kLloydMax4_F32 + 8);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float ws = weight * fp16_to_fp32(v_r4[b].sigma_fp16);
+        avx2_madd_lloyd4_block32(ws, v_r4[b].nibbles, acc + b * 32, lut_lo, lut_hi);
+    }
+}
+
+MOKSHA_KV_AVX2 void avx2_madd_turbo4(float weight, const uint8_t* v_t4, uint32_t nb, float* acc) noexcept {
+    uint16_t sig_h = 0;
+    std::memcpy(&sig_h, v_t4, sizeof(uint16_t));
+    const float ws = weight * fp16_to_fp32(sig_h);
+    const uint8_t* nib = v_t4 + sizeof(uint16_t);
+    const __m256 lut_lo = _mm256_loadu_ps(kLloydMax4_F32 + 0);
+    const __m256 lut_hi = _mm256_loadu_ps(kLloydMax4_F32 + 8);
+    for (uint32_t b = 0; b < nb; ++b) {
+        avx2_madd_lloyd4_block32(ws, nib + b * 16, acc + b * 32, lut_lo, lut_hi);
+    }
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+inline int32_t neon_dot_s8x32(int8x16_t a0, int8x16_t a1, int8x16_t b0, int8x16_t b1) noexcept {
+    int16x8_t p0 = vmull_s8(vget_low_s8(a0),  vget_low_s8(b0));
+    p0           = vmlal_s8(p0, vget_high_s8(a0), vget_high_s8(b0));
+    int16x8_t p1 = vmull_s8(vget_low_s8(a1),  vget_low_s8(b1));
+    p1           = vmlal_s8(p1, vget_high_s8(a1), vget_high_s8(b1));
+    return vaddlvq_s16(p0) + vaddlvq_s16(p1);
+}
+
+float neon_dot_roto4(const block_q8_0* q_q8, const BlockRoto4* k_r4, uint32_t nb) noexcept {
+    const int8x16_t  lut = vld1q_s8(kLloydMax4_S8);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float dq        = fp16_to_fp32(q_q8[b].d);
+        const float sigma     = fp16_to_fp32(k_r4[b].sigma_fp16);
+        const uint8x16_t q16  = vld1q_u8(k_r4[b].nibbles);
+        const int8x16_t k0    = vqtbl1q_s8(lut, vandq_u8(q16, m0f));
+        const int8x16_t k1    = vqtbl1q_s8(lut, vshrq_n_u8(q16, 4));
+        const int32_t dot_i32 = neon_dot_s8x32(k0, k1, vld1q_s8(q_q8[b].qs + 0), vld1q_s8(q_q8[b].qs + 16));
+        total += (dq * sigma * kLloydMax4_S8Scale) * static_cast<float>(dot_i32);
+    }
+    return total;
+}
+
+float neon_dot_turbo4(const block_q8_0* q_q8, const uint8_t* k_t4, uint32_t nb) noexcept {
+    uint16_t sig_h = 0;
+    std::memcpy(&sig_h, k_t4, sizeof(uint16_t));
+    const float sigma     = fp16_to_fp32(sig_h) * kLloydMax4_S8Scale;
+    const uint8_t* nib    = k_t4 + sizeof(uint16_t);
+    const int8x16_t  lut  = vld1q_s8(kLloydMax4_S8);
+    const uint8x16_t m0f  = vdupq_n_u8(0x0F);
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float dq        = fp16_to_fp32(q_q8[b].d);
+        const uint8x16_t q16  = vld1q_u8(nib + b * 16);
+        const int8x16_t k0    = vqtbl1q_s8(lut, vandq_u8(q16, m0f));
+        const int8x16_t k1    = vqtbl1q_s8(lut, vshrq_n_u8(q16, 4));
+        const int32_t dot_i32 = neon_dot_s8x32(k0, k1, vld1q_s8(q_q8[b].qs + 0), vld1q_s8(q_q8[b].qs + 16));
+        total += dq * static_cast<float>(dot_i32);
+    }
+    return total * sigma;
+}
+
+#if !defined(_MSC_VER)
+float neon_dot_fp16(const float* q_f32, const uint16_t* kh, uint32_t head_dim) noexcept {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    uint32_t i = 0;
+    for (; i + 8 <= head_dim; i += 8) {
+        const uint16x8_t h8 = vld1q_u16(kh + i);
+        acc0 = vfmaq_f32(acc0, vld1q_f32(q_f32 + i),     vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h8))));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(q_f32 + i + 4), vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h8))));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < head_dim; ++i) sum += q_f32[i] * fp16_to_fp32(kh[i]);
+    return sum;
+}
+
+void neon_madd_fp16(float weight, const uint16_t* vh, uint32_t head_dim, float* acc) noexcept {
+    const float32x4_t vw = vdupq_n_f32(weight);
+    uint32_t i = 0;
+    for (; i + 8 <= head_dim; i += 8) {
+        const uint16x8_t h8 = vld1q_u16(vh + i);
+        vst1q_f32(acc + i,     vfmaq_f32(vld1q_f32(acc + i),     vw, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h8)))));
+        vst1q_f32(acc + i + 4, vfmaq_f32(vld1q_f32(acc + i + 4), vw, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h8)))));
+    }
+    for (; i < head_dim; ++i) acc[i] += weight * fp16_to_fp32(vh[i]);
+}
+#endif
+
+void neon_madd_f32(float weight, const float* vf, uint32_t head_dim, float* acc) noexcept {
+    const float32x4_t vw = vdupq_n_f32(weight);
+    uint32_t i = 0;
+    for (; i + 4 <= head_dim; i += 4) {
+        vst1q_f32(acc + i, vfmaq_f32(vld1q_f32(acc + i), vw, vld1q_f32(vf + i)));
+    }
+    for (; i < head_dim; ++i) acc[i] += weight * vf[i];
+}
+
+void neon_madd_lloyd4_block32(float ws_s8, const uint8_t* nib16, float* acc32, int8x16_t lut) noexcept {
+    const float32x4_t vws = vdupq_n_f32(ws_s8);
+    const uint8x16_t  q16 = vld1q_u8(nib16);
+    const int8x16_t   v0  = vqtbl1q_s8(lut, vandq_u8(q16, vdupq_n_u8(0x0F)));
+    const int8x16_t   v1  = vqtbl1q_s8(lut, vshrq_n_u8(q16, 4));
+    auto madd16 = [&](int8x16_t s8, float* dst) {
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(s8));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(s8));
+        vst1q_f32(dst + 0,  vfmaq_f32(vld1q_f32(dst + 0),  vws, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)))));
+        vst1q_f32(dst + 4,  vfmaq_f32(vld1q_f32(dst + 4),  vws, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)))));
+        vst1q_f32(dst + 8,  vfmaq_f32(vld1q_f32(dst + 8),  vws, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)))));
+        vst1q_f32(dst + 12, vfmaq_f32(vld1q_f32(dst + 12), vws, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)))));
+    };
+    madd16(v0, acc32 + 0);
+    madd16(v1, acc32 + 16);
+}
 #endif
 
 } // namespace
@@ -680,6 +820,8 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
         if (detect_cpu_features().has_avx2 && detect_cpu_features().has_f16c) {
             return avx2_dot_fp16(q_rot_f32, kh, head_dim);
         }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER)
+        return neon_dot_fp16(q_rot_f32, kh, head_dim);
 #endif
         float sum = 0.0f;
         for (uint32_t i = 0; i < head_dim; ++i) sum += q_rot_f32[i] * fp16_to_fp32(kh[i]);
@@ -700,6 +842,13 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
         if (mode == MOKSHA_KV_TURBO3) {
             return avx2_dot_turbo3(q_rot_f32, static_cast<const uint8_t*>(k_compressed), head_dim);
         }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (q_rot_q8 && mode == MOKSHA_KV_ROTO4) {
+        return neon_dot_roto4(q_rot_q8, static_cast<const BlockRoto4*>(k_compressed), head_dim / 32);
+    }
+    if (q_rot_q8 && mode == MOKSHA_KV_TURBO4) {
+        return neon_dot_turbo4(q_rot_q8, static_cast<const uint8_t*>(k_compressed), head_dim / 32);
     }
 #endif
 
@@ -749,10 +898,47 @@ void madd_rotated_value(moksha_kv_mode_t mode, float weight, const void* v_compr
             avx2_madd_fp16(weight, vh, head_dim, acc_rot);
             return;
         }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER)
+        neon_madd_fp16(weight, vh, head_dim, acc_rot);
+        return;
 #endif
         for (uint32_t i = 0; i < head_dim; ++i) acc_rot[i] += weight * fp16_to_fp32(vh[i]);
         return;
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (detect_cpu_features().has_avx2) {
+        if (mode == MOKSHA_KV_ROTO4) {
+            avx2_madd_roto4(weight, static_cast<const BlockRoto4*>(v_compressed), head_dim / 32, acc_rot);
+            return;
+        }
+        if (mode == MOKSHA_KV_TURBO4) {
+            avx2_madd_turbo4(weight, static_cast<const uint8_t*>(v_compressed), head_dim / 32, acc_rot);
+            return;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (mode == MOKSHA_KV_ROTO4) {
+        const auto* v_r4    = static_cast<const BlockRoto4*>(v_compressed);
+        const int8x16_t lut = vld1q_s8(kLloydMax4_S8);
+        for (uint32_t b = 0; b < head_dim / 32; ++b) {
+            neon_madd_lloyd4_block32(weight * fp16_to_fp32(v_r4[b].sigma_fp16) * kLloydMax4_S8Scale,
+                                     v_r4[b].nibbles, acc_rot + b * 32, lut);
+        }
+        return;
+    }
+    if (mode == MOKSHA_KV_TURBO4) {
+        const auto* bytes = static_cast<const uint8_t*>(v_compressed);
+        uint16_t sig_h = 0;
+        std::memcpy(&sig_h, bytes, sizeof(uint16_t));
+        const float ws_s8   = weight * fp16_to_fp32(sig_h) * kLloydMax4_S8Scale;
+        const uint8_t* nib  = bytes + sizeof(uint16_t);
+        const int8x16_t lut = vld1q_s8(kLloydMax4_S8);
+        for (uint32_t b = 0; b < head_dim / 32; ++b) {
+            neon_madd_lloyd4_block32(ws_s8, nib + b * 16, acc_rot + b * 32, lut);
+        }
+        return;
+    }
+#endif
     MOKSHA_ASSERT(head_dim <= 1024, "head_dim exceeds 1024 in madd_rotated_value");
     float tmp[1024];
     decode_rotated_kv(mode, v_compressed, head_dim, tmp);
@@ -761,6 +947,9 @@ void madd_rotated_value(moksha_kv_mode_t mode, float weight, const void* v_compr
         avx2_madd_f32(weight, tmp, head_dim, acc_rot);
         return;
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    neon_madd_f32(weight, tmp, head_dim, acc_rot);
+    return;
 #endif
     for (uint32_t i = 0; i < head_dim; ++i) {
         acc_rot[i] += weight * tmp[i];

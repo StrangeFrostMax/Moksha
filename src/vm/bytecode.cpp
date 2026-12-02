@@ -79,7 +79,7 @@ const float* bind_vec_f32(const GgufReader& gguf, const ModelHParams& hp, const 
 
 bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ffn,
                           const GgufReader& gguf, const ModelHParams& hp,
-                          const KernelTable& kernels, bool build_ard_track_c,
+                          const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                           StaticArena& arena, LayerBindings* out_lb,
                           char* err_buf, size_t err_cap) noexcept {
     LayerBindings& lb = *out_lb;
@@ -299,31 +299,40 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
                 return false;
             }
 
+    const bool need_ard_meta    = (ard_mode == MOKSHA_ARD_CERT_FROBENIUS ||
+                                   ard_mode == MOKSHA_ARD_STATELESS_GATE ||
+                                   ard_mode == MOKSHA_ARD_STATEFUL_UCB);
+    const bool build_ard_track_c = (ard_mode == MOKSHA_ARD_STATEFUL_UCB);
+
             if ((lb.w_up.rows % 256 == 0) && !lb.w_up.hadamard_fwd && !lb.w_down.hadamard_fwd) {
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-                const GgufTensorInfo* tg = gguf.find_tensor(name);
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-                const GgufTensorInfo* tu = gguf.find_tensor(name);
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-                const GgufTensorInfo* td = gguf.find_tensor(name);
-                if (tu && td) {
-                    const size_t sg  = tg ? static_cast<size_t>(tg->byte_size) : 0u;
-                    const size_t su  = static_cast<size_t>(tu->byte_size);
-                    const size_t sd  = static_cast<size_t>(td->byte_size);
-                    const size_t tot = sg + su + sd;
-                    uint8_t* tmp = static_cast<uint8_t*>(pal::vm_alloc(tot));
-                    if (tmp) {
-                        const void* pg = nullptr;
-                        if (tg && sg > 0 && gguf.read_tensor_bytes(tg, tmp)) pg = tmp;
-                        if (gguf.read_tensor_bytes(tu, tmp + sg) &&
-                            gguf.read_tensor_bytes(td, tmp + sg + su)) {
-                            (void)build_ard_layer_meta(kernels, lb.w_gate.type, pg,
-                                                       lb.w_up.type, tmp + sg,
-                                                       lb.w_down.type, tmp + sg + su,
-                                                       hp.d_model, lb.w_up.rows,
-                                                       build_ard_track_c, arena, &lb.ard_meta);
+                lb.ard_meta.n_panels = lb.w_up.rows / 256;
+                lb.ard_meta.d_model  = hp.d_model;
+                if (need_ard_meta) {
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                    const GgufTensorInfo* tg = gguf.find_tensor(name);
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                    const GgufTensorInfo* tu = gguf.find_tensor(name);
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                    const GgufTensorInfo* td = gguf.find_tensor(name);
+                    if (tu && td) {
+                        const size_t sg  = tg ? static_cast<size_t>(tg->byte_size) : 0u;
+                        const size_t su  = static_cast<size_t>(tu->byte_size);
+                        const size_t sd  = static_cast<size_t>(td->byte_size);
+                        const size_t tot = sg + su + sd;
+                        uint8_t* tmp = static_cast<uint8_t*>(pal::vm_alloc(tot));
+                        if (tmp) {
+                            const void* pg = nullptr;
+                            if (tg && sg > 0 && gguf.read_tensor_bytes(tg, tmp)) pg = tmp;
+                            if (gguf.read_tensor_bytes(tu, tmp + sg) &&
+                                gguf.read_tensor_bytes(td, tmp + sg + su)) {
+                                (void)build_ard_layer_meta(kernels, lb.w_gate.type, pg,
+                                                           lb.w_up.type, tmp + sg,
+                                                           lb.w_down.type, tmp + sg + su,
+                                                           hp.d_model, lb.w_up.rows,
+                                                           build_ard_track_c, arena, &lb.ard_meta);
+                            }
+                            pal::vm_free(tmp, tot);
                         }
-                        pal::vm_free(tmp, tot);
                     }
                 }
             }
@@ -345,9 +354,16 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
 
     if (lb.w_up.ptr && lb.w_down.ptr && (lb.w_up.rows % 256 == 0) &&
         !lb.w_up.hadamard_fwd && !lb.w_down.hadamard_fwd) {
-        (void)build_ard_layer_meta(kernels, lb.w_gate.type, lb.w_gate.ptr,
-                                   lb.w_up.type, lb.w_up.ptr, lb.w_down.type, lb.w_down.ptr,
-                                   hp.d_model, lb.w_up.rows, build_ard_track_c, arena, &lb.ard_meta);
+        lb.ard_meta.n_panels = lb.w_up.rows / 256;
+        lb.ard_meta.d_model  = hp.d_model;
+        if (ard_mode == MOKSHA_ARD_CERT_FROBENIUS ||
+            ard_mode == MOKSHA_ARD_STATELESS_GATE ||
+            ard_mode == MOKSHA_ARD_STATEFUL_UCB) {
+            (void)build_ard_layer_meta(kernels, lb.w_gate.type, lb.w_gate.ptr,
+                                       lb.w_up.type, lb.w_up.ptr, lb.w_down.type, lb.w_down.ptr,
+                                       hp.d_model, lb.w_up.rows,
+                                       ard_mode == MOKSHA_ARD_STATEFUL_UCB, arena, &lb.ard_meta);
+        }
     }
     return true;
 }
@@ -355,7 +371,7 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
 } // namespace
 
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
-                            const KernelTable& kernels, bool build_ard_track_c,
+                            const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
                             const bool* stream_dense_ffn) noexcept {
@@ -405,7 +421,7 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         LayerBindings& lb = out_bindings->layers[l];
         const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
         if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
-                                  build_ard_track_c, arena, &lb, err_buf, err_cap)) {
+                                  ard_mode, arena, &lb, err_buf, err_cap)) {
             return false;
         }
 
@@ -435,7 +451,7 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
 
         if (has_eh && nx.enorm_f32 && nx.hnorm_f32 &&
             compile_single_layer(il, /*force_full_attn=*/true, /*stream_dense_ffn=*/false,
-                                 gguf, hp, kernels, false, arena, &nx.block, nullptr, 0)) {
+                                 gguf, hp, kernels, MOKSHA_ARD_OFF, arena, &nx.block, nullptr, 0)) {
             std::snprintf(name, sizeof(name), "blk.%u.nextn.embed_tokens.weight", il);
             if (!bind_resident_tensor(gguf, hp, name, arena, &nx.embed_tokens)) {
                 nx.embed_tokens       = out_bindings->tok_embd;
