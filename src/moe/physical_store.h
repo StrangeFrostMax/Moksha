@@ -42,6 +42,14 @@ public:
               StaticArena& arena, float bitplane_tail_threshold = 0.0f,
               const ExpertPolicyConfig* policy = nullptr) noexcept;
 
+    // v1.7 GPU half: attach an expert-mirror owner. When set, every expert lease
+    // whose id is in the affinity's hot set is dequantized into its F32 mirror at
+    // acquire time -- the one moment the weights are already resident, so the copy
+    // needs no second disk read. Null (the default) leaves behaviour byte-identical.
+    //
+    // Forward-declared here so physical_store does not depend on the Vulkan headers.
+    void set_expert_mirror(class VulkanExpertAffinity* aff) noexcept { expert_mirror_ = aff; }
+
     // Observation hook from the engine's routing step (activation heat + leases).
     void observe_route(uint32_t layer, const SelectedExpert* sel, uint32_t k,
                        uint32_t tick) noexcept;
@@ -140,6 +148,7 @@ private:
     uint64_t           access_tick_    = 1;
     uint32_t           stage_cursor_   = 0;
     float              bp_tail_thresh_ = 0.0f;
+    class VulkanExpertAffinity* expert_mirror_ = nullptr;
     uint64_t           plane0_reads_   = 0;
     uint64_t           plane1_upgrades_= 0;
     ExpertPolicy       policy_{};

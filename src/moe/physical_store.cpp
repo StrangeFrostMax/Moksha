@@ -1,4 +1,6 @@
 #include "src/moe/physical_store.h"
+
+#include "src/kernels/vulkan/vk_expert_affinity.h"
 #include <cstring>
 
 namespace moksha {
@@ -827,6 +829,24 @@ void PhysicalStore::release_layer_leases(uint32_t layer, const uint32_t* expert_
         const uint16_t s  = slot_table_[tidx];
         if (s != kInvalidSlot && slots_[s].lease_count > 0) {
             slots_[s].lease_count--;
+        }
+        // GPU half: mirror a hot expert into its F32 mirror while its weights are
+        // still resident in the slot we are releasing. Doing it here -- rather than
+        // at acquire time -- means the data is already in a slot, the slot cannot be
+        // reclaimed from under us mid-copy (the lease is dropped immediately after),
+        // and no second disk read is needed.
+        //
+        // MOKSHA_TODO_VULKAN_EXPERT: this feeds a mirror whose device dispatch is
+        // still unwritten (see vk_expert_affinity.cpp). Until the dispatch lands the
+        // mirror is correct but unused, which is why the whole feature stays off by
+        // default (hot_experts_per_layer == 0). It costs nothing when disabled.
+        if (expert_mirror_ != nullptr && s != kInvalidSlot &&
+            slots_[s].state == SlotState::READY) {
+            const uint8_t* gbase = static_cast<const uint8_t*>(gguf_->file().mapped_base);
+            if (gbase != nullptr) {
+                (void)expert_mirror_->mirror_expert(layer, expert_ids[i],
+                                                    index_->entry(layer, expert_ids[i]), gbase);
+            }
         }
     }
 }

@@ -53,10 +53,13 @@ not fast; its job is to be an unambiguous oracle.
 
 ---
 
-## 2b. Deliberately NOT wired into the engine yet
+## 2b. Engine wiring status
 
-`VulkanExpertAffinity` is **not instantiated by `Engine`**. It is compiled, and `Gate K` drives it
-directly. That is intentional:
+The *mirroring* half is now wired: `PhysicalStore::set_expert_mirror()` accepts an
+`VulkanExpertAffinity*`, and `release_layer_leases()` calls `mirror_expert()` when one is attached.
+The engine still does not instantiate it, because `device_ready()` is `false` and configuration
+plumbing does not exist yet — so nothing changes at runtime, and `make check` stays byte-identical
+with the feature off. That ordering is deliberate:
 
 * `device_ready()` returns `false` today, so wiring it into `moe_exec.cpp` would add a call per
   expert that always falls through to the CPU — cost without benefit on the hot path.
@@ -70,21 +73,26 @@ Wire the lifecycle (`Engine::open` / `Engine::close`, config plumbing from
 
 ## 3. TODO — in dependency order
 
-### 3.1 Wire the dequantize step (smallest unblocking change)
+### 3.1 Wire the dequantize step — **DONE** (no device required)
 
-`refresh_hot_set()` currently records a **candidate** slot and moves no bytes. The natural hook
-point is `PhysicalStore::acquire_layer_experts()`: at the moment an expert is leased its weights
-are already resident in a slot, so the copy into the mirror is nearly free.
+`VulkanExpertAffinity::mirror_expert()` dequantizes an expert's gate/up/down into its F32 mirror
+via `KernelTable::dequant_row`, laying them out `[gate][up][down]` with 256 B padding so every
+offset satisfies `minStorageBufferOffsetAlignment`. It is hooked into
+`PhysicalStore::release_layer_leases()` — the point where the weights are still resident in a slot
+and the lease is about to drop, so the copy needs no second disk read and cannot race a reclaim.
 
-- [ ] Give `VulkanExpertAffinity` a read access to `ExpertPtrs` + `ModelHParams`, or pass a
-      callback into `acquire_layer_experts()`.
-- [ ] Call `dequantize_expert_into_mirror()` for promoted candidates.
-      `KernelTable::dequant_row` already exists for every supported `GgmlType` (22 formats), so
-      this is a row loop, not new numerics.
-- [ ] Fill `gate_off` / `up_off` / `down_off` with 256-aligned offsets inside the mirror region.
-- [ ] Bump `stats_.mirror_refresh_bytes`.
+- [x] Row-loop dequantize for all 22 `GgmlType` formats (no new numerics).
+- [x] 256-byte-aligned `gate_off` / `up_off` / `down_off` inside the mirror region.
+- [x] `stats_.mirror_refresh_bytes` accounting.
+- [x] Refuses experts outside the hot set, and refuses on geometry disagreement — a slot is either
+      fully mirrored or not mirrored at all, never half-filled.
+- [x] **`Gate K9`** proves the mirror is bit-identical to an independent `dequant_row` of the same
+      GGUF, and catches a mis-strided read (verified by injecting a one-row shift).
+- [ ] Still open: validate the row/col convention against `ne[0]`/`ne[1]` per arch — the current
+      code assumes `[n_ff][d_model]` for gate/up and `[d_model][n_ff]` for down, which matches every
+      supported family but would silently produce garbage for a transposing arch.
 
-### 3.2 Give the mirror a descriptor (blocks all device work)
+### 3.2 Give the mirror a descriptor (blocks all device work — still open)
 
 `init()` documents the blocker: `vk_uma_ctx.cpp` enforces the spec *floor* of
 `maxStorageBufferRange` (128 MiB) per descriptor, and any real mirror exceeds it.

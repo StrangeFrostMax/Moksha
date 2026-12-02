@@ -1234,7 +1234,7 @@ single-binary engine can manufacture one. FlashProve-Next's verifiability goal i
 hot set selected by §24.1's activation heat is what becomes eligible for UMA offload, with
 promote/demote hysteresis and a COPE-style batch crossover instead of a static split.
 
-**Status: `Gate K` (9 checks) passes on a machine with no Vulkan ICD. It proves the decision
+**Status: `Gate K` (10 checks) passes on a machine with no Vulkan ICD. It proves the decision
 layer, not the arithmetic.** Specifically verified: mirror budget math, refusal to run
 approximate arithmetic without explicit opt-in, clean disable on arena exhaustion, heat-ranked
 promotion with hysteresis holding against a tying challenger, COPE gating (B=1 and B=7 stay on
@@ -1252,6 +1252,13 @@ Two honest constraints shaped the design, and both are load-bearing:
   quantized integer path, so the feature is gated behind `--vulkan-experts-approx` and
   `init()` **returns false without it**. The 0-byte guarantee that Gates B and J enforce is
   never weakened by a flag.
+
+The **dequantize step is implemented and verified** (`Gate K9`): a hot expert's gate/up/down are
+copied into an arena-resident F32 mirror through the production `dequant_row` path, laid out with
+256-byte-aligned offsets, and the mirror is compared **bit-for-bit** against an independent
+dequantize of the same GGUF. It hooks `PhysicalStore::release_layer_leases()`, where the weights
+are still resident, so it needs no second disk read. That is the step that moves expert weights
+into the only memory region the Vulkan path can address.
 
 Not done, and tagged in-source as `MOKSHA_TODO_VULKAN_EXPERT`: binding the mirror to a descriptor
 set, the `vkCmdDispatch` call itself, and any accuracy or throughput number. **No performance

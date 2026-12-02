@@ -2,6 +2,7 @@
 #define MOKSHA_KERNELS_VULKAN_VK_EXPERT_AFFINITY_H
 
 #include "src/core/types.h"
+#include "src/gguf/arch_registry.h"
 #include "src/kernels/vulkan/vk_loader.h"
 #include "src/moe/logical_cache.h"
 
@@ -15,9 +16,11 @@ namespace moksha {
 //      mismatch (-Wmismatched-tags) as an error under -Werror on Android NDK;
 //   2. they MUST live inside `namespace moksha`, or every method below silently
 //      refers to ::ExpertPolicy and fails to match its definition.
-struct ExpertEntry;   // struct in src/moe/expert_index.h
+struct ExpertEntry;     // struct in src/moe/expert_index.h
+struct ExpertSlice;     // struct in src/moe/expert_index.h; moved to header for the mirror write
+struct KernelTable;     // struct in src/kernels/dispatch.h
 class  ExpertPolicy;  // class  in src/moe/expert_policy.h
-class  StaticArena;   // class  in src/core/arena.h
+class  StaticArena;     // class  in src/core/arena.h
 
 // ============================================================================
 // ============================================================================
@@ -185,6 +188,32 @@ public:
     // Is (layer, expert) currently mirrored, i.e. eligible for the device path?
     const ExpertMirror* find_mirror(uint32_t layer, uint32_t expert_id) const noexcept;
 
+    // Dequantize one routed expert's gate/up/down into its F32 mirror.
+    //
+    // Call this from PhysicalStore::acquire_layer_experts() at the moment the expert
+    // is leased: its weights are already resident in a slot then, so the copy is
+    // nearly free and needs no second disk read. Returns false (and leaves the
+    // mirror unwritten) on any geometry disagreement or missing slice -- never a
+    // partially-filled mirror, because a half-filled mirror would be silently
+    // multiplied into real logits.
+    //
+    // MOKSHA_TODO_VULKAN_EXPERT: the row/col convention assumed here must be
+    // validated against ne[0]/ne[1] for every supported arch when hardware lands.
+    bool mirror_expert(uint32_t layer, uint32_t expert_id, const ExpertEntry& ent,
+                       const void* gguf_base) noexcept;
+
+    // True once any expert in `layer` has a fully mirrored slot.
+    bool layer_has_mirror(uint32_t layer) const noexcept;
+
+    // Inject the kernel table used for dequantization (must outlive this object).
+    void set_kernels(const KernelTable* k) noexcept { vk_kernels_ = k; }
+
+    // Gate-only accessor for the mirror region. NOT part of the runtime contract:
+    // the device path reaches these bytes through a descriptor, never through a host
+    // pointer. Exposed so Gate K9 can verify the mirrored numerics against the file
+    // without a Vulkan device.
+    uint8_t* debug_mirror_base() noexcept { return mirror_buf_; }
+
     // COPE decision: given the number of tokens sharing this expert in a prefill
     // sweep, should this expert's GEMM go to the device?
     bool should_dispatch(uint32_t layer, uint32_t expert_id, uint32_t matched_tokens) const noexcept;
@@ -225,6 +254,14 @@ private:
                                        const ExpertEntry& ent, const void* gguf_base,
                                        ExpertMirror& out) noexcept;
 
+    // Gate-less families (ReLU^2) carry only up/down.
+    bool has_gate_for_model() const noexcept { return !(hp_.act_kind == ActKind::RELU2); }
+    size_t mirror_slot_index(uint32_t layer, uint32_t expert_id) const noexcept {
+        const uint32_t hot = cfg_.hot_experts_per_layer;
+        if (hot == 0) return 0;
+        return static_cast<size_t>(layer) * hot + (expert_id % hot);
+    }
+
     VulkanExpertConfig   cfg_{};
     VulkanUmaContext*    vk_       = nullptr;
     bool                 enabled_  = false;
@@ -234,6 +271,7 @@ private:
     size_t               mirror_region_bytes_ = 0;
     size_t               per_expert_bytes_    = 0;
     uint32_t             next_refresh_tick_   = 0;
+    const KernelTable* vk_kernels_ = nullptr;
     VulkanExpertStats    stats_{};
 };
 
