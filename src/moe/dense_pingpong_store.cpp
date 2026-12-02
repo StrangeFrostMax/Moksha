@@ -316,9 +316,13 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
             d.bp_plane0_bytes = bd.plane0_bytes;
             d.bp_slot_bytes   = bd.slot_bytes;
             d.bp_two_plane    = (bd.entry_flags & 1u) != 0;
-            if (d.bp_two_plane && bd.slot_bytes > max_bp_unpack_bytes) {
-                max_bp_unpack_bytes = bd.slot_bytes;
-            }
+            // Every sidecar-backed layer is read into sl.bp_raw, including raw-copy
+            // (one-plane) entries. Sizing this only from two-plane entries left the
+            // read buffer unallocated for raw-copy sidecars, so dispatch_ord bailed
+            // on !sl.bp_raw and the FFN weights were never loaded at all -- silent
+            // garbage output. The read length is bp_plane0_bytes for plane0-only
+            // reads and bp_slot_bytes otherwise; max() keeps both safe.
+            if (bd.slot_bytes > max_bp_unpack_bytes) max_bp_unpack_bytes = bd.slot_bytes;
         }
 
         const uint32_t ord       = n_streamed_++;

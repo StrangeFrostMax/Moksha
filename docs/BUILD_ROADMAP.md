@@ -197,7 +197,7 @@ the CI matrix. Current state: **13/13 suites passing** across 5 platforms.
 | E | `test_gateE_prism_qwen35` | PrismML bands, Hadamard v2, Qwen 3.5 MoE, MTP, 260-panel ARD |
 | KV | `test_kv_mrr` | FWHT orthogonality, needle MRR across 5 KV modes, Dense Ping-Pong 0-byte parity |
 | F | `test_gateF_hardening` | GGUF/extent hardening, ChaCha20-Poly1305 AEAD tamper refusal, odd-dim KV |
-| G | `test_gateG_dense_streaming` | Dense Ping-Pong 0-ULP parity, RAM-Spine `INV-2`, SWA/GDN rollback, BF16 |
+| G | `test_gateG_dense_streaming` | Dense Ping-Pong 0-ULP parity, RAM-Spine `INV-2`, SWA/GDN rollback, BF16, **G6 raw-copy sidecar** |
 | H | `test_gateH_elastic_context` | KV linearity to 1M, looped transformer, **secant bounds (H7d)**, **spec losslessness at depth (H7f)** |
 | I | `test_gateI_openai_server` | JSON parser, chat templates, HTTP routes, SSE framing, per-request KV isolation |
 | J | `test_gateJ_adaptive_policy` | SHA-256 vectors, expert policy, dual-band planner, 0-byte policy parity, 70% cold-read win |
@@ -269,3 +269,66 @@ are `ne=[768, 2048, 2]` and `ffn_down_exps` is `ne=[2048, 768, 2]`, i.e. exactly
 Gates A and E against the FP64 oracle but have **not** yet been exercised on a real
 checkpoint. No real-model throughput number is claimed: sandbox wall-clock timing is
 unreliable (~40-50% noise), so only correctness/parity is reported from this environment.
+
+### 4.3 Functional matrix on real checkpoints
+
+`scripts/real_model_matrix.sh` drives every real checkpoint in the workspace and
+compares output **byte-for-byte** between configurations, so "works" means
+identical text or an identical route digest -- not a zero exit code.
+Result: **21/21 checks pass** across 3 dense + 1 routed-expert checkpoint.
+
+Dense (Q4_K_M, Q6_K, Q3_K_M TinyLlama):
+
+| Check | Result |
+| :--- | :--- |
+| `RESIDENT` == `PAGED_ASYNC` | byte-identical text |
+| raw-copy `.moksha.bp` sidecar attached | byte-identical text |
+
+MoE (`Tiny-Moe`, 12 layers x 2 experts):
+
+| Check | Result |
+| :--- | :--- |
+| `RESIDENT` == `PAGED_ASYNC` | byte-identical text |
+| `--kv fp16/roto4/roto3/turbo4/turbo3` | route digest unchanged in all 5 |
+| `--ard off/cert/gate/ucb` | route digest unchanged in all 4 |
+| `--kv turbo3 --kv-top-m 16` | route digest unchanged |
+| `--expert-policy lease,victims,admission` | route digest unchanged; cold I/O **1080.2 -> 793.3 MiB**, misses **398 -> 295** |
+| `.moksha.bp` sidecar attached | byte-identical text; cold I/O 1080.2 -> 1060.7 MiB |
+
+That last row is the first confirmation of Gate J's adaptive-residency claim on
+**real** weights rather than a synthetic fixture: a ~27% cold-read reduction with
+bit-identical routing.
+
+Decode throughput on this 2-core sandbox host, paged regime, for reference only
+(the absolute values are not meaningful -- see the timing caveat above):
+
+| Checkpoint | tok/s |
+| :--- | :--- |
+| Tiny-Moe (12 layers/token, routed) | 5.5 |
+| Tiny-LLM.* (single-layer toy) | 1692 - 2154 |
+| tinyllama-15M (6 layers) | 458 - 493 |
+
+### 4.4 Fixed: raw-copy dense sidecar produced garbage silently
+
+Found by the matrix above, on real checkpoints; **not** found by any existing gate.
+
+Symptom: attaching a `.moksha.bp` sidecar to a dense checkpoint whose FFN tensors
+are not `Q4_0`/`Q4_K` turned coherent output into fluent-looking garbage
+(`"...by the bank.alousoneorsoryories incessopoundingley..."`). `RESIDENT` +
+sidecar was correct; only `PAGED_ASYNC` + sidecar was wrong.
+
+Cause: the sidecar stores non-`Q4_0`/`Q4_K` tensors as a raw contiguous copy
+(`entry_flags == 0`). `DensePingPongStore` sized its sidecar read buffer
+(`max_bp_unpack_bytes`) **only from two-plane entries**, so for a raw-copy sidecar
+that buffer was never allocated. `dispatch_ord` then returned early on
+`!sw.bp_raw`, so the FFN weights were never loaded at all -- and nothing reported
+an error.
+
+Why the gates missed it: Gate G2 exercises the dense sidecar using `Q4_K`, which
+always takes the two-plane split path. No gate packed a raw-copy sidecar, so the
+branch was never executed. Reverting the one-line fix makes both G2 and the new
+**Gate G6** fail (`max_err` 2.59 / 2.35), confirming the gate has teeth.
+
+Note the empty-sidecar case is also covered now: for a checkpoint with no
+`Q4_0`/`Q4_K` tensors the sidecar is still a valid raw-copy file, and attaching it
+must remain a no-op rather than corrupting output.
