@@ -919,7 +919,7 @@ resolved in v1.6 (`Gate J`) and now carry measured numbers instead of "partially
 | **OPTIMA** — one-shot QP pruning | Offline pruning stage | Not implemented; `moksha-pack` is lossless re-layout, not pruning. |
 | **Inexact Gauss-Seidel AMG / s-step CG** | Nothing | Out of scope (would only matter for the training/optimizer path). |
 | **PickPack** — millions of tokens via sparse attention | `src/kv/dual_band.*` + `kv_fetch.*` | **Implemented as a measured planner.** `DualBandPlanner` (§24) observes a calibration pass and reports the near/far mass split, the near window that captures a target fraction, the far-position budget, block sparsity and the mass *span*. `--kv-top-m` consumes the far budget as a bounded recall index (≤1024 positions/head). PickPack's own *packing* of millions of tokens into a single training-free index is still not implemented. |
-| **Activation-aware CPU/GPU expert balancing** | `src/moe/expert_policy.*` + `src/kernels/vulkan/` | **CPU half implemented.** Experts are ranked per layer by an EMA of the router mass they actually receive; slot victims are ordered in activation space (`--expert-policy victims`), and `--expert-pins K` protects the K hottest per layer. Measured **30% fewer cold reads and 50.3 → 35.3 MiB less cold I/O at 20% slot residency**, logits bit-identical (`Gate J`). The GPU half still needs a Vulkan device and the COPE crossover probe; it is not activation-aware. |
+| **Activation-aware CPU/GPU expert balancing** | `src/moe/expert_policy.*` + `src/kernels/vulkan/vk_expert_affinity.*` | **CPU half measured (`Gate J`); GPU half written but unexecuted (`Gate K`).** Experts are ranked per layer by an EMA of the router mass they actually receive; slot victims are ordered in activation space (`--expert-policy victims`), and `--expert-pins K` protects the K hottest per layer. Measured **30% fewer cold reads and 50.3 → 35.3 MiB less cold I/O at 20% slot residency**, logits bit-identical. The GPU half (`--vulkan-experts` / `--vulkan-experts-approx`) selects its device hot set from the *same* heat signal, with hysteresis and a COPE crossover — but the dispatch itself is tagged `MOKSHA_TODO_VULKAN_EXPERT` and has **never run on a Vulkan device**. See §24.5. |
 | **Temporal expert caching (diffusion MoE)** | `src/moe/expert_policy.*` | **Implemented for autoregressive MoE, not diffusion.** Per-layer temporal reuse distance plus a residency lease (`--expert-policy lease`): re-selecting an expert inside its lease renews residency instead of re-reading it. Verified by `Gate J` lease-reuse accounting. Diffusion LM scheduling is out of scope. |
 | **CCAMoE / CECAR / MoE-Context / expert eviction / Ostinato / RIVET** | `src/moe/expert_policy.*` + `physical_store.*` | **Admission control implemented.** A cold miss whose observed activation mass is below the cheapest evictable resident is streamed transiently instead of evicting it (`--expert-policy admission`), never populating a slot. Measured to remove reads where it fires and never to add any. Cache-*aware* replacement beyond heat-ranked LFU-with-aging is still absent. |
 | **FlashProve-Next** — verifiable inference | `moksha_route_digest()` + `moksha_export_route_trace()` | **Commitment implemented, proof not.** `moksha_route_digest()` returns SHA-256 (FIPS 180-4, hand-written) over the exported route trace, so any third party can re-derive it with `sha256sum`; the CLI prints it in telemetry. This is reproducibility/integrity, **not** a ZK or TEE attestation proof. |
@@ -1177,4 +1177,43 @@ single-binary engine can manufacture one. FlashProve-Next's verifiability goal i
    far spikes, block sparsity 0.938.
 4. **0-byte logits and 0-byte route-trace diff** across policy off / on / with pins / at 25% slots.
 5. `moksha_route_digest()` equal to SHA-256 of the exported trace bytes.
-6. The measured 70% cold-read result, and that admission never adds reads.
+6. The measured 70% cold-read result, and that admission never adds reads. The admission bound is
+   proportional rather than exact, and deliberately so: on the gate workload the bypass rule fires
+   **3 times per 477 misses** (0.63%), because a never-seen expert is streamed once and then becomes
+   resident. Its correctness is pinned by the J2 unit check and its byte-identity by J4; J7 only
+   proves that enabling it never *raises* traffic, so a single extra data-dependent cold read is not
+   a defect. Pins use the same proportional bound: their absolute byte counts move between runs on
+   the same machine (37,048,320 / 36,937,728 / 36,827,136 B for one configuration) because which
+   layer a pinned slot lands in depends on slot-assignment order. An ARM64 CI runner caught this as
+   a hard failure of a strict `<=` — the assertion was stricter than the property it was guarding.
+
+### 24.5 GPU half of expert balancing — written, not yet executed
+
+`src/kernels/vulkan/vk_expert_affinity.{h,cpp}` contains the device side of the same idea: the
+hot set selected by §24.1's activation heat is what becomes eligible for UMA offload, with
+promote/demote hysteresis and a COPE-style batch crossover instead of a static split.
+
+**Status: `Gate K` (9 checks) passes on a machine with no Vulkan ICD. It proves the decision
+layer, not the arithmetic.** Specifically verified: mirror budget math, refusal to run
+approximate arithmetic without explicit opt-in, clean disable on arena exhaustion, heat-ranked
+promotion with hysteresis holding against a tying challenger, COPE gating (B=1 and B=7 stay on
+CPU), the CPU reference oracle matching an independent naive implementation to `1.3e-11`, forced
+CPU fallback for unmirrored experts, and that `--vulkan-uma on` still produces a **0-byte logit
+and route diff** on a device-less host.
+
+Two honest constraints shaped the design, and both are load-bearing:
+
+* `VK_EXT_external_memory_host` imports **one** contiguous range (the `StaticArena`). Quantized
+  GGUF expert weights are not in it, so a GPU-routed expert must be **dequantized into an
+  arena-resident F32 mirror** first. That costs real memory, which is why the budget is explicit
+  and `--vulkan-experts 0` is the default.
+* The only shader in the tree computes **F32 × F32**. A F32 mirror is *not* bit-identical to the
+  quantized integer path, so the feature is gated behind `--vulkan-experts-approx` and
+  `init()` **returns false without it**. The 0-byte guarantee that Gates B and J enforce is
+  never weakened by a flag.
+
+Not done, and tagged in-source as `MOKSHA_TODO_VULKAN_EXPERT`: binding the mirror to a descriptor
+set, the `vkCmdDispatch` call itself, and any accuracy or throughput number. **No performance
+claim about this path appears anywhere in this repository**, because none has been measured.
+`docs/VULKAN_EXPERT_AFFINITY_TODO.md` is the step-by-step handoff: what to wire, in what order,
+the five traps already discovered, and a definition of done.

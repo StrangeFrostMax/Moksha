@@ -42,6 +42,7 @@ set(MOKSHA_SRCS
     src/kernels/dispatch.cpp
     src/kernels/vulkan/vk_loader.cpp
     src/kernels/vulkan/vk_uma_ctx.cpp
+    src/kernels/vulkan/vk_expert_affinity.cpp
     src/moe/expert_index.cpp
     src/moe/expert_policy.cpp
     src/moe/logical_cache.cpp
@@ -155,6 +156,7 @@ foreach(t
     test_gateH_elastic_context
     test_gateI_openai_server
     test_gateJ_adaptive_policy
+    test_gateK_vulkan_expert_affinity
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

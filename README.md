@@ -115,7 +115,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`12/12` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`13/13` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -131,6 +131,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 | **Gate H** | `test_gateH_elastic_context` | KV bytes linear in context to `1M` tokens (`8K→1M` within `0.8%` of `128x`), context-independent GDN/SWA KV, `plan_arena` == live arena within one `4 KiB` page, `moksha_suggest_ctx` monotone in RAM, `--kv-top-m` clamp at `1024`, **Looped Transformer** (`x1` vs `x3` at identical arena) + missing loop-scale tensor refusal, **live `1,048,576`-token context** open + KV allocation + 4 K-token prefill | **PASS** |
 | **Gate I** | `test_gateI_openai_server` | Hand-written RFC 8259 JSON parser (escapes, surrogate pairs, 7 malformed bodies, depth bombs), five chat templates, real-socket HTTP parsing, every OpenAI route + status code, SSE chunk framing with JSON-valid payloads and `[DONE]`, **KV isolation across sequential requests** | **PASS** |
 | **Gate J** | `test_gateJ_adaptive_policy` | SHA-256 vs 5 NIST vectors + chunk-boundary invariant, expert-policy heat/lease/admission/pin semantics, dual-band planner recovering a planted band structure, **0-byte logits and 0-byte route-trace diff across policy off/on/pins/25%-slots**, `moksha_route_digest` == `sha256sum` of the exported trace, and the measured **70% cold-read** win under slot pressure | **PASS** |
+| **Gate K** | `test_gateK_vulkan_expert_affinity` | GPU half of activation-aware expert balancing: mirror budget math, **refusal to run approximate arithmetic without explicit opt-in**, clean disable on arena exhaustion, heat-ranked promotion with hysteresis, COPE batch crossover, CPU reference oracle vs independent naive implementation (`1.3e-11`), forced fallback for unmirrored experts, and `--vulkan-uma on/off` **0-byte logit & route diff** with no ICD present. The device dispatch itself is tagged `MOKSHA_TODO_VULKAN_EXPERT` and **has never executed** | **PASS** |
 
 - **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
 

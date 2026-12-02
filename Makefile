@@ -34,6 +34,7 @@ CORE_SRCS := \
 	src/kernels/dispatch.cpp \
 	src/kernels/vulkan/vk_loader.cpp \
 	src/kernels/vulkan/vk_uma_ctx.cpp \
+	src/kernels/vulkan/vk_expert_affinity.cpp \
 	src/moe/expert_index.cpp \
 	src/moe/expert_policy.cpp \
 	src/moe/logical_cache.cpp \
@@ -108,7 +109,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateG_dense_streaming \
 	$(BIN_DIR)/test_gateH_elastic_context \
 	$(BIN_DIR)/test_gateI_openai_server \
-	$(BIN_DIR)/test_gateJ_adaptive_policy
+	$(BIN_DIR)/test_gateJ_adaptive_policy \
+	$(BIN_DIR)/test_gateK_vulkan_expert_affinity
 
 .PHONY: all tools tests check check-asan clean
 
@@ -162,6 +164,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateH_elastic_context
 	$(BIN_DIR)/test_gateI_openai_server
 	$(BIN_DIR)/test_gateJ_adaptive_policy
+	$(BIN_DIR)/test_gateK_vulkan_expert_affinity
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
