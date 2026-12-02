@@ -328,11 +328,12 @@ effective passes per token.
 
 ## Architecture & Specification Documents
 
-1. **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** — **Start here.** Build, pack, run, every file extension, every CLI/ABI option, ultra-long context (800K–1M), elastic RAM, looped transformer, telemetry, troubleshooting.
-2. **[`docs/SERVER.md`](docs/SERVER.md)** — OpenAI-compatible server: endpoint matrix, request fields, chat templating, SDK/curl examples, TLS-proxy recipes, concurrency model, and the not-implemented matrix.
-3. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–I contracts.
-4. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
-5. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
-6. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
-7. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
-8. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
+1. **[`docs/TEST_PLAN_AND_STATUS.md`](docs/TEST_PLAN_AND_STATUS.md)** — **Known failures, unverified claims, and a tiered test methodology you can run on a laptop in ~15 minutes.** Read this before trusting any status claim.
+2. **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** — **Start here.** Build, pack, run, every file extension, every CLI/ABI option, ultra-long context (800K–1M), elastic RAM, looped transformer, telemetry, troubleshooting.
+3. **[`docs/SERVER.md`](docs/SERVER.md)** — OpenAI-compatible server: endpoint matrix, request fields, chat templating, SDK/curl examples, TLS-proxy recipes, concurrency model, and the not-implemented matrix.
+4. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–I contracts.
+5. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
+6. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
+7. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
+8. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
+9. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
