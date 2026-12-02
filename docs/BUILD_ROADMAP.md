@@ -299,14 +299,33 @@ That last row is the first confirmation of Gate J's adaptive-residency claim on
 **real** weights rather than a synthetic fixture: a ~27% cold-read reduction with
 bit-identical routing.
 
-Decode throughput on this 2-core sandbox host, paged regime, for reference only
-(the absolute values are not meaningful -- see the timing caveat above):
+`moksha-bench` dual-regime roofline, `--pp 32 --tg 32`, on this 2-core sandbox
+host. Recorded as relative evidence only -- see the caveat below.
 
-| Checkpoint | tok/s |
-| :--- | :--- |
-| Tiny-Moe (12 layers/token, routed) | 5.5 |
-| Tiny-LLM.* (single-layer toy) | 1692 - 2154 |
-| tinyllama-15M (6 layers) | 458 - 493 |
+| Checkpoint | layers/token | RESIDENT pp32 / tg32 | PAGED_ASYNC pp32 / tg32 | ColdRead (paged) |
+| :--- | ---: | ---: | ---: | ---: |
+| Tiny-LLM.Q4_K_M | 1 | 5644.4 / 1766.5 tok/s | 3991.2 / 1739.4 tok/s | 421.5 KB |
+| Tiny-LLM.Q6_K | 1 | 9044.0 / 2169.7 tok/s | 10086.7 / 2256.5 tok/s | 565.5 KB |
+| tinyllama-15M-Q3_K_M | 6 | 928.2 / 544.0 tok/s | 568.6 / 396.8 tok/s | 48114.0 KB |
+| Tiny-Moe.Q4_K_M | 12 | 111.3 / 57.9 tok/s | 94.7 / 6.8 tok/s | 1919844.0 KB |
+
+Reading these honestly:
+
+- The `Tiny-LLM.*` files are **single-layer** toys (1,024-wide FFN, `d_model=192`),
+  so four-digit tok/s is a measure of thread and call overhead, not of a useful
+  model. They are useful for parity and format coverage, not for throughput.
+- The one-megabyte-scale result worth noting is `Tiny-Moe` in `PAGED_ASYNC` at a
+  10% slot fraction: decode falls 57.9 -> 6.8 tok/s because the cold tail has to
+  be streamed every token (1.87 GiB of cold reads for 32 tokens). That is the
+  regime the adaptive expert policy exists to fix, and 4.3 shows it recovering
+  ~27% of the cold traffic.
+- Q4_K GEMV single-thread bandwidth on this host is 5.9 - 10.1 GB/s across runs,
+  which is itself a ~40% spread -- the reason no absolute throughput claim is
+  made anywhere in this repository.
+
+**Timing caveat:** wall-clock on a shared 2-core sandbox swings enough that
+run-to-run decode varied between 5.4 and 7.3 tok/s for the *same* command. Only
+direction and byte-identity are treated as findings.
 
 ### 4.4 Fixed: raw-copy dense sidecar produced garbage silently
 
