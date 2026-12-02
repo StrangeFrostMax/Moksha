@@ -364,7 +364,12 @@ int main() {
         const uint16_t port = srv.port();
         CHECK(port != 0, "ephemeral port must be resolved");
 
-        const int fd = tcp_connect(port);
+        int fd = tcp_connect(port);
+        for (int attempt = 0; fd < 0 && attempt < 200; ++attempt) {
+            // The listener may still be in its backlog window right after listen().
+            ::usleep(5000);
+            fd = tcp_connect(port);
+        }
         CHECK(fd >= 0, "client connect");
         const std::string req =
             "POST /v1/chat/completions HTTP/1.1\r\n"
