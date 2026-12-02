@@ -4,7 +4,9 @@
 // ============================================================================
 // MOKSHA — Clean-Sheet Demoscene GGUF MoE & Dense LLM Inference Engine
 // Public C99 / Orthodox C++20 Embedding ABI
-// Targets: Linux, Windows, Android (<16 GB Laptops & <12 GB Phones)
+// Targets: Linux, Windows, Android. Elastic RAM envelope: <16 GB laptops and
+// <12 GB phones up to multi-hundred-GB workstations running 800K-1M+ token
+// contexts (ram_budget_bytes = 0 auto-detects; any explicit budget is honoured).
 // ============================================================================
 
 #include <stdbool.h>
@@ -16,7 +18,7 @@ extern "C" {
 #endif
 
 #define MOKSHA_VERSION_MAJOR 1
-#define MOKSHA_VERSION_MINOR 3
+#define MOKSHA_VERSION_MINOR 4
 #define MOKSHA_VERSION_PATCH 0
 
 typedef enum moksha_status {
@@ -71,8 +73,34 @@ typedef struct moksha_config {
     const char*        telemetry_jsonl_path;   // Optional self-describing JSONL telemetry path
     const char*        bitplane_sidecar_path;  // Optional .moksha.bp sidecar path
     float              bitplane_tail_threshold;// >0: stream Plane-0 MSB only when routing weight < threshold
-    uint32_t           kv_sparse_top_m;        // >0: KVFetch sub-linear long-context recall budget (0 = full)
+    uint32_t           kv_sparse_top_m;        // >0: KVFetch sub-linear long-context recall budget (0 = full,
+                                               // clamped to MOKSHA_KV_MAX_RECALL = 1024 positions per head)
+    // ------------------------------------------------------------------------
+    // Looped-Transformer execution (depth recurrence over shared physical layers)
+    //   loop_count > 1 re-executes the block stack `loop_count` times over the SAME
+    //   weights: identical parameter RAM and identical disk footprint, deeper network.
+    //   Optional per-pass controls (all disabled by default):
+    //     loop_mid_layers  : 0 = loop the whole stack; N > 0 = loop only the first N
+    //                        layers (the remaining layers run once, before the loops).
+    //     loop_mid_weight  : GGUF 1-D F32 [d_model] tensor multiplied element-wise into
+    //                        the residual stream at every non-final loop boundary
+    //                        (the "loop scale" of a Loop Scaling law model).
+    //     loop_last_weight : GGUF 1-D F32 [d_model] tensor multiplied into the residual
+    //                        stream after the final loop (final-loop specialization).
+    //     loop_renorm      : re-apply output_norm at every non-final loop boundary to
+    //                        keep the residual stream bounded across depth recurrence.
+    //   Any declared modifier tensor that is missing or not [d_model] F32 is a hard
+    //   MOKSHA_ERR_BAD_GGUF (never silently ignored).
+    // ------------------------------------------------------------------------
+    uint32_t           loop_count;             // 1 (default) = standard non-looped execution
+    uint32_t           loop_mid_layers;        // 0 = whole stack; >0 = loop only first N layers
+    bool               loop_renorm;            // Renorm between loops (default false)
+    const char*        loop_last_weight;       // Optional GGUF tensor name (final-loop scale)
+    const char*        loop_mid_weight;        // Optional GGUF tensor name (mid-loop scale)
 } moksha_config_t;
+
+// Upper bound on kv_sparse_top_m / --kv-top-m (positions recalled per KV head and token)
+#define MOKSHA_KV_MAX_RECALL 1024u
 
 typedef struct moksha_sample_params {
     float    temperature;         // 0.0f = deterministic greedy argmax
@@ -108,6 +136,28 @@ typedef struct moksha_stats {
     uint64_t arena_bytes_capacity;
 } moksha_stats_t;
 
+// ============================================================================
+// Static memory planner (answers "will this model fit, and at what context?")
+//   moksha_plan_memory() parses the GGUF header, resolves the I/O regime and the
+//   StaticArena arena cap exactly the way moksha_open() would, and reports the
+//   split between KV cache, recall index, resident backbone and streamed weights.
+//   It never allocates the arena, so it is safe to call before moksha_open().
+// ============================================================================
+typedef struct moksha_mem_plan {
+    uint64_t ram_budget_bytes;       // Budget actually used (0 -> auto-detected usable RAM)
+    uint64_t weights_bytes;          // Byte size of the GGUF checkpoint
+    uint64_t kv_cache_bytes;         // Exact KV: sinks/local islands + rotated pool + GDN state
+    uint64_t recall_index_bytes;     // 64-bit sign-sketch KVFetch index (included in kv_cache_bytes)
+    uint64_t resident_weight_bytes;  // Weights that must sit in RAM (backbone + pinned slots)
+    uint64_t streamed_weight_bytes;  // Weights read from disk on demand (Ping-Pong / Paged DMA)
+    uint64_t arena_capacity_bytes;   // StaticArena capacity that moksha_open() would reserve
+    uint64_t peak_budget_bytes;      // arena + mmap/IO buffers: the real process budget
+    uint32_t max_seq_len;            // Context length this plan was computed for
+    uint32_t loop_unroll;            // Layer passes executed per token (loop_count x stack)
+    uint32_t paged_regime;           // 1 = PAGED_ASYNC resolved, 0 = RESIDENT
+    bool     fits;                   // true when the plan is within ram_budget_bytes
+} moksha_mem_plan_t;
+
 typedef struct moksha_context moksha_context_t;
 
 void             moksha_default_config(moksha_config_t* cfg);
@@ -116,9 +166,20 @@ void             moksha_default_sample_params(moksha_sample_params_t* sp);
 moksha_status_t  moksha_open(const char* gguf_path, const moksha_config_t* cfg, moksha_context_t** out_ctx);
 void             moksha_close(moksha_context_t* ctx);
 
+// Pre-flight planner: no arena is allocated, nothing is left open.
+moksha_status_t  moksha_plan_memory(const char* gguf_path, const moksha_config_t* cfg,
+                                    moksha_mem_plan_t* out_plan);
+// Largest --ctx that fits ram_budget_bytes for this model + KV mode (binary search on the planner).
+// ram_budget_bytes == 0 -> auto-detected usable RAM. Returns MOKSHA_OK and writes out_max_seq_len.
+moksha_status_t  moksha_suggest_ctx(const char* gguf_path, const moksha_config_t* cfg,
+                                    uint64_t ram_budget_bytes, uint32_t* out_max_seq_len);
+
 uint32_t         moksha_vocab_size(const moksha_context_t* ctx);
 int32_t          moksha_bos_token(const moksha_context_t* ctx);
 int32_t          moksha_eos_token(const moksha_context_t* ctx);
+uint32_t         moksha_max_context(const moksha_context_t* ctx);   // Configured max_seq_len
+uint32_t         moksha_effective_layers(const moksha_context_t* ctx); // loop_count x layer stack
+uint32_t         moksha_kv_bytes(const moksha_context_t* ctx);      // Live KV cache footprint
 
 // Tokenize UTF-8 text into out_tokens (returns token count, or negative status on error)
 int32_t          moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t text_len,

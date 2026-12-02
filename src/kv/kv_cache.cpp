@@ -190,7 +190,7 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
                    StaticArena& arena, uint32_t sparse_top_m) noexcept {
     hp_           = hp;
     max_seq_len_  = max_seq_len ? max_seq_len : 4096u;
-    sparse_top_m_ = sparse_top_m;
+    set_sparse_top_m(sparse_top_m);
     const uint32_t kd = hp.head_dim;
     const uint32_t vd = hp.eff_v_head_dim();
     if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
@@ -416,6 +416,8 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
         const uint32_t win = (c->layer < self->hp_.n_layers)
                                  ? self->hp_.layers[c->layer].sliding_window
                                  : self->hp_.swa_window;
+        // Looped-Transformer reuse of physical layers is keyed on the projected block index,
+        // which never exceeds hp_.n_layers: the SWA window lookup above stays in range.
         uint32_t start_t = (win > 0 && c->seq_pos >= win) ? (c->seq_pos + 1 - win) : 0u;
         if (c->seq_pos >= cap && start_t < c->seq_pos + 1 - cap) {
             start_t = c->seq_pos + 1 - cap;

@@ -65,7 +65,8 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
         "\"arm_dotprod\":%s,\"arm_i8mm\":%s,\"phys_cores\":%u,\"ram_budget\":%llu,"
         "\"arena_cap\":%llu,\"slot_frac\":%.4f,\"n_logical\":%u,\"beta\":%.4f,"
         "\"kv_mode\":%d,\"kv_sparse_top_m\":%u,\"bp_tail_thresh\":%.4f,"
-        "\"ard_mode\":%d,\"kernel_io_ring\":%s,\"model\":\"%s\"}\n",
+        "\"ard_mode\":%d,\"kernel_io_ring\":%s,\"loop_count\":%u,\"loop_renorm\":%u,"
+        "\"loop_mid_layers\":%u,\"model\":\"%s\"}\n",
         esc_arch,
         cpu.has_avx2 ? "true" : "false",
         cpu.has_avx_vnni ? "true" : "false",
@@ -82,6 +83,9 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
         static_cast<double>(cfg.bitplane_tail_threshold),
         static_cast<int>(cfg.ard_mode),
         kernel_uring_active ? "true" : "false",
+        cfg.loop_count ? cfg.loop_count : 1u,
+        cfg.loop_renorm ? 1u : 0u,
+        cfg.loop_mid_layers,
         esc_model);
     std::fflush(fp_);
 }

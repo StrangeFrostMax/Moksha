@@ -126,6 +126,10 @@ struct ModelHParams {
     float      router_prob_threshold = 0.0f; // Minimum expert probability to execute (adaptive K <= top_k)
     float      router_top_p          = 1.0f; // Nucleus top-p expert routing cutoff (< 1.0 => adaptive K)
 
+    // Looped Transformer (depth recurrence over shared physical layers)
+    uint32_t   loop_count          = 1; // 1 = standard; N>1 = run the stack N times over same weights
+    uint32_t   loop_mid_layers     = 0; // 0 = whole stack; >0 = loop only the first N layers
+
     // Attention & activation controls
     uint32_t   swa_window          = 0; // 0 = full causal attention; >0 = Sliding Window Attention
     uint32_t   no_rope_stride      = 0; // Llama-4 iRoPE: every Nth layer skips RoPE (NoPE)

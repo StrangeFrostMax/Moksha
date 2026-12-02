@@ -14,7 +14,9 @@ namespace moksha {
 // ============================================================================
 class KvFetchIndex {
 public:
-    static constexpr uint32_t kMaxRecallM = 512;
+    // Maximum sparse-recall budget M (MaxRecall). 1024 positions is ~0.1% of a 1M-token
+    // context and keeps the per-head scratch (uint8 scores + uint32 positions) at 5 KiB.
+    static constexpr uint32_t kMaxRecallM = 1024;
 
     KvFetchIndex() noexcept = default;
 

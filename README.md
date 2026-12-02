@@ -1,6 +1,27 @@
-# Moksha (`v1.3.0`)
+# Moksha (`v1.4.0`)
 
 **Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, **zero post-init heap allocations**, and **strictly zero `AVX-512` / `AMX` instructions**.
+
+### 📖 New here? Read the **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
+
+**`v1.4.0` additions (all implemented, gated, and documented):**
+
+- **Elastic RAM up to any budget.** `ram_budget_bytes` is an unbounded `uint64_t`: `--ram-gb 192` is
+  honoured exactly, and `--regime auto` flips to full zero-copy residency as soon as the model plus
+  KV fits. There is no "small machine" ceiling in the planner.
+- **800K–1M token contexts on small models.** `--ctx` is a `uint32_t` with **no artificial cap**;
+  the only limits are host RAM and the checkpoint's own training window. A 7B model reaches a
+  **1,048,576-token context in 15.3 GiB of `turbo4` KV** (10.9 GiB in `turbo3`), verified by
+  `Gate H1–H5`, and a live 1M-token context opens and serves a 4K-token prefill (`Gate H8`).
+  See [§7 of the guide](docs/USER_GUIDE.md#7-ultra-long-context-800k1m-tokens).
+- **Pre-flight memory planning.** `--plan` / `moksha_plan_memory()` and `--suggest-ctx` /
+  `moksha_suggest_ctx()` run the *same* planner `moksha_open()` uses, so a plan can never drift
+  from what actually gets reserved (`Gate H4`, within one 4 KiB page).
+- **Looped Transformer as an engine option.** `--loop N`, `--loop-layers N`, `--loop-renorm`,
+  `--loop-mid`, `--loop-last` re-execute the block stack `N` times per token with **identical RAM,
+  identical disk footprint, and per-pass drafter surrogates**; trailing layers run once
+  (`Gate H7`).
+- **`--prompt-file`** for prompts far beyond OS `ARG_MAX` (a 1M-token prompt is not an `argv`).
 
 ---
 
@@ -44,9 +65,9 @@
 
 ---
 
-## Verification & Empirical Benchmark Scorecard (`v1.3.0`)
+## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`9/9` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`10/10` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -59,6 +80,7 @@
 | **KV Fidelity** | `test_kv_mrr` | FWHT $R / R^{-1}$ orthogonality (`d ∈ {64..256}`), Needle-in-a-Haystack `MRR = 1.0000` across `FP16`/`ROTO4`/`TURBO4`/`ROTO3`/`TURBO3`, 32B-unaligned Dense Ping-Pong `0-byte` diff | **PASS** |
 | **Gate F** | `test_gateF_hardening` | GGUF header/extent hardening, weight-sensitive `quant_hash`, RFC 8439 ChaCha20-Poly1305 AEAD tamper refusal, odd-dim (`d=80`) KV safety, 80-panel ARD UCB certificate | **PASS** |
 | **Gate G** | `test_gateG_dense_streaming` | 8L Dense Ping-Pong `0-ULP` parity, Dense `.moksha.bp` `0-ULP` full + unbiased `+1.5` Plane-0 (`55.6%` I/O) + tamper refusal, `RAM-Spine` **`INV-2` (`0 B` cold read)**, SWA (`win=8`) + GDN wrap rollback, `BF16` GEMM & 256-panel mask | **PASS** |
+| **Gate H** | `test_gateH_elastic_context` | KV bytes linear in context to `1M` tokens (`8K→1M` within `0.8%` of `128x`), context-independent GDN/SWA KV, `plan_arena` == live arena within one `4 KiB` page, `moksha_suggest_ctx` monotone in RAM, `--kv-top-m` clamp at `1024`, **Looped Transformer** (`x1` vs `x3` at identical arena) + missing loop-scale tensor refusal, **live `1,048,576`-token context** open + KV allocation + 4 K-token prefill | **PASS** |
 
 - **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
 
@@ -172,11 +194,70 @@ ctest --test-dir build --output-on-failure
   --max-tokens 256
 ```
 
+### 4. Plan Before You Allocate (`--plan` / `--suggest-ctx`)
+
+```bash
+# Exact peak footprint for a given context and budget (same planner moksha_open() uses)
+./build/bin/moksha --model model.gguf --plan --ctx 1048576 --kv turbo4 --ram-gb 24
+
+# Largest context this checkpoint + KV mode fits in the budget (stdout = one integer)
+./build/bin/moksha --model model.gguf --suggest-ctx --kv turbo4 --ram-gb 24
+```
+
+### 5. Scale RAM Up: 800K–1M Token Context
+
+`--ctx` is a `uint32_t` and `ram_budget_bytes` is an unbounded `uint64_t`; nothing in the planner
+caps either. Only the KV cache grows with context.
+
+| Checkpoint | `turbo4` KV per token | 800K tokens | 1M tokens |
+| :--- | ---: | ---: | ---: |
+| **8B Dense** (32L, 8 KV heads × 128) | `35.0 KiB` | `26.7 GiB` | `35.0 GiB` |
+| **7B Dense** (28L, 4 KV heads × 128) | `15.3 KiB` | `11.7 GiB` | `15.3 GiB` |
+| **7B Dense** (`turbo3`) | `14.2 KiB` | `10.9 GiB` | `14.2 GiB` |
+| **Hybrid GDN stack** | `0` | `0` | `0` |
+
+```bash
+# 7B checkpoint, 1M-token context, 24 GiB budget, sparse recall, long prompt from file
+./build/bin/moksha --model 7b-q4km.gguf --prompt-file corpus.txt \
+  --ctx 1048576 --ram-gb 24 --kv turbo4 --kv-top-m 256 --regime resident
+```
+
+`Gate H1–H8` assert this envelope: KV bytes are linear in context (no cliffs or caps), pure
+GDN/SWA stacks are context-independent, the planner's answer equals the arena `open()` actually
+reserves, and a **live 1,048,576-token context opens, allocates its KV, and runs a 4K-token
+prefill** — a real context, not planner arithmetic.
+
+**`--kv-top-m` is how long contexts stay fast.** Measured on a 17 K-token prompt: `--kv-top-m 64`
+gives `820 tok/s` prefill / `467 tok/s` decode, while `--kv-top-m 0` (dense attention over the
+whole history) gives `125 tok/s` / `63 tok/s` — a `6.6x`/`7.5x` penalty. Use `64`–`512` past
+~8 K tokens. Quality beyond a checkpoint's training window is a model property, not an
+engine cap — the guide says so explicitly.
+
+### 6. Looped Transformer Mode (`--loop`)
+
+Re-execute the same block stack `N` times per token — deeper effective depth with **identical RAM
+and identical disk footprint**:
+
+```bash
+# 4-layer checkpoint executed 8x per token
+./build/bin/moksha --model tiny-4l.gguf --loop 8 --max-tokens 128
+
+# Loop Scaling: first 6 layers recurred 4x, trailing layers run once, learned phase scales
+./build/bin/moksha --model looped.gguf --loop 4 --loop-layers 6 \
+  --loop-mid loop_mid_scale.weight --loop-last loop_final_scale.weight --loop-renorm
+```
+
+`--loop`, `--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last` are also available as
+`moksha_config_t` fields (`loop_count`, `loop_mid_layers`, `loop_renorm`, `loop_mid_weight`,
+`loop_last_weight`); `moksha_effective_layers()` and the `--plan` "Loop unroll" field report the
+effective passes per token.
+
 ---
 
 ## Architecture & Specification Documents
 
-1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–G contracts.
+0. **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** — **Start here.** Build, pack, run, every file extension, every CLI/ABI option, ultra-long context (800K–1M), elastic RAM, looped transformer, telemetry, troubleshooting.
+1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–H contracts.
 2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
 3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
 4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
