@@ -53,6 +53,7 @@ Moksha/
 │   │   ├── logical_cache.h / .cpp   # Normative PSR Logical Cache L (INV-1, INV-2, INV-9, INV-10)
 │   │   ├── predictor.h / .cpp       # Fate adjacent-gate scorer + Pre-Attention / SPICE hook
 │   │   ├── physical_store.h / .cpp  # Dual-Regime P: Zero-Copy Mapped + O_DIRECT QD=32 DMA + L1 u16 table
+│   │   ├── dense_pingpong_store.*   # Anchor-pinned 2-slot Dense FFN DMA + 1-extent .moksha.bp unpack
 │   │   └── moe_exec.h / .cpp        # Flat (expert, 64-row) SIMD dispatch + Layer-Major Prefill + MTP
 │   ├── kv/
 │   │   ├── kv_cache.h / .cpp        # Refcounted CoW KV pages + SWA circular ring + GDN linear state
@@ -122,8 +123,8 @@ Moksha/
 - Implement all 5 PrismML Bonsai formats (`Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`, `PTQ1_0`), online block-FWHT Hadamard v2 (`tied_output`, `gdn_v_grouped`), Qwen 3.5 MoE + `NextN` MTP verification (`test_gateE_prism_qwen35`).
 - Harden GGUF / `.moksha.bp` bounds & weight-sensitive `quant_hash`, upgrade Drafter Refresh v3.1 to **RFC 8439 ChaCha20-Poly1305 AEAD** with `mlock` per-shard ephemeral DEKs + volatile crypto-shredding, expand `ArdPanelMask` beyond 64 panels (`kMaxArdPanels = 320`), add multi-resolution exact-FP16 sink/local KV tiers, and pass full `-fsanitize=address,undefined` CI (`test_gateF_hardening`).
 
-### Phase 7 — Unified Information-Proportional Dense & MoE Execution (`DENSE_STREAMING_SPEC.md` v3.1 — Next)
-- Implement `DensePingPongStore` (`4096B` `O_DIRECT`/`IoRing` unaligned GGUF envelope, mixed `GgmlType types[3]`, hybrid-safe stream ordinals, Cross-Step Keep-Busy prefetching, and `16 GB` **Split-Plane `Plane-0` Residency**).
-- Implement Unified Zero-I/O `RAM-Spine` Speculation: Dense Damped `(Q_l, P_l)` Online Secant Subspace (`r = 16`, Good-Broyden collinear guard + Tikhonov shrinkage + Pythagorean norm rescaling) with `B <= 16` Compute-Bubble Token-Tree verification, and MoE `INV-2`-compliant `LogicalCache L`-Spine drafting with `SpecFit` `B = 1..6` EWMA batch control.
-- Implement Two-Stage `LM_head` (`4,096`-token deterministic draft shortlist $S_t$ + verify-time L1-tiled GEMM & exact $\ell_1$ `Plane-0` interval pruning) and soft-aged (`>> 1` / 32 steps) post-prefill `PhysicalStore P` specialization.
-- Extend `moksha-pack` with `--dense-panels [--permute-ffn]` (segregated `[All P0]`/`[All P1]` extents, Panel-0 super-weight quarantine, round-robin balanced spherical $k$-means, pre-baked FWHT-256 `u8` ARD sketches, Two-Stage Cross-Layer Lookahead screening, and INT8 `block_q8_K::bsums` `+1.5`-midpoint kernels) and verify **`test_gateG_dense_streaming`**.
+### Phase 7 — Unified Information-Proportional Dense & MoE Execution (`Gate G` — Completed)
+- Implemented `DensePingPongStore` (`4096B` `O_DIRECT` / Win32 IOCP unaligned GGUF envelope, anchor-layer pinning, Cross-Step Keep-Busy prefetching, and coalesced 1-extent `.moksha.bp` Dense FFN sidecar DMA + Plane-0/Plane-1 unpack).
+- Eliminated Plane-0 `-0.5 * scale` DC bias via unbiased `+1.5` checker-midpoint LSB reconstruction (`((b + j) & 1u) ? 0x69u : 0x96u`) while preserving 100% bit-exact in-place `upgrade_q4_{0,K}_with_plane1`.
+- Implemented Zero-I/O `RAM-Spine` Self-Speculative Drafter (`INV-2`: `0` cold bytes read during drafting): Resident Attention + Pinned Anchor FFNs + Online Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)` on streamed Dense layers, `PhysicalStore::try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and lazy 64-row `Q8_0` `LM_head` cluster shortlisting (`n_vocab >= 4096`), paired with single-pass batched streamed Dense FFN verification and `+16` SWA speculative ring slack.
+- Hardened PAL async I/O alignment & error propagation, parallelized AVX2/NEON Gated DeltaNet (`gdn_step` / `gdn_step_batch`) & ARD panel GEMVs, added AVX2 `BF16` GEMV/GEMM, ARM64 NEON/SDOT `Q8_K`/`Q8_0`/`Q5_K`/`Q6_K` & batched GEMM, direct AVX2/NEON `roto4`/`turbo4` KV dot/V-madd microkernels, and verified **`test_gateG_dense_streaming`** across all 5 CI platforms + ASan/UBSan.
