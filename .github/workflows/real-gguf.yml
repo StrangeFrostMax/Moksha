@@ -9,10 +9,21 @@ name: Moksha Real-GGUF Checkpoint Validation
 # CI runners have unrestricted egress, so this job downloads genuine GGUF files
 # from Hugging Face and runs the full real-checkpoint harness against them. The
 # sandbox that develops Moksha cannot reach those hosts, so this is the only
-# place the "reads real models" claim is actually measured.
+# place the "reads real models" claim is actually measured against public files.
 #
-# Files are cached by URL hash so the ~400 MiB of downloads happen once, not
-# on every push.
+# Files are cached by key so the downloads happen once, not on every push.
+#
+# Required vs optional checkpoints
+# --------------------------------
+# The two dense checkpoints are REQUIRED: if either cannot be fetched the job
+# fails, because a missing model must never look like a pass.
+#
+# The MoE checkpoint is OPTIONAL and reported either way. Its purpose is to
+# exercise routed-expert tensors, which the required dense checkpoints do not
+# have. Routed-expert decoding is already covered in the local harness by the
+# Tiny-Moe checkpoint (see docs/BUILD_ROADMAP.md 4.1), so an upstream repo
+# disappearing should not gate unrelated work. When it is unavailable this job
+# prints an explicit NOT-COVERED line rather than quietly skipping.
 
 on:
   push:
@@ -23,9 +34,20 @@ on:
 permissions:
   contents: read
 
+env:
+  # Required: dense, 135M params, Qwen-style tokenizer, Q8_0/Q4_K mix.
+  SMOL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
+  SMOL_DEST: models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf
+  # Required: dense 0.5B, a different arch registration than SmolLM2.
+  QWEN_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+  QWEN_DEST: models-real/qwen2.5-0.5b-instruct-q4_k_m.gguf
+  # Optional: arch=phimoe, carries 3-D ffn_{gate,up,down}_exps routed experts.
+  MOE_URL: https://huggingface.co/gabriellarson/Phi-mini-MoE-instruct-GGUF/resolve/main/Phi-mini-MoE-instruct-Q4_K_M.gguf
+  MOE_DEST: models-real/Phi-mini-MoE-instruct-Q4_K_M.gguf
+
 jobs:
   real-gguf-checkpoints:
-    name: Real GGUF Checkpoints (SmolLM2, Qwen2.5-MoE, TinyLlama)
+    name: Real GGUF Checkpoints (SmolLM2, Qwen2.5, MoE routed experts)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -38,68 +60,96 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models-real
-          key: real-gguf-v1-${{ runner.os }}
+          key: real-gguf-v2-${{ runner.os }}
 
-      - name: Download real GGUF checkpoints (Hugging Face)
+      - name: Download required dense checkpoints
         run: |
+          set -euo pipefail
           mkdir -p models-real
-          fetch() {  # url dest
-            local url="$1" dest="$2"
+          fetch() {  # url dest label
+            local url="$1" dest="$2" label="$3"
             if [[ -s "${dest}" ]]; then
-              echo "[real-gguf] cached: ${dest}"
+              echo "[real-gguf] cached ${label}: $(stat -c%s "${dest}") B"
               return 0
             fi
-            echo "[real-gguf] downloading $(basename "${dest}") ..."
-            curl -fL --retry 4 --retry-delay 3 --retry-all-errors -o "${dest}.part" "${url}"
+            echo "[real-gguf] fetching ${label} ..."
+            if ! curl -fL --retry 4 --retry-delay 3 --retry-all-errors \
+                        --connect-timeout 30 --max-time 1800 \
+                        -o "${dest}.part" "${url}"; then
+              echo "[real-gguf] FAIL: could not fetch REQUIRED checkpoint ${label}"
+              echo "[real-gguf]   url: ${url}"
+              exit 1
+            fi
             mv "${dest}.part" "${dest}"
+            echo "[real-gguf] got ${label}: $(stat -c%s "${dest}") B"
           }
+          fetch "${SMOL_URL}" "${SMOL_DEST}" "SmolLM2-135M-Instruct-Q4_K_M"
+          fetch "${QWEN_URL}" "${QWEN_DEST}" "Qwen2.5-0.5B-Instruct-Q4_K_M"
 
-          # Dense, 135M params, Qwen-style tokenizer + Q8_0/Q4_K mix.
-          fetch "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
-                "models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-          # Dense, 0.5B, exercises a different arch registration than SmolLM2.
-          fetch "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
-                "models-real/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-          # MoE with routed experts: exercises ExpertIndex, expert leases and the
-          # routed-expert digest on real 3-D ffn_{gate,up,down}_exps tensors.
-          fetch "https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF/resolve/main/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf" \
-                "models-real/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf"
-
-          ls -la models-real
-
-      - name: Report on-disk quant-type coverage per checkpoint
+      - name: Attempt optional MoE checkpoint (reported, never silent)
+        id: moe
         run: |
-          # Fails the job if a checkpoint does not parse, so a silent skip cannot
-          # masquerade as a pass.
-          for f in models-real/*.gguf; do
+          mkdir -p models-real
+          if [[ -s "${MOE_DEST}" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "[real-gguf] cached MoE: $(stat -c%s "${MOE_DEST}") B"
+            exit 0
+          fi
+          echo "[real-gguf] attempting optional MoE checkpoint ..."
+          if curl -fL --retry 2 --retry-delay 3 --retry-all-errors \
+                    --connect-timeout 30 --max-time 2400 \
+                    -o "${MOE_DEST}.part" "${MOE_URL}"; then
+            mv "${MOE_DEST}.part" "${MOE_DEST}"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "[real-gguf] got MoE: $(stat -c%s "${MOE_DEST}") B"
+          else
+            rm -f "${MOE_DEST}.part"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Routed-expert checkpoint NOT covered::Could not fetch optional MoE checkpoint. Routed-expert real-model decoding is NOT verified in this run; it is still covered by the Tiny-Moe checkpoint in the local harness (docs/BUILD_ROADMAP.md 4.1)."
+          fi
+
+      - name: Report per-checkpoint parse + memory plan
+        run: |
+          set -euo pipefail
+          # A checkpoint that does not parse fails the job, so a silent skip can
+          # never masquerade as a pass.
+          for f in "${SMOL_DEST}" "${QWEN_DEST}"; do
             echo "=== ${f} ==="
             ./build/bin/moksha --model "${f}" --plan
           done
+          if [[ "${{ steps.moe.outputs.available }}" == "true" ]]; then
+            echo "=== ${MOE_DEST} ==="
+            ./build/bin/moksha --model "${MOE_DEST}" --plan
+          fi
 
-      - name: Run real-checkpoint regression gates
+      - name: Run real-checkpoint regression harness
         run: ./scripts/run_real_gguf_gates.sh --models-dir models-real
 
-      - name: Determinism on a real checkpoint (greedy decode is bit-reproducible)
+      - name: Greedy decode is bit-reproducible on a real checkpoint
         run: |
-          M="models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-          ./build/bin/moksha --model "$M" --prompt "The capital of France is" \
-            --max-tokens 24 --temp 0.0 --seed 7 --regime resident > /tmp/r1.txt 2>&1
-          ./build/bin/moksha --model "$M" --prompt "The capital of France is" \
-            --max-tokens 24 --temp 0.0 --seed 7 --regime resident > /tmp/r2.txt 2>&1
+          set -euo pipefail
+          M="${SMOL_DEST}"
+          P="The capital of France is"
+          ./build/bin/moksha --model "${M}" --prompt "${P}" --max-tokens 24 \
+            --temp 0.0 --seed 7 --regime resident > /tmp/r1.txt 2>&1
+          ./build/bin/moksha --model "${M}" --prompt "${P}" --max-tokens 24 \
+            --temp 0.0 --seed 7 --regime resident > /tmp/r2.txt 2>&1
           if ! diff -u /tmp/r1.txt /tmp/r2.txt; then
             echo "[real-gguf] FAIL: real-checkpoint greedy decode was not reproducible"
             exit 1
           fi
           echo "[real-gguf] PASS: real-checkpoint greedy decode is bit-reproducible"
 
-      - name: RESIDENT == PAGED_ASYNC parity on a real checkpoint
+      - name: RESIDENT == PAGED_ASYNC text parity on a real checkpoint
         run: |
-          M="models-real/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-          ./build/bin/moksha --model "$M" --prompt "Once upon a time" \
-            --max-tokens 24 --temp 0.0 --seed 11 --regime resident > /tmp/res.txt 2>&1
-          ./build/bin/moksha --model "$M" --prompt "Once upon a time" \
-            --max-tokens 24 --temp 0.0 --seed 11 --regime paged --slot-frac 0.5 > /tmp/pag.txt 2>&1
-          # Compare the decoded text only (telemetry legitimately differs for I/O stats).
+          set -euo pipefail
+          M="${SMOL_DEST}"
+          P="Once upon a time"
+          ./build/bin/moksha --model "${M}" --prompt "${P}" --max-tokens 24 \
+            --temp 0.0 --seed 11 --regime resident > /tmp/res.txt 2>&1
+          ./build/bin/moksha --model "${M}" --prompt "${P}" --max-tokens 24 \
+            --temp 0.0 --seed 11 --regime paged --slot-frac 0.5 > /tmp/pag.txt 2>&1
+          # Compare decoded text only; telemetry legitimately differs for I/O stats.
           sed -n '1,/--- Moksha Telemetry ---/p' /tmp/res.txt > /tmp/res.txt.txt
           sed -n '1,/--- Moksha Telemetry ---/p' /tmp/pag.txt > /tmp/pag.txt.txt
           if ! diff -u /tmp/res.txt.txt /tmp/pag.txt.txt; then
@@ -117,5 +167,5 @@ jobs:
             /tmp/r1.txt
             /tmp/res.txt
             /tmp/pag.txt
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14

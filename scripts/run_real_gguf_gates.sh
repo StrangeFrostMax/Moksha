@@ -13,9 +13,9 @@
 # Usage:
 #   ./scripts/run_real_gguf_gates.sh --models-dir /path/to/ggufs
 #   ./scripts/run_real_gguf_gates.sh --download smollm2 --models-dir ./models
-#   ./scripts/run_real_gguf_gates.sh --download qwen1.5-moe --models-dir ./models
+#   ./scripts/run_real_gguf_gates.sh --download phi-mini-moe --models-dir ./models
 #
-# Presets: smollm2 | qwen2.5-0.5b | qwen1.5-moe | tinyllama
+# Presets: smollm2 | qwen2.5-0.5b | phi-mini-moe | tinyllama
 #   ./scripts/run_real_gguf_gates.sh --selftest
 # ============================================================================
 set -euo pipefail
@@ -151,9 +151,10 @@ if [[ -n "${DOWNLOAD_PRESET}" ]]; then
             URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
             DEST="${MODELS_DIR}/qwen2.5-0.5b-instruct-q4_k_m.gguf"
             ;;
-        qwen1.5-moe)
-            URL="https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF/resolve/main/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf"
-            DEST="${MODELS_DIR}/qwen1.5-moe-a2.7b-chat-q4_k_m.gguf"
+        phi-mini-moe)
+            # arch=phimoe; carries 3-D ffn_{gate,up,down}_exps routed experts.
+            URL="https://huggingface.co/gabriellarson/Phi-mini-MoE-instruct-GGUF/resolve/main/Phi-mini-MoE-instruct-Q4_K_M.gguf"
+            DEST="${MODELS_DIR}/Phi-mini-MoE-instruct-Q4_K_M.gguf"
             ;;
         tinyllama)
             URL="https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
@@ -161,7 +162,7 @@ if [[ -n "${DOWNLOAD_PRESET}" ]]; then
             ;;
         *)
             echo "[moksha-gates] Unknown --download preset '${DOWNLOAD_PRESET}'" >&2
-            echo "  known presets: smollm2 | qwen2.5-0.5b | qwen1.5-moe | tinyllama" >&2
+            echo "  known presets: smollm2 | qwen2.5-0.5b | phi-mini-moe | tinyllama" >&2
             exit 1
             ;;
     esac
