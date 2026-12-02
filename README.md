@@ -51,4 +51,5 @@ ctest --test-dir build --output-on-failure
 2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, regime comparisons, and empirical design guardrails.
 3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (ARD v0.2) Track A/B/C specification.
 4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (v3.1) specification.
-5. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Phased engineering & verification gate roadmap.
+5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Sub-RAM Dense & Hybrid Execution (`DensePingPongStore`, Split-Plane Residency, `RAM-Spine` Secant Tree Speculation & Coalesced `.moksha.bp` Slabs).
+6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Phased engineering & verification gate roadmap.
