@@ -154,7 +154,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release
-          # tee the build log so a failure leaves compiler diagnostics in the step output
+          # Surface clang diagnostics as workflow annotations so a failure is
+          # diagnosable from the checks API, not only from the raw job log.
           cmake --build build-android -j$(nproc) 2>&1 | tee /tmp/android-build.log
-          test ${PIPESTATUS[0]} -eq 0
+          rc=${PIPESTATUS[0]}
+          grep -E 'error:|error \[' /tmp/android-build.log | head -20 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          test "$rc" -eq 0
           file build-android/bin/moksha | grep -E "ARM aarch64"
