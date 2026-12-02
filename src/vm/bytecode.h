@@ -86,9 +86,17 @@ struct LayerBindings {
 
 struct MOKSHA_ALIGN64 BytecodeInst {
     OpCode   op        = OpCode::HALT;
-    uint16_t flags     = 0;
-    uint32_t layer_idx = 0;
+    uint16_t flags     = 0;   // bit0 = GDN, bit1 = MLA, bit2 = final loop pass, bit3 = middle loop pass
+    uint32_t layer_idx = 0;   // Physical layer whose weights this instruction executes
+    uint16_t loop_idx  = 0;   // Logical pass index [0..loop_count-1] (positional modifier selection)
+    uint16_t reserved  = 0;
 };
+
+// BytecodeInst::flags bits
+static constexpr uint16_t kInstFlagGdn        = 1u;
+static constexpr uint16_t kInstFlagMla        = 2u;
+static constexpr uint16_t kInstFlagFinalLoop  = 4u; // loop_idx == loop_count - 1 (and loop_count > 1)
+static constexpr uint16_t kInstFlagMidLoop    = 8u; // loop_idx <  loop_count - 1 (and loop_count > 1)
 
 struct NextNBindings {
     bool           enabled              = false;
@@ -114,13 +122,30 @@ struct ModelBindings {
     LayerBindings* layers                = nullptr;
     BytecodeInst*  program               = nullptr;
     uint32_t       n_insts               = 0;
+
+    // Looped-Transformer execution metadata (depth recurrence over shared weights)
+    uint32_t       loop_count       = 1;
+    uint32_t       loop_span        = 0;     // Physical layers re-executed per pass
+    bool           loop_renorm      = false; // output_norm between passes
+    const float*   loop_mid_w_f32   = nullptr; // [d_model] mid-loop scale or NULL
+    const float*   loop_final_w_f32 = nullptr; // [d_model] final-loop scale or NULL
+};
+
+// Looped-Transformer compile options (all-zero/1 == standard non-looped execution)
+struct LoopConfig {
+    uint32_t    loop_count      = 1;       // Number of passes over the spanned stack
+    uint32_t    loop_mid_layers = 0;       // 0 = whole stack; >0 = loop only the first N layers
+    bool        loop_renorm     = false;   // Re-apply output_norm between passes
+    const char* loop_last_weight_name = nullptr; // Optional GGUF 1-D F32 [d_model] scale
+    const char* loop_mid_weight_name  = nullptr; // Optional GGUF 1-D F32 [d_model] scale
 };
 
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
-                            const bool* stream_dense_ffn = nullptr) noexcept;
+                            const bool* stream_dense_ffn = nullptr,
+                            const LoopConfig* loop_cfg = nullptr) noexcept;
 
 } // namespace moksha
 

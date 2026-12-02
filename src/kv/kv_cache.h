@@ -37,8 +37,13 @@ public:
     bool init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
               StaticArena& arena, uint32_t sparse_top_m = 0) noexcept;
     void reset() noexcept;
-    void set_sparse_top_m(uint32_t top_m) noexcept { sparse_top_m_ = top_m; }
+    // Clamps to KvFetchIndex::kMaxRecallM (1024): a budget above the cap would otherwise be
+    // silently truncated deep inside the recall index, so it is normalised once at open time.
+    void set_sparse_top_m(uint32_t top_m) noexcept {
+        sparse_top_m_ = (top_m > KvFetchIndex::kMaxRecallM) ? KvFetchIndex::kMaxRecallM : top_m;
+    }
     uint32_t sparse_top_m() const noexcept { return sparse_top_m_; }
+    static constexpr uint32_t kMaxRecall() noexcept { return KvFetchIndex::kMaxRecallM; }
 
     uint32_t            seq_len() const noexcept { return cur_pos_; }
     uint32_t            max_seq_len() const noexcept { return max_seq_len_; }

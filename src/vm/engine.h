@@ -43,6 +43,12 @@ public:
     int32_t         sample(const float* logits, const moksha_sample_params_t* sp,
                            const int32_t* recent_tokens, uint32_t n_recent) noexcept;
 
+    uint32_t        max_seq_len() const noexcept { return kv_.max_seq_len(); }
+    uint32_t        effective_layers() const noexcept {
+        return loop_unroll_ ? loop_unroll_ : (loop_count_ * loop_span_);
+    }
+    size_t          kv_bytes() const noexcept { return kv_.footprint_bytes(); }
+
     size_t          export_route_trace(uint8_t* out_buf, size_t cap) const noexcept;
     uint64_t        trim_memory(uint64_t target_free_bytes) noexcept;
     void            reset_kv() noexcept;
@@ -121,8 +127,18 @@ private:
 
     void     record_token_history(int32_t tok) noexcept;
     void     record_route_trace(const SelectedExpert* sel, uint32_t k) noexcept;
-    void     update_dense_secant(uint32_t layer, const float* x_norm, const float* ffn_out) noexcept;
-    void     eval_dense_secant(uint32_t layer, const float* x_norm, float* out_ffn) const noexcept;
+    void     update_dense_secant(uint32_t layer, uint32_t pass, const float* x_norm,
+                                 const float* ffn_out) noexcept;
+    void     eval_dense_secant(uint32_t layer, uint32_t pass, const float* x_norm,
+                               float* out_ffn) const noexcept;
+    // Secant slots are keyed on (loop pass, physical layer) so looped stacks keep a
+    // distinct surrogate per depth pass. Returns kInvalidSecantSlot past the budget.
+    static constexpr uint32_t kInvalidSecantSlot = 0xFFFFFFFFu;
+    uint32_t secant_slot(uint32_t layer, uint32_t pass) const noexcept {
+        if (layer >= DensePingPongStore::kMaxLayers) return kInvalidSecantSlot;
+        const uint32_t p = (pass < kMaxLoopPasses) ? pass : 0u;
+        return p * DensePingPongStore::kMaxLayers + layer;
+    }
     void     ensure_lm_shortlist_ready() noexcept;
     int32_t  draft_lm_shortlist_argmax(const float* x_norm) noexcept;
     uint32_t draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept;
@@ -214,17 +230,62 @@ private:
     float*            secant_u_          = nullptr; // [n_layers * kSecantRank * d_model]
     float*            secant_v_          = nullptr; // [n_layers * kSecantRank * d_model]
     float*            secant_xnorm_      = nullptr; // [n_layers * kSecantRank]
-    uint8_t           secant_head_[DensePingPongStore::kMaxLayers]{};
-    uint8_t           secant_cnt_[DensePingPongStore::kMaxLayers]{};
+    // One Secant surrogate per (physical layer, loop pass): looped stacks build a distinct
+    // linearization for each depth pass, keeping RAM-Spine drafting 0-I/O under recurrence.
+    static constexpr uint32_t kMaxLoopPasses = 32;
+    uint8_t           secant_head_[kMaxLoopPasses * DensePingPongStore::kMaxLayers]{};
+    uint8_t           secant_cnt_[kMaxLoopPasses * DensePingPongStore::kMaxLayers]{};
     block_q8_0*       lm_cluster_q8_     = nullptr; // [n_lm_clusters_ * (d_model / 32)]
     float*            lm_cluster_scores_ = nullptr; // [n_lm_clusters_]
     uint32_t          n_lm_clusters_     = 0;
     bool              lm_cluster_ready_  = false;
 
+    // ----- Looped-Transformer execution state (mirrors ModelBindings) -----
+    uint32_t          loop_count_      = 1;
+    uint32_t          loop_span_       = 0;
+    uint32_t          loop_pass_       = 0;  // Current logical pass index (for modifier selection)
+    uint32_t          loop_unroll_     = 0;  // loop_count_ * loop_span_ (effective depth per token)
+    bool              loop_renorm_     = false;
+    const float*      loop_mid_w_      = nullptr; // [d_model] non-final loop scale or NULL
+    const float*      loop_final_w_    = nullptr; // [d_model] final loop scale or NULL
+    // Loop-boundary residual transform: optional [d_model] element-wise loop scale plus an
+    // optional output_norm re-normalisation. `is_final` selects the last-loop scale vector.
+    void apply_loop_boundary(float* h, bool is_final) const noexcept;
+
     uint32_t          gen_steps_    = 0;
     uint64_t          seq_id_       = 1;
     char              last_err_[256]{};
 };
+
+// ----------------------------------------------------------------------------
+// Prefill scratch rows used by the arena floor estimate (mirrors MokshaEngine::kPrefillChunk)
+constexpr uint32_t kPrefillScratchRows = 32;
+
+// Shared arena planner. Both moksha_plan_memory() and MokshaEngine::open() route
+// through this so a pre-flight plan can never drift from what open() reserves.
+// `out_arena_cap` / `out_min_req` are only written when non-null and always
+// mirror the values used by open().
+// ----------------------------------------------------------------------------
+struct ArenaPlanResult {
+    uint64_t weights_bytes          = 0;
+    uint64_t kv_bytes               = 0;
+    uint64_t recall_index_bytes     = 0;
+    uint64_t resident_weight_bytes  = 0;
+    uint64_t streamed_weight_bytes  = 0;
+    uint64_t arena_cap              = 0;
+    uint64_t peak_budget_bytes      = 0;
+    uint64_t resolved_budget        = 0;
+    uint64_t min_req                = 0;
+    uint32_t max_seq_len            = 0;
+    uint32_t loop_unroll            = 1;
+    DensePingPongStore::Plan dplan{};
+    bool     paged                  = false;
+    bool     fits                   = true;
+    bool     below_floor            = false; // explicit budget < KV+scratch floor (Gate F0)
+};
+
+bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
+                const moksha_config_t& cfg, ArenaPlanResult* out_plan) noexcept;
 
 } // namespace moksha
 

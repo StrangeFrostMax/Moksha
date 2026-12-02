@@ -6,24 +6,54 @@
 
 namespace {
 
+// Recent-token window handed to the sampler for repetition penalties. The engine keeps its own
+// full-length history for drafting, so a fixed small window is both sufficient and O(1) to shift
+// (a context-sized window would make every emitted token memmove megabytes).
+constexpr uint32_t kRecentCap = 16;
+
 void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Moksha v%d.%d.%d — Demoscene GGUF Disk-Streaming MoE & Dense LLM Engine\n"
         "Usage: %s --model <file.gguf> [options]\n"
+        "\n"
+        "Model & prompt\n"
+        "  --model <file.gguf>   GGUF checkpoint to run (required unless --help/--version/--plan)\n"
         "  --prompt <text>       Input prompt string (default: \"Hello, Moksha!\")\n"
+        "  --prompt-file <path>  Read the prompt from a file (use this for >100K-token prompts,\n"
+        "                        which exceed the OS argv/ARG_MAX limit). Use '-' for stdin.\n"
         "  --max-tokens <N>      Tokens to generate (default: 64)\n"
-        "  --ctx <N>             Maximum context sequence length (default: 4096)\n"
+        "  --ctx <N>             Maximum context sequence length (default: 4096; 800000, 1048576 OK)\n"
+        "\n"
+        "RAM budget & planning\n"
+        "  --ram-mb <MB>         Hard static arena budget in MiB (0 = auto-detect usable RAM)\n"
+        "  --ram-gb <GB>         Hard static arena budget in GiB (accepts fractions, e.g. 48.5)\n"
+        "  --plan                Print the exact memory plan (KV, resident, streamed, arena) and exit\n"
+        "  --suggest-ctx         Print the largest --ctx that fits --ram-mb/--ram-gb and exit\n"
+        "\n"
+        "Execution regime\n"
         "  --threads <N>         Compute threads (0 = auto physical P+E cores)\n"
         "  --io-threads <N>      Async disk I/O worker threads (default: 2)\n"
-        "  --ram-mb <MB>         Hard static arena budget in MiB (0 = auto)\n"
         "  --kv <mode>           KV mode: fp16 | roto4 | turbo4 | roto3 | turbo3 (default: roto4)\n"
         "  --regime <mode>       MoE/Dense I/O regime: auto | resident | paged (default: auto)\n"
         "  --slot-frac <0..1>    Fraction of experts / Dense FFN layers in RAM (default: 0 = auto)\n"
         "  --routing-beta <f>    PSR LogicalCache L cache-bias bonus (default: 0.0 = exact)\n"
         "  --ard <mode>          ARD v0.2: off | exact | cert | gate | ucb (default: exact)\n"
         "  --ard-eps <float>     ARD omission tolerance (default: 0.015)\n"
-        "  --no-spec             Disable MTP / Prompt-Suffix speculative decoding\n"
+        "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall, 0 = dense (max %u)\n"
+        "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
+        "\n"
+        "Speculative decoding\n"
+        "  --no-spec             Disable MTP / Prompt-Suffix / RAM-Spine speculative decoding\n"
         "  --draft-k <N>         Max speculative draft tokens K (default: 4)\n"
+        "\n"
+        "Looped Transformer (depth recurrence over the same weights)\n"
+        "  --loop <N>            Run the layer stack N times per token (default: 1 = standard)\n"
+        "  --loop-layers <N>     Loop only the first N layers (default: 0 = whole stack)\n"
+        "  --loop-renorm         Re-apply output_norm at each non-final loop boundary\n"
+        "  --loop-mid <tensor>   GGUF [d_model] F32 tensor multiplied in at non-final loop boundaries\n"
+        "  --loop-last <tensor>  GGUF [d_model] F32 tensor multiplied in after the final loop\n"
+        "\n"
+        "Sampling\n"
         "  --temp <float>        Sampling temperature (default: 0.0 = greedy)\n"
         "  --top-k <N>           Top-K sampling (default: 40)\n"
         "  --top-p <float>       Nucleus Top-P sampling (default: 0.95)\n"
@@ -32,14 +62,15 @@ void print_usage(const char* prog) {
         "  --xtc-prob <float>    XTC anti-slop probability (default: 0.0 = disabled)\n"
         "  --xtc-thresh <float>  XTC probability threshold (default: 0.1)\n"
         "  --seed <uint64>       Deterministic SplitMix64 RNG seed\n"
+        "\n"
+        "Files & logging\n"
+        "  --sidecar <file.bp>   Stream coalesced/bitplane experts from a .moksha.bp sidecar\n"
+        "  --bp-tail-thresh <f>  Plane-0 2-bit MSB cold-tail routing threshold (default: 0 = full 4-bit)\n"
         "  --drafter-log <dir>   Enable Discard-Driven Drafter Refresh v3.1 capture\n"
         "  --no-log              Privacy override: never capture drafter segments\n"
-        "  --sidecar <file.bp>   Stream coalesced/bitplane experts from .moksha.bp sidecar\n"
-        "  --bp-tail-thresh <f>  Plane-0 2-bit MSB cold-tail routing threshold (default: 0 = full 4-bit)\n"
-        "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall (default: 0 = dense)\n"
-        "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
-        "  --telemetry <file>    Write self-describing JSONL telemetry\n",
-        MOKSHA_VERSION_MAJOR, MOKSHA_VERSION_MINOR, MOKSHA_VERSION_PATCH, prog);
+        "  --telemetry <file>    Append self-describing JSONL telemetry\n",
+        MOKSHA_VERSION_MAJOR, MOKSHA_VERSION_MINOR, MOKSHA_VERSION_PATCH, prog,
+        MOKSHA_KV_MAX_RECALL);
 }
 
 void push_recent_token(int32_t* recent, uint32_t* n_recent, uint32_t cap, int32_t tok) noexcept {
@@ -60,12 +91,80 @@ void emit_token_utf8(const moksha_context_t* ctx, int32_t tok, char* buf, size_t
     }
 }
 
+// Load an entire file (or stdin for "-") into a heap buffer. Prompts that exceed the OS
+// argv/ARG_MAX limit (a few hundred KB) must come through this path.
+char* load_text_file(const char* path, size_t* out_len) noexcept {
+    if (out_len) *out_len = 0;
+    FILE* fp = (!std::strcmp(path, "-")) ? stdin : std::fopen(path, "rb");
+    if (!fp) return nullptr;
+
+    size_t cap = 1u << 16;
+    size_t len = 0;
+    char*  buf = static_cast<char*>(std::malloc(cap));
+    if (!buf) {
+        if (fp != stdin) std::fclose(fp);
+        return nullptr;
+    }
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            const size_t ncap = cap * 2;
+            char* grown = static_cast<char*>(std::realloc(buf, ncap));
+            if (!grown) {
+                std::free(buf);
+                if (fp != stdin) std::fclose(fp);
+                return nullptr;
+            }
+            buf = grown;
+            cap = ncap;
+        }
+        const size_t got = std::fread(buf + len, 1, cap - len - 1, fp);
+        len += got;
+        if (got == 0) break;
+    }
+    if (fp != stdin) std::fclose(fp);
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+double mib(uint64_t bytes) noexcept { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
+double gib(uint64_t bytes) noexcept { return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0); }
+
+void print_plan(const moksha_mem_plan_t& p, const char* model_path) {
+    std::printf("--- Moksha Memory Plan (%s) ---\n", model_path);
+    std::printf("  Context          : %u tokens\n", p.max_seq_len);
+    std::printf("  Loop unroll      : %u layer passes per token\n", p.loop_unroll);
+    std::printf("  Regime           : %s\n", p.paged_regime ? "PAGED_ASYNC (disk-streamed)"
+                                                             : "RESIDENT (zero-copy mapped)");
+    std::printf("  Weights (GGUF)   : %8.2f MiB\n", mib(p.weights_bytes));
+    std::printf("  KV cache         : %8.2f MiB  (includes %.2f MiB recall index)\n",
+                mib(p.kv_cache_bytes), mib(p.recall_index_bytes));
+    std::printf("  Resident weights : %8.2f MiB\n", mib(p.resident_weight_bytes));
+    std::printf("  Streamed weights : %8.2f MiB\n", mib(p.streamed_weight_bytes));
+    std::printf("  StaticArena      : %8.2f MiB\n", mib(p.arena_capacity_bytes));
+    std::printf("  Peak budget      : %8.2f MiB (%.2f GiB)\n",
+                mib(p.peak_budget_bytes), gib(p.peak_budget_bytes));
+    if (p.ram_budget_bytes > 0) {
+        std::printf("  Budget           : %8.2f MiB (%.2f GiB) -> %s\n",
+                    mib(p.ram_budget_bytes), gib(p.ram_budget_bytes), p.fits ? "FITS" : "EXCEEDS");
+    } else {
+        std::printf("  Budget           : auto (usable RAM detected)\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* model_path = nullptr;
-    const char* prompt     = "Hello, Moksha!";
-    uint32_t    max_tokens = 64;
+    const char* model_path  = nullptr;
+    const char* prompt      = "Hello, Moksha!";
+    const char* prompt_file = nullptr;
+    char*       prompt_owned = nullptr;
+    uint32_t    max_tokens  = 64;
+    bool        emit_plan   = false;
+    bool        emit_ctx    = false;
+    bool        ram_gb_set  = false;
+    bool        ram_mb_set  = false;
+    bool        ctx_set     = false;
 
     moksha_config_t cfg;
     moksha_default_config(&cfg);
@@ -84,16 +183,37 @@ int main(int argc, char** argv) {
             model_path = argv[++i];
         } else if (!std::strcmp(a, "--prompt") && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (!std::strcmp(a, "--prompt-file") && i + 1 < argc) {
+            prompt_file = argv[++i];
         } else if (!std::strcmp(a, "--max-tokens") && i + 1 < argc) {
             max_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--ctx") && i + 1 < argc) {
             cfg.max_seq_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            ctx_set = true;
+            if (cfg.max_seq_len == 0) {
+                std::fprintf(stderr, "[moksha] --ctx must be >= 1\n");
+                return 1;
+            }
         } else if (!std::strcmp(a, "--threads") && i + 1 < argc) {
             cfg.n_compute_threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--io-threads") && i + 1 < argc) {
             cfg.n_io_threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--ram-mb") && i + 1 < argc) {
             cfg.ram_budget_bytes = std::strtoull(argv[++i], nullptr, 10) << 20;
+            ram_mb_set = true;
+        } else if (!std::strcmp(a, "--ram-gb") && i + 1 < argc) {
+            // Float GiB budget (e.g. 48.5) so workstation-scale arenas stay readable.
+            const double gb = std::strtod(argv[++i], nullptr);
+            if (gb <= 0.0) {
+                cfg.ram_budget_bytes = 0;
+            } else {
+                cfg.ram_budget_bytes = static_cast<uint64_t>(gb * 1073741824.0);
+            }
+            ram_gb_set = true;
+        } else if (!std::strcmp(a, "--plan")) {
+            emit_plan = true;
+        } else if (!std::strcmp(a, "--suggest-ctx")) {
+            emit_ctx = true;
         } else if (!std::strcmp(a, "--kv") && i + 1 < argc) {
             const char* m = argv[++i];
             if (!std::strcmp(m, "fp16"))        cfg.kv_mode = MOKSHA_KV_FP16;
@@ -135,6 +255,17 @@ int main(int argc, char** argv) {
             cfg.enable_speculative = false;
         } else if (!std::strcmp(a, "--draft-k") && i + 1 < argc) {
             cfg.max_draft_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--loop") && i + 1 < argc) {
+            cfg.loop_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (cfg.loop_count == 0) cfg.loop_count = 1;
+        } else if (!std::strcmp(a, "--loop-layers") && i + 1 < argc) {
+            cfg.loop_mid_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--loop-renorm")) {
+            cfg.loop_renorm = true;
+        } else if (!std::strcmp(a, "--loop-mid") && i + 1 < argc) {
+            cfg.loop_mid_weight = argv[++i];
+        } else if (!std::strcmp(a, "--loop-last") && i + 1 < argc) {
+            cfg.loop_last_weight = argv[++i];
         } else if (!std::strcmp(a, "--temp") && i + 1 < argc) {
             sp.temperature = std::strtof(argv[++i], nullptr);
         } else if (!std::strcmp(a, "--top-k") && i + 1 < argc) {
@@ -160,7 +291,13 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "--bp-tail-thresh") && i + 1 < argc) {
             cfg.bitplane_tail_threshold = std::strtof(argv[++i], nullptr);
         } else if (!std::strcmp(a, "--kv-top-m") && i + 1 < argc) {
-            cfg.kv_sparse_top_m = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            const uint32_t requested = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            cfg.kv_sparse_top_m = requested;
+            if (requested > MOKSHA_KV_MAX_RECALL) {
+                std::fprintf(stderr,
+                             "[moksha] --kv-top-m %u clamped to the recall-index cap of %u positions\n",
+                             requested, MOKSHA_KV_MAX_RECALL);
+            }
         } else if (!std::strcmp(a, "--vulkan-uma")) {
             cfg.enable_vulkan_uma = true;
         } else if (!std::strcmp(a, "--telemetry") && i + 1 < argc) {
@@ -176,6 +313,50 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+    if (ram_mb_set && ram_gb_set) {
+        std::fprintf(stderr, "[moksha] --ram-mb and --ram-gb are mutually exclusive; "
+                             "the last one given wins\n");
+    }
+
+    // ---- Pre-flight planning modes -------------------------------------------------
+    if (emit_plan || emit_ctx) {
+        if (emit_ctx) {
+            // Search all the way to a 1M-token context unless the user capped it with --ctx.
+            moksha_config_t probe = cfg;
+            if (!ctx_set) probe.max_seq_len = 1048576u;
+            uint32_t best = 0;
+            const moksha_status_t st = moksha_suggest_ctx(model_path, &probe, cfg.ram_budget_bytes, &best);
+            if (st != MOKSHA_OK) {
+                std::fprintf(stderr, "[moksha] --suggest-ctx failed: %s\n", moksha_status_string(st));
+                return 1;
+            }
+            std::printf("%u\n", best);
+            std::fprintf(stderr,
+                "[moksha] largest context that fits %s: %u tokens\n",
+                cfg.ram_budget_bytes ? "the given RAM budget" : "auto-detected usable RAM", best);
+        }
+        if (emit_plan) {
+            moksha_mem_plan_t plan{};
+            const moksha_status_t st = moksha_plan_memory(model_path, &cfg, &plan);
+            if (st != MOKSHA_OK) {
+                std::fprintf(stderr, "[moksha] --plan failed: %s\n", moksha_status_string(st));
+                return 1;
+            }
+            print_plan(plan, model_path);
+        }
+        return 0;
+    }
+
+    if (prompt_file) {
+        size_t plen = 0;
+        prompt_owned = load_text_file(prompt_file, &plen);
+        if (!prompt_owned) {
+            std::fprintf(stderr, "[moksha] Could not read --prompt-file '%s'\n", prompt_file);
+            return 1;
+        }
+        prompt = prompt_owned;
+        std::fprintf(stderr, "[moksha] Loaded %zu prompt bytes from '%s'\n", plen, prompt_file);
+    }
 
     moksha_context_t* ctx = nullptr;
     const moksha_status_t open_st = moksha_open(model_path, &cfg, &ctx);
@@ -184,21 +365,24 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[moksha] Failed to open '%s': %s (%s)\n",
                      model_path, moksha_status_string(open_st),
                      (detail && detail[0]) ? detail : "no detail");
+        std::free(prompt_owned);
         return 1;
     }
 
-    const uint32_t max_seq = cfg.max_seq_len ? cfg.max_seq_len : 4096u;
+    const uint32_t max_seq = moksha_max_context(ctx);
     const size_t   plen    = std::strlen(prompt);
     const uint32_t tok_cap = (plen + 16u > max_seq) ? static_cast<uint32_t>(plen + 16u) : max_seq;
     int32_t* prompt_ids    = static_cast<int32_t*>(std::malloc(tok_cap * sizeof(int32_t)));
-    int32_t* recent        = static_cast<int32_t*>(std::malloc(max_seq * sizeof(int32_t)));
+    int32_t* recent        = static_cast<int32_t*>(std::malloc(kRecentCap * sizeof(int32_t)));
     const uint32_t V       = moksha_vocab_size(ctx);
     float* logits          = static_cast<float*>(std::malloc(V * sizeof(float)));
 
     if (!prompt_ids || !recent || !logits) {
+        std::fprintf(stderr, "[moksha] Host allocation failed (prompt tokens / logits)\n");
         std::free(logits);
         std::free(recent);
         std::free(prompt_ids);
+        std::free(prompt_owned);
         moksha_close(ctx);
         return 1;
     }
@@ -210,18 +394,24 @@ int main(int argc, char** argv) {
         std::free(logits);
         std::free(recent);
         std::free(prompt_ids);
+        std::free(prompt_owned);
         moksha_close(ctx);
         return 1;
     }
 
-    std::printf("%s", prompt);
-    std::fflush(stdout);
+    if (!prompt_file) {
+        std::printf("%s", prompt);
+        std::fflush(stdout);
+    } else {
+        std::fprintf(stderr, "[moksha] Prefilling %d tokens\n", n_prompt);
+    }
 
     if (moksha_prefill(ctx, prompt_ids, static_cast<uint32_t>(n_prompt), logits) != MOKSHA_OK) {
         std::fprintf(stderr, "\n[moksha] Prefill failed: %s\n", moksha_last_error(ctx));
         std::free(logits);
         std::free(recent);
         std::free(prompt_ids);
+        std::free(prompt_owned);
         moksha_close(ctx);
         return 1;
     }
@@ -229,7 +419,7 @@ int main(int argc, char** argv) {
     const int32_t eos = moksha_eos_token(ctx);
     uint32_t n_recent = 0;
     for (int32_t i = 0; i < n_prompt; ++i) {
-        push_recent_token(recent, &n_recent, max_seq, prompt_ids[i]);
+        push_recent_token(recent, &n_recent, kRecentCap, prompt_ids[i]);
     }
 
     int32_t  cur       = moksha_sample(ctx, logits, &sp, recent, n_recent);
@@ -238,7 +428,7 @@ int main(int argc, char** argv) {
 
     while (generated < max_tokens && cur != eos) {
         emit_token_utf8(ctx, cur, utf8, sizeof(utf8));
-        push_recent_token(recent, &n_recent, max_seq, cur);
+        push_recent_token(recent, &n_recent, kRecentCap, cur);
         generated++;
         if (generated >= max_tokens) break;
 
@@ -255,7 +445,7 @@ int main(int argc, char** argv) {
                 cur = acc[k];
                 if (cur == eos) break;
                 emit_token_utf8(ctx, cur, utf8, sizeof(utf8));
-                push_recent_token(recent, &n_recent, max_seq, cur);
+                push_recent_token(recent, &n_recent, kRecentCap, cur);
                 generated++;
             }
             if (cur == eos || generated >= max_tokens) break;
@@ -279,11 +469,16 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr,
         "\n\n--- Moksha Telemetry ---\n"
+        "  Context         : %u tokens (KV %.2f MiB) | layer passes/token: %u | loop x%u\n"
         "  Prefill         : %llu tok in %.2f ms (%.1f tok/s)\n"
         "  Decode          : %llu tok in %.2f ms (%.1f tok/s)\n"
         "  Static Arena    : %.2f MiB used / %.2f MiB cap (frozen hot-path)\n"
         "  MoE L/P Cache   : L hits %llu/%llu | P hits %llu, misses %llu | Cold I/O %.2f MiB\n"
+        "  Bitplanes       : Plane-0 reads %llu | Plane-1 upgrades %llu\n"
+        "  Speculation     : %llu verify steps | %llu accepted tokens\n"
         "  ARD v0.2 Panels : %llu / %llu superblocks omitted\n",
+        max_seq, double(moksha_kv_bytes(ctx)) / (1024.0 * 1024.0),
+        moksha_effective_layers(ctx), cfg.loop_count ? cfg.loop_count : 1u,
         static_cast<unsigned long long>(st.prefill_tokens), st.prefill_ms, pf_tps,
         static_cast<unsigned long long>(st.decode_tokens),  st.decode_ms,  dec_tps,
         double(st.arena_bytes_used) / (1024.0 * 1024.0),
@@ -293,12 +488,17 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(st.physical_slot_hits),
         static_cast<unsigned long long>(st.physical_slot_misses),
         double(st.cold_bytes_read) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(st.bitplane_plane0_reads),
+        static_cast<unsigned long long>(st.bitplane_plane1_upgrades),
+        static_cast<unsigned long long>(st.spec_verify_steps),
+        static_cast<unsigned long long>(st.spec_accepted_tokens),
         static_cast<unsigned long long>(st.ard_panels_omitted),
         static_cast<unsigned long long>(st.ard_panels_total));
 
     std::free(logits);
     std::free(recent);
     std::free(prompt_ids);
+    std::free(prompt_owned);
     moksha_close(ctx);
     return 0;
 }

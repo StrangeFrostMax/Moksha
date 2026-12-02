@@ -59,9 +59,10 @@ inline void min_heap_sift_down(uint8_t* scores, uint32_t* pos, uint32_t n, uint3
 }
 
 inline void sort_positions_asc(uint32_t* arr, uint32_t n) noexcept {
-    // Shellsort (gap sequence 132, 57, 23, 10, 4, 1): O(M log M) up to kMaxRecallM = 512, zero recursion
-    static constexpr uint32_t kGaps[6] = {132, 57, 23, 10, 4, 1};
-    for (uint32_t g = 0; g < 6; ++g) {
+    // Shellsort (Ciura sequence 2048, 861, 359, 155, 57, 23, 10, 4, 1):
+    // O(M log M) up to kMaxRecallM = 1024, zero recursion, zero extra memory
+    static constexpr uint32_t kGaps[9] = {2048, 861, 359, 155, 57, 23, 10, 4, 1};
+    for (uint32_t g = 0; g < 9; ++g) {
         const uint32_t gap = kGaps[g];
         for (uint32_t i = gap; i < n; ++i) {
             const uint32_t tmp = arr[i];

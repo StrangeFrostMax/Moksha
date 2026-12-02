@@ -50,7 +50,8 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) noe
 uint32_t probe_max_ctx_under_budget(const char* path, float slot_frac, moksha_kv_mode_t kvm,
                                     uint64_t budget_bytes) noexcept {
     uint32_t best = 0;
-    for (uint32_t ctx = 512; ctx <= 131072; ctx *= 2) {
+    // Probe through 1M tokens: the planner has no context cap and neither does this sweep.
+    for (uint32_t ctx = 512; ctx <= 1048576u; ctx *= 2) {
         moksha_config_t cfg;
         moksha_default_config(&cfg);
         cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
@@ -575,6 +576,10 @@ int main(int argc, char** argv) {
     bool eval_matrix       = false;
     uint32_t prompt_len    = 32;
     uint32_t gen_len       = 32;
+    uint32_t ctx_override  = 0;     // 0 = per-test defaults
+    uint32_t loop_count    = 0;     // 0 = engine default (1)
+    uint32_t loop_layers   = 0;
+    bool     loop_renorm   = false;
 
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--model") && i + 1 < argc) {
@@ -589,6 +594,14 @@ int main(int argc, char** argv) {
             prompt_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(argv[i], "--tg") && i + 1 < argc) {
             gen_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) {
+            ctx_override = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(argv[i], "--loop") && i + 1 < argc) {
+            loop_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(argv[i], "--loop-layers") && i + 1 < argc) {
+            loop_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(argv[i], "--loop-renorm")) {
+            loop_renorm = true;
         }
     }
 
@@ -667,6 +680,10 @@ int main(int argc, char** argv) {
         cfg.io_regime            = reg;
         cfg.expert_slot_fraction = (reg == MOKSHA_IO_PAGED_ASYNC) ? 0.35f : 1.0f;
         cfg.kv_mode              = MOKSHA_KV_TURBO4;
+        if (ctx_override) cfg.max_seq_len = ctx_override;
+        if (loop_count)   cfg.loop_count  = loop_count;
+        if (loop_layers)  cfg.loop_mid_layers = loop_layers;
+        if (loop_renorm)  cfg.loop_renorm = true;
 
         moksha_context_t* ctx = nullptr;
         if (moksha_open(model_path, &cfg, &ctx) != MOKSHA_OK) {
@@ -688,8 +705,11 @@ int main(int argc, char** argv) {
 
         moksha_stats_t st{};
         moksha_get_stats(ctx, &st);
-        std::printf("  [%s] pp%u: %.1f tok/s | tg%u: %.1f tok/s | P hits=%llu misses=%llu | ColdRead=%.1f KB\n",
+        std::printf("  [%s] ctx=%u | loop x%u (%u passes/token, %u looped layers) | pp%u: %.1f tok/s | "
+                    "tg%u: %.1f tok/s | P hits=%llu misses=%llu | ColdRead=%.1f KB\n",
                     reg == MOKSHA_IO_RESIDENT ? "RESIDENT   " : "PAGED_ASYNC",
+                    moksha_max_context(ctx), loop_count ? loop_count : 1u,
+                    moksha_effective_layers(ctx), loop_layers,
                     prompt_len, 1000.0 * double(st.prefill_tokens) / (st.prefill_ms + 1e-9),
                     gen_len,    1000.0 * double(st.decode_tokens)  / (st.decode_ms  + 1e-9),
                     static_cast<unsigned long long>(st.physical_slot_hits),

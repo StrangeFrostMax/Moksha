@@ -374,7 +374,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
-                            const bool* stream_dense_ffn) noexcept {
+                            const bool* stream_dense_ffn,
+                            const LoopConfig* loop_cfg) noexcept {
     if (!out_bindings) return false;
     *out_bindings = ModelBindings{};
 
@@ -410,28 +411,118 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     out_bindings->layers = arena.alloc_array<LayerBindings>(hp.n_layers);
     if (!out_bindings->layers) return false;
 
-    const uint32_t max_insts = 2 + hp.n_layers * 2 + 1;
+    // ------------------------------------------------------------------------
+    // Looped-Transformer plan (depth recurrence over shared physical layers).
+    //   loop_count   : number of passes over the spanned block stack
+    //   loop_span    : physical layers per pass (whole stack unless loop_mid_layers > 0)
+    //   Parameter RAM and disk bytes are unchanged: only the instruction tape grows.
+    // ------------------------------------------------------------------------
+    uint32_t loop_count = (loop_cfg && loop_cfg->loop_count > 1u) ? loop_cfg->loop_count : 1u;
+    uint32_t loop_span  = 0;
+    if (loop_cfg && loop_cfg->loop_mid_layers > 0u) {
+        loop_span = loop_cfg->loop_mid_layers;
+        if (loop_span > hp.n_layers) loop_span = hp.n_layers;
+    } else {
+        loop_span = hp.n_layers;
+    }
+    if (loop_span == 0) {
+        loop_count = 1;
+        loop_span  = hp.n_layers;
+    }
+    // A single-layer stack cannot be "recurred" meaningfully past the tape budget
+    if (hp.n_layers == 0) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Model has zero layers");
+        return false;
+    }
+
+    out_bindings->loop_count  = loop_count;
+    out_bindings->loop_span   = loop_span;
+    out_bindings->loop_renorm = (loop_cfg != nullptr) && loop_cfg->loop_renorm;
+
+    if (loop_cfg && loop_cfg->loop_last_weight_name && loop_cfg->loop_last_weight_name[0]) {
+        out_bindings->loop_final_w_f32 =
+            bind_vec_f32(gguf, hp, kernels, loop_cfg->loop_last_weight_name, hp.d_model, arena);
+        if (!out_bindings->loop_final_w_f32) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap, "Loop modifier tensor '%s' missing or wrong shape",
+                              loop_cfg->loop_last_weight_name);
+            }
+            return false;
+        }
+
+    }
+    if (loop_cfg && loop_cfg->loop_mid_weight_name && loop_cfg->loop_mid_weight_name[0]) {
+        out_bindings->loop_mid_w_f32 =
+            bind_vec_f32(gguf, hp, kernels, loop_cfg->loop_mid_weight_name, hp.d_model, arena);
+        if (!out_bindings->loop_mid_w_f32) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap, "Loop modifier tensor '%s' missing or wrong shape",
+                              loop_cfg->loop_mid_weight_name);
+            }
+            return false;
+        }
+
+    }
+
+    // Layers [loop_span .. n_layers) run once, after the looped segment.
+    const uint32_t max_insts = 2 + loop_span * loop_count * 2 + (hp.n_layers - loop_span) * 2 + 1;
     out_bindings->program    = arena.alloc_array<BytecodeInst>(max_insts);
     if (!out_bindings->program) return false;
 
     uint32_t pc = 0;
-    out_bindings->program[pc++] = BytecodeInst{OpCode::EMBED_LOOKUP, 0, 0};
+    out_bindings->program[pc++] = BytecodeInst{OpCode::EMBED_LOOKUP, 0, 0, 0, 0};
 
-    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+    for (uint32_t pass = 0; pass < loop_count; ++pass) {
+        const bool last_pass = (pass + 1u == loop_count);
+        for (uint32_t l = 0; l < loop_span; ++l) {
+            LayerBindings& lb = out_bindings->layers[l];
+            if (pass == 0) {
+                const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
+                if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
+                                          ard_mode, arena, &lb, err_buf, err_cap)) {
+                    return false;
+                }
+            }
+
+            uint16_t loop_flags = 0;
+            if (loop_count > 1u) {
+                loop_flags |= last_pass ? kInstFlagFinalLoop : kInstFlagMidLoop;
+            }
+            out_bindings->program[pc++] = BytecodeInst{
+                OpCode::LAYER_ATTN_BLOCK,
+                static_cast<uint16_t>((lb.is_gdn ? kInstFlagGdn : 0u) |
+                                      (lb.is_mla ? kInstFlagMla : 0u) | loop_flags),
+                l,
+                static_cast<uint16_t>(pass),
+                0
+            };
+            out_bindings->program[pc++] = BytecodeInst{
+                lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN,
+                loop_flags,
+                l,
+                static_cast<uint16_t>(pass),
+                0
+            };
+        }
+    }
+
+    // Trailing non-looped layers (only present when loop_mid_layers < n_layers)
+    for (uint32_t l = loop_span; l < hp.n_layers; ++l) {
         LayerBindings& lb = out_bindings->layers[l];
         const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
         if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
                                   ard_mode, arena, &lb, err_buf, err_cap)) {
             return false;
         }
-
         out_bindings->program[pc++] = BytecodeInst{
             OpCode::LAYER_ATTN_BLOCK,
-            static_cast<uint16_t>((lb.is_gdn ? 1u : 0u) | (lb.is_mla ? 2u : 0u)),
-            l
+            static_cast<uint16_t>((lb.is_gdn ? kInstFlagGdn : 0u) | (lb.is_mla ? kInstFlagMla : 0u)),
+            l,
+            0,
+            0
         };
         out_bindings->program[pc++] = BytecodeInst{
-            lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN, 0, l
+            lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN, 0, l, 0, 0
         };
     }
 
@@ -476,8 +567,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    out_bindings->program[pc++] = BytecodeInst{OpCode::FINAL_LOGITS, 0, 0};
-    out_bindings->program[pc++] = BytecodeInst{OpCode::HALT, 0, 0};
+    out_bindings->program[pc++] = BytecodeInst{OpCode::FINAL_LOGITS, 0, 0, 0, 0};
+    out_bindings->program[pc++] = BytecodeInst{OpCode::HALT, 0, 0, 0, 0};
     out_bindings->n_insts       = pc;
     return true;
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(moksha VERSION 1.3.0 LANGUAGES CXX)
+project(moksha VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -133,6 +133,7 @@ foreach(t
     test_kv_mrr
     test_gateF_hardening
     test_gateG_dense_streaming
+    test_gateH_elastic_context
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

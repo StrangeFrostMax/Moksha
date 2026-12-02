@@ -132,6 +132,172 @@ void build_target_probs(const float* logits, uint32_t n_vocab, const moksha_samp
 
 } // namespace
 
+namespace {
+
+// Routed-expert tensor classifier shared by the planner and open() (3D *_exps.* and 2D
+// per-expert ffn_{gate,up,down}.<e>.* layouts), so expert bytes are never double-counted.
+bool is_routed_expert_tensor(const char* nm) noexcept {
+    if (!nm) return false;
+    if (std::strstr(nm, "_exps.") != nullptr) return true;
+    for (const char* tag : {".ffn_gate.", ".ffn_up.", ".ffn_down."}) {
+        if (const char* p = std::strstr(nm, tag)) {
+            const char c = p[std::strlen(tag)];
+            if (c >= '0' && c <= '9') return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+// ============================================================================
+// plan_arena — the single source of truth for StaticArena sizing.
+//   Mirrors MokshaEngine::open() exactly: regime resolution, Gate F0 floor test,
+//   Dense Ping-Pong plan, MoE slot pool and scratch floor. Used both by
+//   moksha_plan_memory() (pre-flight, no allocation) and by open() itself.
+// ============================================================================
+bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
+                const moksha_config_t& cfg, ArenaPlanResult* out_plan) noexcept {
+    if (!out_plan) return false;
+    ArenaPlanResult p{};
+
+    const uint32_t max_seq = cfg.max_seq_len ? cfg.max_seq_len : 4096u;
+    p.max_seq_len   = max_seq;
+    p.weights_bytes = gguf.file().file_size;
+
+    // Looped-Transformer effective depth (parameter count is unchanged by looping)
+    const uint32_t loop_count = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
+    uint32_t loop_span = hp.n_layers;
+    if (cfg.loop_mid_layers > 0u && cfg.loop_mid_layers < hp.n_layers) loop_span = cfg.loop_mid_layers;
+    // Effective depth per token = looped passes + trailing layers that run exactly once.
+    const uint32_t trailing = (hp.n_layers > loop_span) ? (hp.n_layers - loop_span) : 0u;
+    p.loop_unroll = (hp.n_layers == 0) ? 1u : ((loop_span * loop_count) + trailing);
+
+    const size_t kv_gdn_est = KvCache::estimate_arena_bytes(hp, max_seq, cfg.kv_mode);
+    p.kv_bytes = kv_gdn_est;
+    {
+        // Recall index = 64-bit sign sketch per (layer, kv-head, position) actually cached
+        size_t pos_slots = 0;
+        for (uint32_t l = 0; l < hp.n_layers + hp.nextn_predict_layers; ++l) {
+            if (l < hp.n_layers && hp.layer_is_gdn(l)) continue;
+            const uint32_t win = (l < hp.n_layers) ? hp.layers[l].sliding_window : hp.swa_window;
+            uint32_t cap = max_seq;
+            if (win > 0 && win + 16u < max_seq) cap = win + 16u;
+            pos_slots += cap;
+        }
+        p.recall_index_bytes = pos_slots * static_cast<size_t>(hp.n_kv_heads) * sizeof(uint64_t);
+    }
+
+    const uint32_t est_ff = (hp.n_ff > hp.n_ff_exp) ? hp.n_ff : hp.n_ff_exp;
+    const size_t   pf_est = static_cast<size_t>(kPrefillScratchRows) *
+                            (est_ff * 2 + hp.d_model * 6) * sizeof(float);
+    const size_t   scratch_floor =
+        ((4ULL << 20) > pf_est + (2ULL << 20)) ? (4ULL << 20) : (pf_est + (2ULL << 20));
+    const size_t   min_req = kv_gdn_est + scratch_floor;
+    p.min_req = min_req;
+
+    const uint64_t avail_ram = pal::system_avail_ram_bytes();
+    p.resolved_budget = (cfg.ram_budget_bytes > 0) ? cfg.ram_budget_bytes : avail_ram;
+
+    // Resolve MOKSHA_IO_AUTO into concrete MOKSHA_IO_RESIDENT vs MOKSHA_IO_PAGED_ASYNC
+    moksha_io_regime_t eff_regime = cfg.io_regime;
+    if (eff_regime == MOKSHA_IO_AUTO) {
+        const bool has_bp       = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0]);
+        const bool partial_frac = (cfg.expert_slot_fraction > 0.0f && cfg.expert_slot_fraction < 0.999f);
+        const uint64_t res_need = gguf.file().file_size + min_req + (64ULL << 20);
+        if (!has_bp && !partial_frac &&
+            ((cfg.ram_budget_bytes == 0 && (avail_ram == 0 || res_need <= (avail_ram * 3) / 4)) ||
+             (cfg.ram_budget_bytes >= res_need))) {
+            eff_regime = MOKSHA_IO_RESIDENT;
+        } else {
+            eff_regime = MOKSHA_IO_PAGED_ASYNC;
+        }
+    }
+    p.paged = (eff_regime == MOKSHA_IO_PAGED_ASYNC);
+
+    size_t total_expert_bytes = 0;
+    if (hp.is_moe() && gguf.tensors()) {
+        for (uint32_t ti = 0; ti < gguf.n_tensors(); ++ti) {
+            const GgufTensorInfo& t = gguf.tensors()[ti];
+            if (is_routed_expert_tensor(t.name)) total_expert_bytes += static_cast<size_t>(t.byte_size);
+        }
+    }
+    const size_t non_expert_bytes = (gguf.file().file_size > total_expert_bytes)
+                                        ? static_cast<size_t>(gguf.file().file_size - total_expert_bytes)
+                                        : static_cast<size_t>(gguf.file().file_size);
+
+    DensePingPongStore::Plan prelim_dplan = DensePingPongStore::compute_plan(
+        gguf, hp, MOKSHA_IO_RESIDENT, 1.0f, 0, 0);
+    const size_t fixed_non_dense_bytes =
+        (non_expert_bytes > prelim_dplan.total_dense_ffn_bytes)
+            ? (non_expert_bytes - prelim_dplan.total_dense_ffn_bytes)
+            : 0u;
+    const uint64_t plan_budget =
+        (cfg.ram_budget_bytes > 0)
+            ? cfg.ram_budget_bytes
+            : ((cfg.io_regime == MOKSHA_IO_AUTO && eff_regime == MOKSHA_IO_PAGED_ASYNC && avail_ram > 0)
+                   ? ((avail_ram * 3) / 4)
+                   : 0ULL);
+    const DensePingPongStore::Plan dplan = DensePingPongStore::compute_plan(
+        gguf, hp, eff_regime, cfg.expert_slot_fraction, plan_budget,
+        min_req + fixed_non_dense_bytes + (48ULL << 20));
+    p.dplan = dplan;
+
+    const bool use_mmap = (eff_regime == MOKSHA_IO_RESIDENT) && (gguf.file().mapped_base != nullptr);
+
+    size_t backbone_est = 0;
+    size_t streamed_est = 0;
+    if (use_mmap) {
+        backbone_est = (32ULL << 20);
+    } else if (dplan.active) {
+        const size_t res_non_exp = (non_expert_bytes > dplan.streamed_ffn_bytes)
+                                       ? (non_expert_bytes - dplan.streamed_ffn_bytes)
+                                       : 0u;
+        const size_t bp_extra    = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0])
+                                       ? (2 * dplan.slot_stride_bytes)
+                                       : 0u;
+        const size_t secant_est  = static_cast<size_t>(hp.n_layers) * 4u * hp.d_model * 2 * sizeof(float);
+        backbone_est = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + (56ULL << 20);
+        streamed_est = dplan.streamed_ffn_bytes;
+    } else {
+        backbone_est = non_expert_bytes + (48ULL << 20);
+    }
+
+    size_t moe_est = 0;
+    if (hp.is_moe()) {
+        if (!use_mmap || (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0]) ||
+            eff_regime != MOKSHA_IO_RESIDENT) {
+            float frac = cfg.expert_slot_fraction;
+            if (frac <= 0.0f || frac > 1.0f) {
+                frac = (!use_mmap && total_expert_bytes > (512ULL << 20)) ? 0.25f : 1.0f;
+            }
+            const size_t slot_pool = static_cast<size_t>(
+                static_cast<double>(total_expert_bytes) * static_cast<double>(frac) * 1.25);
+            moe_est       = slot_pool + (64ULL << 20);
+            streamed_est += static_cast<size_t>(static_cast<double>(total_expert_bytes) *
+                                                static_cast<double>(1.0f - frac));
+        } else {
+            moe_est = (32ULL << 20);
+        }
+    }
+
+    const size_t auto_cap  = min_req + (64ULL << 20) + backbone_est + moe_est;
+    const size_t arena_cap = (cfg.ram_budget_bytes > 0) ? static_cast<size_t>(cfg.ram_budget_bytes)
+                                                        : auto_cap;
+
+    p.resident_weight_bytes = static_cast<uint64_t>(backbone_est) + static_cast<uint64_t>(moe_est);
+    p.streamed_weight_bytes = static_cast<uint64_t>(streamed_est);
+    p.arena_cap             = arena_cap;
+    // RESIDENT keeps the checkpoint mmap'ed on top of the arena; PAGED_ASYNC reads chunked.
+    p.peak_budget_bytes     = p.arena_cap + (use_mmap ? p.weights_bytes : 0ULL);
+    p.below_floor           = (cfg.ram_budget_bytes > 0) && (cfg.ram_budget_bytes < min_req);
+    p.fits                  = !p.below_floor &&
+                              (cfg.ram_budget_bytes == 0 || p.peak_budget_bytes <= cfg.ram_budget_bytes);
+
+    *out_plan = p;
+    return true;
+}
+
 moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t* user_cfg) noexcept {
     close();
     if (!gguf_path) {
@@ -165,113 +331,27 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     kernels_.swiglu_limit = hp_.swiglu_limit;
 
     const uint32_t max_seq = cfg_.max_seq_len ? cfg_.max_seq_len : 4096u;
-    const size_t   kv_gdn_est = KvCache::estimate_arena_bytes(hp_, max_seq, cfg_.kv_mode);
 
-    const uint32_t est_ff = (hp_.n_ff > hp_.n_ff_exp) ? hp_.n_ff : hp_.n_ff_exp;
-    const size_t   pf_est = static_cast<size_t>(kPrefillChunk) * (est_ff * 2 + hp_.d_model * 6) * sizeof(float);
-    const size_t   scratch_floor = ((4ULL << 20) > pf_est + (2ULL << 20)) ? (4ULL << 20) : (pf_est + (2ULL << 20));
-    const size_t   min_req       = kv_gdn_est + scratch_floor;
-
-    // Resolve MOKSHA_IO_AUTO into concrete MOKSHA_IO_RESIDENT vs MOKSHA_IO_PAGED_ASYNC!
-    const uint64_t avail_ram = pal::system_avail_ram_bytes();
-    moksha_io_regime_t eff_regime = cfg_.io_regime;
-    if (eff_regime == MOKSHA_IO_AUTO) {
-        const bool has_bp       = (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]);
-        const bool partial_frac = (cfg_.expert_slot_fraction > 0.0f && cfg_.expert_slot_fraction < 0.999f);
-        const uint64_t res_need = gguf_.file().file_size + min_req + (64ULL << 20);
-        if (!has_bp && !partial_frac &&
-            ((cfg_.ram_budget_bytes == 0 && (avail_ram == 0 || res_need <= (avail_ram * 3) / 4)) ||
-             (cfg_.ram_budget_bytes >= res_need))) {
-            eff_regime = MOKSHA_IO_RESIDENT;
-        } else {
-            eff_regime = MOKSHA_IO_PAGED_ASYNC;
-        }
+    // ------------------------------------------------------------------------
+    // Static arena plan (single source of truth shared with moksha_plan_memory()).
+    // ------------------------------------------------------------------------
+    ArenaPlanResult plan{};
+    if (!plan_arena(gguf_, hp_, cfg_, &plan)) {
+        std::snprintf(last_err_, sizeof(last_err_), "Arena planning failed");
+        return MOKSHA_ERR_OUT_OF_MEMORY;
     }
+    const moksha_io_regime_t eff_regime =
+        plan.paged ? MOKSHA_IO_PAGED_ASYNC : MOKSHA_IO_RESIDENT;
+    const size_t min_req                = static_cast<size_t>(plan.min_req);
+    const size_t arena_cap              = static_cast<size_t>(plan.arena_cap);
+    const DensePingPongStore::Plan dplan = plan.dplan;
 
     if (eff_regime == MOKSHA_IO_RESIDENT && !gguf_.file().mapped_base) {
         (void)gguf_.enable_mmap();
     }
-    const bool use_mmap = (eff_regime == MOKSHA_IO_RESIDENT) && (gguf_.file().mapped_base != nullptr);
-
-    // Separate routed MoE expert tensor bytes (both 3D *_exps.* and 2D per-expert ffn_{gate,up,down}.<e>.*)
-    // from resident backbone bytes so PAGED_ASYNC never double-counts full GGUF file_size!
-    size_t total_expert_bytes = 0;
-    if (hp_.is_moe() && gguf_.tensors()) {
-        auto is_routed_exp_tensor = [](const char* nm) noexcept -> bool {
-            if (std::strstr(nm, "_exps.") != nullptr) return true;
-            for (const char* tag : {".ffn_gate.", ".ffn_up.", ".ffn_down."}) {
-                if (const char* p = std::strstr(nm, tag)) {
-                    const char c = p[std::strlen(tag)];
-                    if (c >= '0' && c <= '9') return true;
-                }
-            }
-            return false;
-        };
-        for (uint32_t ti = 0; ti < gguf_.n_tensors(); ++ti) {
-            const GgufTensorInfo& t = gguf_.tensors()[ti];
-            if (is_routed_exp_tensor(t.name)) {
-                total_expert_bytes += static_cast<size_t>(t.byte_size);
-            }
-        }
-    }
-    const size_t non_expert_bytes = (gguf_.file().file_size > total_expert_bytes)
-                                        ? static_cast<size_t>(gguf_.file().file_size - total_expert_bytes)
-                                        : static_cast<size_t>(gguf_.file().file_size);
-
-    // Plan Dense Ping-Pong streaming for Regime B (PAGED_ASYNC) so unpinned Dense FFN layers
-    // stay on NVMe and stream through 2 4096B-aligned Ping-Pong slots instead of StaticArena!
-    DensePingPongStore::Plan prelim_dplan = DensePingPongStore::compute_plan(
-        gguf_, hp_, MOKSHA_IO_RESIDENT, 1.0f, 0, 0);
-    const size_t fixed_non_dense_bytes =
-        (non_expert_bytes > prelim_dplan.total_dense_ffn_bytes)
-            ? (non_expert_bytes - prelim_dplan.total_dense_ffn_bytes)
-            : 0u;
-    const uint64_t plan_budget =
-        (cfg_.ram_budget_bytes > 0)
-            ? cfg_.ram_budget_bytes
-            : ((cfg_.io_regime == MOKSHA_IO_AUTO && eff_regime == MOKSHA_IO_PAGED_ASYNC && avail_ram > 0)
-                   ? ((avail_ram * 3) / 4)
-                   : 0ULL);
-    const DensePingPongStore::Plan dplan = DensePingPongStore::compute_plan(
-        gguf_, hp_, eff_regime, cfg_.expert_slot_fraction, plan_budget,
-        min_req + fixed_non_dense_bytes + (48ULL << 20));
-
-    size_t backbone_est = 0;
-    if (use_mmap) {
-        backbone_est = (32ULL << 20);
-    } else if (dplan.active) {
-        const size_t res_non_exp = (non_expert_bytes > dplan.streamed_ffn_bytes)
-                                       ? (non_expert_bytes - dplan.streamed_ffn_bytes)
-                                       : 0u;
-        const size_t bp_extra    = (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0])
-                                       ? (2 * dplan.slot_stride_bytes)
-                                       : 0u;
-        const size_t secant_est  = static_cast<size_t>(hp_.n_layers) * kSecantRank * hp_.d_model * 2 * sizeof(float);
-        backbone_est = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + (56ULL << 20);
-    } else {
-        backbone_est = non_expert_bytes + (48ULL << 20);
-    }
-    size_t moe_est      = 0;
-    if (hp_.is_moe()) {
-        if (!use_mmap || (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) ||
-            eff_regime != MOKSHA_IO_RESIDENT) {
-            float frac = cfg_.expert_slot_fraction;
-            if (frac <= 0.0f || frac > 1.0f) {
-                frac = (!use_mmap && total_expert_bytes > (512ULL << 20)) ? 0.25f : 1.0f;
-            }
-            const size_t slot_pool = static_cast<size_t>(
-                static_cast<double>(total_expert_bytes) * static_cast<double>(frac) * 1.25);
-            moe_est = slot_pool + (64ULL << 20);
-        } else {
-            moe_est = (32ULL << 20);
-        }
-    }
-
-    const size_t auto_cap  = min_req + (64ULL << 20) + backbone_est + moe_est;
-    const size_t arena_cap = (cfg_.ram_budget_bytes > 0) ? static_cast<size_t>(cfg_.ram_budget_bytes) : auto_cap;
 
     // Gate F0 Hardware / Arena Floor Contract!
-    if (cfg_.ram_budget_bytes > 0 && cfg_.ram_budget_bytes < min_req) {
+    if (cfg_.ram_budget_bytes > 0 && min_req > cfg_.ram_budget_bytes) {
         std::snprintf(last_err_, sizeof(last_err_),
                       "Gate F0 refusal: ram_budget_bytes (%llu) below minimum KV+scratch floor (%zu)",
                       static_cast<unsigned long long>(cfg_.ram_budget_bytes), min_req);
@@ -306,10 +386,30 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         }
     }
 
+    LoopConfig loop_cfg;
+    loop_cfg.loop_count            = cfg_.loop_count ? cfg_.loop_count : 1u;
+    loop_cfg.loop_mid_layers       = cfg_.loop_mid_layers;
+    loop_cfg.loop_renorm           = cfg_.loop_renorm;
+    loop_cfg.loop_last_weight_name = cfg_.loop_last_weight;
+    loop_cfg.loop_mid_weight_name  = cfg_.loop_mid_weight;
     if (!compile_model_bytecode(gguf_, hp_, kernels_, cfg_.ard_mode,
                                 arena_, &bindings_, last_err_, sizeof(last_err_),
-                                dplan.active ? stream_dense_mask : nullptr)) {
+                                dplan.active ? stream_dense_mask : nullptr, &loop_cfg)) {
         return MOKSHA_ERR_BAD_GGUF;
+    }
+    loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
+    loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
+    loop_renorm_ = bindings_.loop_renorm;
+    loop_mid_w_   = bindings_.loop_mid_w_f32;
+    loop_final_w_ = bindings_.loop_final_w_f32;
+    // Effective depth per token = looped passes + trailing layers that run exactly once.
+    loop_unroll_ = loop_count_ * loop_span_ +
+                   ((hp_.n_layers > loop_span_) ? (hp_.n_layers - loop_span_) : 0u);
+    loop_pass_   = 0;
+    if (loop_count_ > kMaxLoopPasses) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "loop_count %u exceeds the supported maximum of %u", loop_count_, kMaxLoopPasses);
+        return MOKSHA_ERR_INVALID_ARG;
     }
 
     if (dplan.active || (!hp_.is_moe() && cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0])) {
@@ -1444,6 +1544,24 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             continue;
         }
 
+        // Looped-Transformer: at the boundary of each non-final pass, apply the optional
+        // loop scale / renorm to the residual stream before the next pass re-enters layer 0.
+        if (loop_count_ > 1u && loop_span_ > 0u &&
+            ((inst.flags & kInstFlagMidLoop) != 0u) &&
+            (inst.layer_idx + 1u == loop_span_) && (inst.op == OpCode::LAYER_DENSE_FFN ||
+                                                    inst.op == OpCode::LAYER_MOE_FFN)) {
+            loop_pass_ = inst.loop_idx;
+            apply_loop_boundary(h_cur_, /*is_final=*/false);
+        }
+        if (loop_count_ > 1u && ((inst.flags & kInstFlagFinalLoop) != 0u) &&
+            (inst.op == OpCode::FINAL_LOGITS)) {
+            apply_loop_boundary(h_cur_, /*is_final=*/true);
+        }
+
+        if (inst.op == OpCode::LAYER_ATTN_BLOCK) {
+            loop_pass_ = inst.loop_idx;
+        }
+
         if (inst.op == OpCode::LAYER_DENSE_FFN) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
@@ -1458,7 +1576,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                       eff_lb, h_norm_, h_l2, ffn_out_);
                     dense_store_.release_layer(lb.layer_idx);
                     if (policy_votes) {
-                        update_dense_secant(lb.layer_idx, h_norm_, ffn_out_);
+                        update_dense_secant(lb.layer_idx, loop_pass_, h_norm_, ffn_out_);
                     }
                     for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
                 }
@@ -1540,7 +1658,11 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                           tokens[b], pf_h_ + static_cast<size_t>(b) * hp_.d_model);
     }
 
-    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+    const uint32_t loop_passes = loop_count_ ? loop_count_ : 1u;
+    const uint32_t loop_depth  = loop_span_ ? loop_span_ : hp_.n_layers;
+    for (uint32_t pass = 0; pass < loop_passes; ++pass) {
+    for (uint32_t l = 0; l < loop_depth; ++l) {
+        loop_pass_ = pass;
         const LayerBindings& lb = bindings_.layers[l];
         if (dense_store_.enabled()) {
             dense_store_.on_enter_layer_attn(l);
@@ -1629,7 +1751,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                     parallel_gemm(eff_lb.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_,
                                   d_m, B, use_skip ? zmasks : nullptr);
                     if (leased) {
-                        update_dense_secant(l, pf_ffn_in_, pf_ffn_out_);
+                        update_dense_secant(l, loop_pass_, pf_ffn_in_, pf_ffn_out_);
                     }
                     for (uint32_t b = 0; b < B; ++b) {
                         float*       hb = pf_h_ + static_cast<size_t>(b) * d_m;
@@ -1646,7 +1768,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                         execute_dense_ffn(l, base_pos + b, /*is_prefill=*/false, eff_lb, h_norm_, h_l2, ffn_out_);
                         gen_steps_ = saved_gs;
                         if (leased && b == 0) {
-                            update_dense_secant(l, h_norm_, ffn_out_);
+                            update_dense_secant(l, loop_pass_, h_norm_, ffn_out_);
                         }
                         for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += ffn_out_[i];
                     }
@@ -1694,6 +1816,8 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                 lb.ffn_exps_down_hadamard);
         }
     }
+    } // loop pass
+    loop_pass_ = 0;
 
     if (dense_store_.enabled()) {
         dense_store_.prefetch_first_streamed_layer();
@@ -1746,7 +1870,13 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
         record_token_history(chunk_tokens[b]);
     }
 
-    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+    // Looped-Transformer: re-execute the spanned stack `loop_count_` times over the same
+    // weights (identical RAM / disk footprint, deeper effective network).
+    const uint32_t loop_passes = loop_count_ ? loop_count_ : 1u;
+    const uint32_t loop_depth  = loop_span_ ? loop_span_ : hp_.n_layers;
+    for (uint32_t pass = 0; pass < loop_passes; ++pass) {
+    for (uint32_t l = 0; l < loop_depth; ++l) {
+        loop_pass_ = pass;
         const LayerBindings& lb = bindings_.layers[l];
         if (dense_store_.enabled()) {
             dense_store_.on_enter_layer_attn(l);
@@ -2013,6 +2143,8 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 lb.ffn_exps_down_hadamard);
         }
     }
+    } // loop pass
+    loop_pass_ = 0;
 }
 
 void MokshaEngine::record_token_history(int32_t tok) noexcept {
@@ -2124,10 +2256,23 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     return MOKSHA_OK;
 }
 
-void MokshaEngine::update_dense_secant(uint32_t layer, const float* x_norm,
+void MokshaEngine::apply_loop_boundary(float* h, bool is_final) const noexcept {
+    if (!h) return;
+    const float* scale = is_final ? loop_final_w_ : loop_mid_w_;
+    if (scale) {
+        for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] *= scale[i];
+    }
+    if (loop_renorm_ && bindings_.output_norm_f32) {
+        // Bounded residual stream across depth recurrence (Loop Scaling law); the final
+        // pass leaves the state untouched so FINAL_LOGITS stays the authority.
+        kernels_.rmsnorm(h, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+    }
+}
+
+void MokshaEngine::update_dense_secant(uint32_t layer, uint32_t pass, const float* x_norm,
                                        const float* ffn_out) noexcept {
-    if (!secant_u_ || !secant_v_ || !secant_xnorm_ || layer >= hp_.n_layers ||
-        layer >= DensePingPongStore::kMaxLayers) {
+    const uint32_t slot_key = secant_slot(layer, pass);
+    if (!secant_u_ || !secant_v_ || !secant_xnorm_ || slot_key == kInvalidSecantSlot) {
         return;
     }
     const uint32_t d = hp_.d_model;
@@ -2137,11 +2282,11 @@ void MokshaEngine::update_dense_secant(uint32_t layer, const float* x_norm,
     const float xn     = std::sqrt(xn2);
     const float inv_xn = 1.0f / xn;
 
-    const uint32_t slot = secant_head_[layer] % kSecantRank;
-    secant_head_[layer] = static_cast<uint8_t>((slot + 1u) % kSecantRank);
-    if (secant_cnt_[layer] < kSecantRank) secant_cnt_[layer]++;
+    const uint32_t slot = secant_head_[slot_key] % kSecantRank;
+    secant_head_[slot_key] = static_cast<uint8_t>((slot + 1u) % kSecantRank);
+    if (secant_cnt_[slot_key] < kSecantRank) secant_cnt_[slot_key]++;
 
-    const size_t idx   = static_cast<size_t>(layer) * kSecantRank + slot;
+    const size_t idx   = static_cast<size_t>(slot_key) * kSecantRank + slot;
     float*       u_dst = secant_u_ + idx * d;
     float*       v_dst = secant_v_ + idx * d;
     for (uint32_t i = 0; i < d; ++i) {
@@ -2151,15 +2296,15 @@ void MokshaEngine::update_dense_secant(uint32_t layer, const float* x_norm,
     secant_xnorm_[idx] = xn;
 }
 
-void MokshaEngine::eval_dense_secant(uint32_t layer, const float* x_norm,
+void MokshaEngine::eval_dense_secant(uint32_t layer, uint32_t pass, const float* x_norm,
                                      float* out_ffn) const noexcept {
     const uint32_t d = hp_.d_model;
     std::memset(out_ffn, 0, d * sizeof(float));
-    if (!secant_u_ || !secant_v_ || !secant_xnorm_ || layer >= hp_.n_layers ||
-        layer >= DensePingPongStore::kMaxLayers) {
+    const uint32_t slot_key = secant_slot(layer, pass);
+    if (!secant_u_ || !secant_v_ || !secant_xnorm_ || slot_key == kInvalidSecantSlot) {
         return;
     }
-    const uint32_t cnt = secant_cnt_[layer];
+    const uint32_t cnt = secant_cnt_[slot_key];
     if (cnt == 0) return;
 
     float xn2 = 0.0f;
@@ -2171,7 +2316,7 @@ void MokshaEngine::eval_dense_secant(uint32_t layer, const float* x_norm,
     float w_raw[kSecantRank]{};
     float w_sum = 0.0f;
     for (uint32_t j = 0; j < cnt; ++j) {
-        const size_t       idx = static_cast<size_t>(layer) * kSecantRank + j;
+        const size_t       idx = static_cast<size_t>(slot_key) * kSecantRank + j;
         const float*       uj  = secant_u_ + idx * d;
         float dot = 0.0f;
         for (uint32_t i = 0; i < d; ++i) dot += x_norm[i] * uj[i];
@@ -2185,7 +2330,7 @@ void MokshaEngine::eval_dense_secant(uint32_t layer, const float* x_norm,
     const float norm_factor = (w_sum > 1.0f) ? (1.0f / w_sum) : 1.0f;
     for (uint32_t j = 0; j < cnt; ++j) {
         if (w_raw[j] <= 0.0f) continue;
-        const size_t idx = static_cast<size_t>(layer) * kSecantRank + j;
+        const size_t idx = static_cast<size_t>(slot_key) * kSecantRank + j;
         const float  sc  = (w_raw[j] * norm_factor) * (xn / (secant_xnorm_[idx] + 1e-12f));
         const float* vj  = secant_v_ + idx * d;
         for (uint32_t i = 0; i < d; ++i) out_ffn[i] += sc * vj[i];
@@ -2376,7 +2521,7 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
                     // Streamed interior layer: 0 disk I/O! Evaluate RAM-resident Rank-4 Secant Surrogate!
                     if (secant_cnt_[l] > 0) {
                         kernels_.rmsnorm(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
-                        eval_dense_secant(l, h_norm_, ffn_out_);
+                        eval_dense_secant(l, loop_pass_, h_norm_, ffn_out_);
                         for (uint32_t i = 0; i < hp_.d_model; ++i) d_h[i] += ffn_out_[i];
                     }
                 } else if (lb.w_up.ptr && lb.w_down.ptr) {
@@ -2944,6 +3089,11 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->bitplane_sidecar_path   = nullptr;
     cfg->bitplane_tail_threshold = 0.0f;
     cfg->kv_sparse_top_m         = 0;
+    cfg->loop_count              = 1;
+    cfg->loop_mid_layers         = 0;
+    cfg->loop_renorm             = false;
+    cfg->loop_last_weight        = nullptr;
+    cfg->loop_mid_weight         = nullptr;
 }
 
 void moksha_default_sample_params(moksha_sample_params_t* sp) {
@@ -2999,6 +3149,129 @@ int32_t moksha_bos_token(const moksha_context_t* ctx) {
 
 int32_t moksha_eos_token(const moksha_context_t* ctx) {
     return ctx ? ctx->impl.eos_token() : 2;
+}
+
+uint32_t moksha_max_context(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.max_seq_len() : 0u;
+}
+
+uint32_t moksha_effective_layers(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.effective_layers() : 0u;
+}
+
+uint32_t moksha_kv_bytes(const moksha_context_t* ctx) {
+    return ctx ? static_cast<uint32_t>(ctx->impl.kv_bytes()) : 0u;
+}
+
+// ============================================================================
+// moksha_plan_memory — pre-flight StaticArena plan (no arena allocation).
+// ============================================================================
+moksha_status_t moksha_plan_memory(const char* gguf_path, const moksha_config_t* cfg,
+                                   moksha_mem_plan_t* out_plan) {
+    if (!gguf_path || !out_plan) return MOKSHA_ERR_INVALID_ARG;
+    std::memset(out_plan, 0, sizeof(*out_plan));
+
+    moksha_config_t local;
+    if (cfg) {
+        local = *cfg;
+    } else {
+        moksha_default_config(&local);
+    }
+
+    moksha::GgufReader gguf;
+    const bool eager_mmap = (local.io_regime == MOKSHA_IO_RESIDENT);
+    const bool try_direct = (local.io_regime != MOKSHA_IO_RESIDENT);
+    if (!gguf.open(gguf_path, eager_mmap, try_direct)) return MOKSHA_ERR_BAD_GGUF;
+
+    moksha::ModelHParams hp{};
+    if (!moksha::parse_model_hparams(gguf, &hp)) {
+        gguf.close();
+        return MOKSHA_ERR_UNSUPPORTED_ARCH;
+    }
+    moksha::ArenaPlanResult plan{};
+    if (!moksha::plan_arena(gguf, hp, local, &plan)) {
+        gguf.close();
+        return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
+    gguf.close();
+
+    out_plan->ram_budget_bytes      = plan.resolved_budget;
+    out_plan->weights_bytes         = plan.weights_bytes;
+    out_plan->kv_cache_bytes        = plan.kv_bytes;
+    out_plan->recall_index_bytes    = plan.recall_index_bytes;
+    out_plan->resident_weight_bytes = plan.resident_weight_bytes;
+    out_plan->streamed_weight_bytes = plan.streamed_weight_bytes;
+    out_plan->arena_capacity_bytes  = plan.arena_cap;
+    out_plan->peak_budget_bytes     = plan.peak_budget_bytes;
+    out_plan->max_seq_len           = plan.max_seq_len;
+    out_plan->loop_unroll           = plan.loop_unroll;
+    out_plan->paged_regime          = plan.paged ? 1u : 0u;
+    out_plan->fits                  = plan.fits;
+    return MOKSHA_OK;
+}
+
+// ============================================================================
+// moksha_suggest_ctx — largest context length that fits the RAM budget.
+//   Binary-searches the exact planner; monotone in max_seq_len because the KV
+//   cache is linear in context and everything else is context-independent.
+// ============================================================================
+moksha_status_t moksha_suggest_ctx(const char* gguf_path, const moksha_config_t* cfg,
+                                   uint64_t ram_budget_bytes, uint32_t* out_max_seq_len) {
+    if (!gguf_path || !out_max_seq_len) return MOKSHA_ERR_INVALID_ARG;
+    *out_max_seq_len = 0;
+
+    moksha_config_t local;
+    if (cfg) {
+        local = *cfg;
+    } else {
+        moksha_default_config(&local);
+    }
+    local.ram_budget_bytes = ram_budget_bytes;
+    if (local.max_seq_len == 0) local.max_seq_len = 4096u;
+
+    moksha::GgufReader gguf;
+    const bool eager_mmap = (local.io_regime == MOKSHA_IO_RESIDENT);
+    const bool try_direct = (local.io_regime != MOKSHA_IO_RESIDENT);
+    if (!gguf.open(gguf_path, eager_mmap, try_direct)) return MOKSHA_ERR_BAD_GGUF;
+    moksha::ModelHParams hp{};
+    if (!moksha::parse_model_hparams(gguf, &hp)) {
+        gguf.close();
+        return MOKSHA_ERR_UNSUPPORTED_ARCH;
+    }
+
+    auto fits_at = [&](uint32_t ctx) noexcept -> bool {
+        moksha_config_t probe = local;
+        probe.max_seq_len = ctx;
+        moksha::ArenaPlanResult p{};
+        if (!moksha::plan_arena(gguf, hp, probe, &p)) return false;
+        if (p.below_floor) return false;
+        return (ram_budget_bytes == 0) ? p.fits : (p.peak_budget_bytes <= ram_budget_bytes);
+    };
+
+    // Smallest viable context first: if even 512 tokens cannot fit, report 0.
+    if (!fits_at(512u)) {
+        gguf.close();
+        return MOKSHA_OK;
+    }
+    uint32_t lo = 512u;                       // known to fit
+    uint32_t hi = local.max_seq_len;          // upper search bound
+    if (hi < lo) hi = lo;
+    if (fits_at(hi)) {
+        *out_max_seq_len = hi;
+        gguf.close();
+        return MOKSHA_OK;
+    }
+    while (hi - lo > 256u) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (fits_at(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    *out_max_seq_len = lo;
+    gguf.close();
+    return MOKSHA_OK;
 }
 
 int32_t moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t text_len,
