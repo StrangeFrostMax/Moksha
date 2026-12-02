@@ -108,37 +108,49 @@ jobs:
             echo "::warning title=Routed-expert checkpoint NOT covered::Could not fetch optional MoE checkpoint. Routed-expert real-model decoding is NOT verified in this run; it is still covered by the Tiny-Moe checkpoint in the local harness (docs/BUILD_ROADMAP.md 4.1)."
           fi
 
+      - name: Runner resources
+        if: always()
+        run: |
+          free -m || true
+          nproc || true
+          ulimit -a || true
+
       - name: Report per-checkpoint parse + memory plan
         run: |
-          set -euo pipefail
-          # A checkpoint that does not parse fails the job, so a silent skip can
-          # never masquerade as a pass.
-          for f in "${SMOL_DEST}" "${QWEN_DEST}"; do
-            echo "=== ${f} ==="
-            ./build/bin/moksha --model "${f}" --plan
+          # Each command is checked individually and annotated at the point of
+          # failure: a bare `set -e` would abort the job with a SIGSEGV status and
+          # leave only one opaque annotation naming no command.
+          fail=0
+          shopt -s nullglob
+          for f in models-real/*.gguf; do
+            base="$(basename "${f}")"
+            echo "::group::plan ${base}"
+            if ./build/bin/moksha --model "${f}" --plan; then
+              echo "[real-gguf] plan OK ${base}"
+            else
+              code=$?
+              echo "[real-gguf] plan FAILED rc=${code} ${base}"
+              echo "::error title=GGUF plan failure::moksha --plan --model ${base} exited ${code} (139=SIGSEGV, 137=OOM). This is a real checkpoint the engine cannot plan."
+              fail=1
+            fi
+            echo "::endgroup::"
           done
-          if [[ "${{ steps.moe.outputs.available }}" == "true" ]]; then
-            echo "=== ${MOE_DEST} ==="
-            ./build/bin/moksha --model "${MOE_DEST}" --plan
-          fi
+          exit ${fail}
 
       - name: Run real-checkpoint regression harness (per model, crash-diagnosable)
         run: |
-          set -uo pipefail
-          # Run each checkpoint separately so a crash identifies its model, and
-          # surface captured output as a check-run annotation on failure. The raw
-          # job log is served from a storage host that some environments cannot
-          # read, so the annotation is the reliable diagnostic channel.
+          # Run the harness once per checkpoint so a crash names its model. The raw
+          # job log is served from a storage host that is unreadable from some
+          # environments, so the annotation is the reliable diagnostic channel.
           rc=0
-          failed_models=""
+          failed=""
           shopt -s nullglob
           for f in models-real/*.gguf; do
             base="$(basename "${f}")"
             d="$(mktemp -d)"
             mkdir -p "${d}/one"
             ln -s "$(readlink -f "${f}")" "${d}/one/${base}"
-            echo "::group::[real-gguf] ${base}"
-            echo "[real-gguf] size: $(stat -c%s "${f}") B  free RAM: $(free -m | awk '/^Mem:/{print $7}') MiB"
+            echo "::group::harness ${base}"
             ./scripts/run_real_gguf_gates.sh --models-dir "${d}/one" > "${d}/out.txt" 2>&1
             code=$?
             if [[ ${code} -eq 0 ]]; then
@@ -146,26 +158,17 @@ jobs:
             else
               echo "[real-gguf] FAIL rc=${code} ${base}"
               tail -n 40 "${d}/out.txt" || true
+              failed="${failed} ${base}(rc=${code})"
               rc=1
-              failed_models="${failed_models} ${base}(rc=${code})"
             fi
             echo "::endgroup::"
             rm -rf "${d}"
           done
           if [[ ${rc} -ne 0 ]]; then
-            echo "::error title=Real-checkpoint harness failure::Failed:${failed_models} -- see the job log for the captured harness output; rc=139 is SIGSEGV, rc=137 is OOM-kill."
+            echo "::error title=Real-checkpoint harness failure::Failed:${failed} (139=SIGSEGV, 137=OOM)."
             exit 1
           fi
           echo "[real-gguf] PASS: every real checkpoint cleared the harness"
-
-      - name: Runner memory and limits report
-        if: always()
-        run: |
-          free -m || true
-          nproc || true
-          ulimit -a || true
-          # Distinguish OOM (exit 137 / oom-kill) from a genuine segfault (139).
-          (dmesg 2>/dev/null | tail -n 20) || echo "[real-gguf] dmesg not readable"
 
       - name: Greedy decode is bit-reproducible on a real checkpoint
         run: |
