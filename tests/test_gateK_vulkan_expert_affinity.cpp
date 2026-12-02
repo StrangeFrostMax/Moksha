@@ -16,6 +16,9 @@
 #include "include/moksha.h"
 #include "src/core/arena.h"
 #include "src/kernels/vulkan/vk_expert_affinity.h"
+#include "src/gguf/gguf_reader.h"
+#include "src/kernels/dispatch.h"
+#include "src/moe/expert_index.h"
 #include "src/moe/expert_policy.h"
 #include "src/vm/engine.h"
 #include "tests/synthetic_gguf.h"
@@ -405,6 +408,134 @@ int main() {
                     "(fallback=%llu, gpu_dispatches=%llu)\n",
                     static_cast<unsigned long long>(aff.stats().cpu_fallbacks),
                     static_cast<unsigned long long>(aff.stats().gpu_dispatches));
+    }
+
+    // ------------------------------------------------------------------
+    // K9: the mirror dequantizer. THIS is the step that makes the GPU half
+    // possible at all -- the Vulkan path can only see the imported host arena, and
+    // GGUF expert tensors live outside it. So the numeric content of the mirror must
+    // be verified, not merely that the call returns true.
+    //
+    // Strategy: build a real GGUF, index it, dequantize expert 0's three matrices
+    // through the production path, then independently dequantize the same tensors
+    // from the file with dequant_row and compare bit-for-bit. A mirror that is
+    // stale, mis-strided, or transposed fails here without needing a GPU.
+    // ------------------------------------------------------------------
+    {
+        const std::string kpath = moksha::test::temp_file_path("moksha_gateK_mirror.gguf");
+        moksha::test::SynthModelSpec kspec{};
+        kspec.arch             = "qwen3moe";
+        kspec.n_layers         = 2;
+        kspec.d_model          = 128;
+        kspec.n_heads          = 4;
+        kspec.n_kv_heads       = 2;
+        kspec.n_ff             = 256;
+        kspec.n_ff_exp         = 128;
+        kspec.n_experts        = 8;
+        kspec.n_experts_used   = 2;
+        kspec.n_shared_experts = 1;
+        kspec.weight_type      = moksha::GgmlType::Q4_K;
+        kspec.expert_type      = moksha::GgmlType::Q4_0;
+        CHECK(moksha::test::write_synthetic_model_gguf(kpath.c_str(), kspec), "write K9 GGUF failed");
+
+        moksha::GgufReader rd;
+        CHECK(rd.open(kpath.c_str(), true, false), "open K9 GGUF failed");
+
+        moksha::ModelHParams khp{};
+        CHECK(moksha::parse_model_hparams(rd, &khp), "parse K9 hparams failed");
+        CHECK(khp.is_moe(), "K9 fixture is not MoE");
+
+        moksha::StaticArena kres;
+        CHECK(kres.init(256u << 20), "K9 engine arena init failed");
+        moksha::ExpertIndex idx;
+        CHECK(idx.init(rd, khp, kres), "ExpertIndex init failed");
+        CHECK(idx.has_gate(), "K9 fixture should carry a gate matrix");
+
+        moksha::StaticArena kaff;
+        CHECK(kaff.init(256u << 20), "K9 affinity arena init failed");
+
+        moksha::VulkanExpertConfig kcfg{};
+        kcfg.hot_experts_per_layer = 2;
+        kcfg.approx_allowed        = true;
+        kcfg.refresh_interval      = 1;
+
+        moksha::VulkanExpertAffinity k_aff;
+        CHECK(k_aff.init(khp, kcfg, nullptr, kaff), "K9 affinity init failed");
+        k_aff.set_kernels(&moksha::get_optimal_kernels());
+
+        moksha::ExpertPolicyConfig kpc{};
+        moksha::ExpertPolicy k_pol;
+        CHECK(k_pol.init(khp.n_layers, khp.n_experts, kpc, kaff), "K9 policy init failed");
+        // Put expert 0 in the hot set for layer 0.
+        for (uint32_t t = 1; t <= 32; ++t) (void)k_pol.observe(0, 0, 0.95f, t);
+        k_aff.refresh_hot_set(k_pol, 32);
+        CHECK(k_aff.find_mirror(0, 0) != nullptr, "expert 0 was not admitted to the hot set");
+
+        const void* gbase = rd.file().mapped_base;
+        CHECK(gbase != nullptr, "K9 GGUF is not mmapped");
+
+        const auto& ent = idx.entry(0, 0);
+        CHECK(k_aff.mirror_expert(0, 0, ent, gbase), "mirror_expert() failed");
+
+        const moksha::ExpertMirror* mir = k_aff.find_mirror(0, 0);
+        CHECK(mir != nullptr && mir->mirrored, "mirror not published after dequantize");
+        CHECK(k_aff.layer_has_mirror(0), "layer_has_mirror() false after mirroring");
+        CHECK(k_aff.stats().mirror_refresh_bytes > 0, "mirror byte counter did not advance");
+
+        // Independent dequantize of the same three tensors, straight from the file.
+        const moksha::KernelTable& K = moksha::get_optimal_kernels();
+        const uint32_t dm = khp.d_model;
+        const uint32_t nf = khp.n_ff_exp;
+        std::vector<float> ref_gate(static_cast<size_t>(nf) * dm);
+        std::vector<float> ref_up(static_cast<size_t>(nf) * dm);
+        std::vector<float> ref_down(static_cast<size_t>(dm) * nf);
+
+        auto deq = [&](const moksha::ExpertSlice& sl, float* dst, uint32_t rows, uint32_t cols) {
+            const uint8_t* src = static_cast<const uint8_t*>(gbase) + sl.aligned_off + sl.lead_pad;
+            const size_t   rb  = moksha::ggml_row_bytes(sl.type, cols);
+            for (uint32_t r = 0; r < rows; ++r) {
+                K.dequant_row(sl.type, src + static_cast<size_t>(r) * rb,
+                              dst + static_cast<size_t>(r) * cols, cols);
+            }
+        };
+        deq(ent.slices[0], ref_gate.data(), nf, dm);
+        deq(ent.slices[1], ref_up.data(), nf, dm);
+        deq(ent.slices[2], ref_down.data(), dm, nf);
+
+        // The mirror base is not exposed, so compare through the public oracle by
+        // taking a byte view from the arena the affinity owns.
+        // (mirror_buffer_base() is intentionally not public API; the oracle below is
+        // the contract, and it reads the same bytes the device path would.)
+        uint8_t* mbase = k_aff.debug_mirror_base();
+        CHECK(mbase != nullptr, "mirror base unavailable");
+
+        const float* got_gate = reinterpret_cast<const float*>(mbase + mir->gate_off);
+        const float* got_up   = reinterpret_cast<const float*>(mbase + mir->up_off);
+        const float* got_down = reinterpret_cast<const float*>(mbase + mir->down_off);
+
+        CHECK(std::memcmp(got_gate, ref_gate.data(), ref_gate.size() * sizeof(float)) == 0,
+              "mirrored gate matrix differs from the file's dequantized values");
+        CHECK(std::memcmp(got_up, ref_up.data(), ref_up.size() * sizeof(float)) == 0,
+              "mirrored up matrix differs from the file's dequantized values");
+        CHECK(std::memcmp(got_down, ref_down.data(), ref_down.size() * sizeof(float)) == 0,
+              "mirrored down matrix differs from the file's dequantized values");
+
+        // Offsets must satisfy the 256 B storage-buffer alignment the shader needs.
+        CHECK(mir->gate_off % 256u == 0 && mir->up_off % 256u == 0 && mir->down_off % 256u == 0,
+              "mirror offsets are not 256-byte aligned (minStorageBufferOffsetAlignment)");
+
+        std::printf("  [K9] mirror == independent dequantize for gate/up/down "
+                    "(%u x %u, Q4_0), offsets %zu/%zu/%zu B, %llu B copied\n",
+                    nf, dm, mir->gate_off, mir->up_off, mir->down_off,
+                    static_cast<unsigned long long>(k_aff.stats().mirror_refresh_bytes));
+
+        // An expert that is NOT in the hot set must be refused, not silently mirrored.
+        CHECK(!k_aff.mirror_expert(0, 7, idx.entry(0, 7), gbase),
+              "mirror_expert() accepted an expert outside the hot set");
+
+        k_aff.shutdown();
+        rd.close();
+        (void)std::remove(kpath.c_str());
     }
 
     // ------------------------------------------------------------------

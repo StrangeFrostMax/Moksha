@@ -14,6 +14,7 @@
 
 #include "src/core/arena.h"
 #include "src/kernels/dispatch.h"
+#include "src/kernels/dispatch.h"
 #include "src/moe/expert_index.h"
 #include "src/moe/expert_policy.h"
 
@@ -283,6 +284,139 @@ void VulkanExpertAffinity::refresh_hot_set(const ExpertPolicy& policy, uint32_t 
         stats_.promotions++;
         stats_.mirrored_experts = stats_.mirrored_experts + 1u;
     }
+}
+
+// ============================================================================
+// Dequantize one routed expert's three matrices into its F32 mirror.
+//
+// This is the STEP THAT MAKES THE GPU HALF POSSIBLE: the Vulkan path can only
+// reach the imported host arena, and GGUF expert tensors live outside it. Copying
+// through `dequant_row` into an arena-resident F32 mirror is what puts them in
+// range of the shader.
+//
+// The mirror is laid out [gate][up][down], each row-major [rows][cols] f32, with
+// 256 B padding between matrices so every offset satisfies
+// VkPhysicalDeviceLimits.minStorageBufferOffsetAlignment.
+//
+// MOKSHA_TODO_VULKAN_EXPERT: the shape assumption here (rows = n_ff, cols =
+// d_model for gate/up; rows = d_model, cols = n_ff for down) matches the current
+// GGUF registration for every supported MoE family. If a future arch transposes
+// its expert tensors, this silently produces garbage rather than failing --
+// validate ne[0]/ne[1] against these expectations when the device path is wired,
+// and return false on mismatch.
+// ============================================================================
+bool VulkanExpertAffinity::dequantize_expert_into_mirror(uint32_t layer, uint32_t expert_id,
+                                                        const ExpertEntry& ent, const void* gguf_base,
+                                                        ExpertMirror& out) noexcept {
+    if (!mirror_buf_ || !gguf_base || !vk_kernels_) return false;
+
+    const uint32_t d_m  = hp_.d_model;
+    const uint32_t n_ff = hp_.n_ff_exp;
+    if (d_m == 0 || n_ff == 0) return false;
+
+    // Raw GGUF slices are addressed from the mapping base plus a per-slice lead pad.
+    auto slice_src = [&](const ExpertSlice& sl) -> const uint8_t* {
+        if (sl.byte_len == 0) return nullptr;
+        return static_cast<const uint8_t*>(gguf_base) + sl.aligned_off + sl.lead_pad;
+    };
+
+    // Mirror offsets must be 256 B aligned for descriptor binding.
+    const size_t mat_bytes = align_to(static_cast<size_t>(n_ff) * d_m * sizeof(float), kAlignBytes);
+    const size_t down_bytes = align_to(static_cast<size_t>(d_m) * n_ff * sizeof(float), kAlignBytes);
+    if (per_expert_bytes_ < (has_gate_for_model() ? 2u * mat_bytes : mat_bytes) + down_bytes) {
+        return false; // geometry disagreement: refuse rather than write past the slot
+    }
+
+    uint8_t* base = mirror_buf_ + mirror_slot_index(layer, expert_id) * per_expert_bytes_;
+    std::memset(base, 0, per_expert_bytes_);
+
+    size_t off = 0;
+    bool   ok  = true;
+
+    // gate (optional) and up: [n_ff][d_model]
+    for (uint32_t m = 0; m < 2; ++m) {
+        const bool want_gate = (m == 0);
+        if (want_gate && !has_gate_for_model()) continue;
+        const size_t dst_off = off;
+        off = align_to(off + mat_bytes, kAlignBytes);
+        if (want_gate) {
+            out.gate_off = dst_off;
+        } else {
+            out.up_off = dst_off;
+        }
+
+        const ExpertSlice& sl = ent.slices[want_gate ? 0 : 1];
+        const uint8_t*     src = slice_src(sl);
+        if (!src) {
+            if (want_gate) {
+                out.gate_off = 0; // absent gate is legal (ReLU^2 families)
+                continue;
+            }
+            return false; // a missing `up` matrix is fatal
+        }
+        float* dst = reinterpret_cast<float*>(base + dst_off);
+        const size_t row_bytes = ggml_row_bytes(sl.type, d_m);
+        for (uint32_t r = 0; r < n_ff; ++r) {
+            vk_kernels_->dequant_row(sl.type, src + static_cast<size_t>(r) * row_bytes,
+                                     dst + static_cast<size_t>(r) * d_m, d_m);
+        }
+    }
+
+    // down: [d_model][n_ff]
+    {
+        const size_t   dst_off = off;
+        out.down_off = dst_off;
+        const ExpertSlice& sl  = ent.slices[2];
+        const uint8_t*     src = slice_src(sl);
+        if (!src) return false;
+        float*       dst      = reinterpret_cast<float*>(base + dst_off);
+        const size_t row_bytes = ggml_row_bytes(sl.type, n_ff);
+        for (uint32_t r = 0; r < d_m; ++r) {
+            vk_kernels_->dequant_row(sl.type, src + static_cast<size_t>(r) * row_bytes,
+                                     dst + static_cast<size_t>(r) * n_ff, n_ff);
+        }
+    }
+
+    if (!ok) return false;
+    out.layer     = layer;
+    out.expert_id = expert_id;
+    out.n_ff      = n_ff;
+    out.d_model   = d_m;
+    out.has_gate  = has_gate_for_model();
+    // BOTH flags: `valid` says the slot is occupied (find_mirror() keys on it),
+    // `mirrored` says the bytes are real. Setting only `mirrored` publishes a slot
+    // that find_mirror() will never return.
+    out.valid     = true;
+    out.mirrored  = true;
+    stats_.mirror_refresh_bytes += per_expert_bytes_;
+    return true;
+}
+
+bool VulkanExpertAffinity::mirror_expert(uint32_t layer, uint32_t expert_id,
+                                         const ExpertEntry& ent, const void* gguf_base) noexcept {
+    if (!enabled_ || !mirror_buf_) return false;
+    if (layer >= hp_.n_layers || expert_id >= hp_.n_experts) return false;
+    ExpertMirror tmp{};
+    if (!dequantize_expert_into_mirror(layer, expert_id, ent, gguf_base, tmp)) return false;
+    // Publish only on full success: a slot is either fully mirrored or not at all.
+    const uint32_t hot = cfg_.hot_experts_per_layer;
+    for (uint32_t i = 0; i < hot; ++i) {
+        ExpertMirror& slot = mirrors_[static_cast<size_t>(layer) * hot + i];
+        if (slot.valid && slot.expert_id == expert_id) {
+            slot = tmp;
+            return true;
+        }
+    }
+    return false; // not in the hot set: do not mirror experts nobody routed to
+}
+
+bool VulkanExpertAffinity::layer_has_mirror(uint32_t layer) const noexcept {
+    if (!enabled_ || !mirrors_ || layer >= hp_.n_layers) return false;
+    const uint32_t hot = cfg_.hot_experts_per_layer;
+    for (uint32_t i = 0; i < hot; ++i) {
+        if (mirrors_[static_cast<size_t>(layer) * hot + i].mirrored) return true;
+    }
+    return false;
 }
 
 bool VulkanExpertAffinity::execute_expert_moe(uint32_t layer, uint32_t expert_id,

@@ -128,3 +128,77 @@ Moksha/
 - Eliminated Plane-0 `-0.5 * scale` DC bias via unbiased `+1.5` checker-midpoint LSB reconstruction (`((b + j) & 1u) ? 0x69u : 0x96u`) while preserving 100% bit-exact in-place `upgrade_q4_{0,K}_with_plane1`.
 - Implemented Zero-I/O `RAM-Spine` Self-Speculative Drafter (`INV-2`: `0` cold bytes read during drafting): Resident Attention + Pinned Anchor FFNs + Online Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)` on streamed Dense layers, `PhysicalStore::try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and lazy 64-row `Q8_0` `LM_head` cluster shortlisting (`n_vocab >= 4096`), paired with single-pass batched streamed Dense FFN verification and `+16` SWA speculative ring slack.
 - Hardened PAL async I/O alignment & error propagation, parallelized AVX2/NEON Gated DeltaNet (`gdn_step` / `gdn_step_batch`) & ARD panel GEMVs, added AVX2 `BF16` GEMV/GEMM, ARM64 NEON/SDOT `Q8_K`/`Q8_0`/`Q5_K`/`Q6_K` & batched GEMM, direct AVX2/NEON `roto4`/`turbo4` KV dot/V-madd microkernels, and verified **`test_gateG_dense_streaming`** across all 5 CI platforms + ASan/UBSan.
+
+### Phase 8 — Elastic Context, Looped Transformer & 800K–1M Token KV (`Gate H` — Completed)
+- Decoupled KV sizing from the parameter arena: `KvCache::estimate_arena_bytes` plus per-layer caps
+  (`compute_layer_kv_cap`) keep GDN/DeltaNet layers at **0 B** and clamp sliding-window layers to
+  `window + 16` speculative-ring slots, so KV grows linearly in context for full-attention layers
+  and not at all for recurrent/SWA ones.
+- Added `moksha_suggest_ctx` (monotone in available RAM) and `moksha_plan_memory`, so callers can
+  size a context before allocating; `--plan` and `--suggest-ctx` surface both.
+- Shipped **Looped Transformer** execution: `--loop`, `--loop-layers`, `--loop-renorm`,
+  `--loop-mid`, `--loop-last`. The tape is compiled once into unrolled `BytecodeInst` ops, so extra
+  depth costs program text (`512 B` per pass) and one RAM-Spine Secant surrogate per
+  `(layer, pass)` — never extra weights or KV.
+- Verified a **live `1,048,576`-token context**: real open, full KV allocation, and a 4 K-token
+  prefill, reported as `ctx=1,048,576` / `152.02 MiB KV` (`test_gateH_elastic_context`).
+
+### Phase 9 — OpenAI-Compatible Server & Core Hardening (`Gate I` — Completed)
+- Hand-written HTTP/1.1 server and RFC 8259 JSON parser (no dependencies): `/v1/chat/completions`
+  (streaming and non-streaming), `/v1/completions`, `/v1/models`, `/health`, with the full OpenAI
+  status-code contract and SSE `[DONE]` framing.
+- Five chat templates applied at request time, per-request KV isolation, and `tools/moksha_serve.cpp`
+  as the reference entry point (`docs/SERVER.md`).
+- Deliberately **not** claimed: no authentication, no rate limiting, no TLS. It is a single-binary
+  local server, and the docs say so rather than implying production readiness.
+
+### Phase 10 — Activation-Aware Residency, Route Digests & GPU Expert Placement (`Gates J & K`)
+- **CPU half (`Gate J`, measured):** per-layer activation-heat EMA drives slot victim ordering
+  (`--expert-policy victims`), bounded pinning (`--expert-pins`), temporal leases and cache-aware
+  admission. Measured **477 → 335 cold misses (70.2% of baseline cold I/O)** at 20% slot residency
+  on a 32-expert/top-4 model, with **0-byte** logit and route-trace diffs.
+- **Route digest:** streaming SHA-256 over the exported route trace (`moksha_route_digest`),
+  externally checkable against `sha256sum`. Scope is stated honestly: integrity and
+  reproducibility, **not** zero-knowledge or TEE attestation.
+- **Dual-band attention planner** (`src/kv/dual_band.*`): near/far budget split recovered from the
+  query distribution. Shipped as a planner only; the training objective is out of scope.
+- **GPU half (`Gate K`, written but unexecuted):** `VulkanExpertAffinity` selects a device-side hot
+  set from the same heat signal, with promote/demote hysteresis and a COPE batch crossover. The
+  dispatch itself is tagged `MOKSHA_TODO_VULKAN_EXPERT` and **has never run on a Vulkan device** —
+  this project's CI has no ICD. What is gated is everything that does not need hardware: mirror
+  budget math, refusal of approximate arithmetic without explicit opt-in, clean disable on arena
+  exhaustion, and a CPU reference oracle matching an independent naive implementation to `1.3e-11`.
+  Handoff: `docs/VULKAN_EXPERT_AFFINITY_TODO.md`.
+
+### Phase 11 — Correctness Audit of the Looped Path (in progress)
+- Found and fixed an **out-of-bounds write** in the RAM-Spine Secant tables: `secant_slot()` keyed
+  on `pass * kMaxLayers + layer` while the allocation held `n_layers * kSecantRank` slots, giving
+  **120 MiB of overrun past a 16 KiB array** at `loop_count=32`. It was invisible to ASan because
+  `StaticArena` is a single `vm_alloc`. Full write-up: `docs/BUG_LOOP_SECANT_OVERFLOW.md`.
+- The durable lesson, now applied elsewhere: for arena-backed buffers, *"the sanitizer is clean" is
+  not evidence of in-bounds access*. Bounds must be asserted against the allocation explicitly.
+- Remaining: the GPU expert dispatch (Phase 10) still needs real hardware; `RankServe` is not
+  implemented; 8 further papers remain scoped out (see `USER_GUIDE.md` §22).
+
+---
+
+## 3. Gate Index
+
+The roadmap above uses "Gate" names as phase markers; the authoritative list of executable suites is
+the CI matrix. Current state: **13/13 suites passing** across 5 platforms.
+
+| Gate | Suite | Covers |
+| :--- | :--- | :--- |
+| F0 / 0 / M0 | `test_gate0_tokenizer` | Tokenizer parity, sampler, GGUF refusal, `.moksha.bp` round-trip |
+| A | `test_gateA_kernels` | 22 quant formats vs FP64 oracle, norms/RoPE/FWHT/activations, ARD v0.2 |
+| B | `test_gateB_determinism` | `RESIDENT` vs `PAGED_ASYNC` vs `TRIMMED` 0-byte parity, speculative verify, crypto-shred |
+| C | `test_gateC_modern_moes` | Modern MoE families, MLA, iRoPE, `NextN`, `.moksha.bp` extents |
+| D | `test_gateD_phase2_tasks` | Pre-assembled SPIR-V UMA GEMM, bitplane upgrade, 64-bit POPCNT `KVFetch` |
+| E | `test_gateE_prism_qwen35` | PrismML bands, Hadamard v2, Qwen 3.5 MoE, MTP, 260-panel ARD |
+| KV | `test_kv_mrr` | FWHT orthogonality, needle MRR across 5 KV modes, Dense Ping-Pong 0-byte parity |
+| F | `test_gateF_hardening` | GGUF/extent hardening, ChaCha20-Poly1305 AEAD tamper refusal, odd-dim KV |
+| G | `test_gateG_dense_streaming` | Dense Ping-Pong 0-ULP parity, RAM-Spine `INV-2`, SWA/GDN rollback, BF16 |
+| H | `test_gateH_elastic_context` | KV linearity to 1M, looped transformer, **secant bounds (H7d)**, **spec losslessness at depth (H7f)** |
+| I | `test_gateI_openai_server` | JSON parser, chat templates, HTTP routes, SSE framing, per-request KV isolation |
+| J | `test_gateJ_adaptive_policy` | SHA-256 vectors, expert policy, dual-band planner, 0-byte policy parity, 70% cold-read win |
+| K | `test_gateK_vulkan_expert_affinity` | GPU expert placement decision layer; **device dispatch unexecuted** |
