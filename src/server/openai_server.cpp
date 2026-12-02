@@ -25,15 +25,6 @@ namespace {
 constexpr uint32_t kMaxMessages = 512;
 constexpr size_t   kMaxPromptTokens = 4u * 1024u * 1024u;
 
-char* dup_cstr(const char* s) noexcept {
-    if (!s) return nullptr;
-    const size_t n = std::strlen(s);
-    char*        d = static_cast<char*>(std::malloc(n + 1));
-    if (!d) return nullptr;
-    std::memcpy(d, s, n + 1);
-    return d;
-}
-
 const char* base_name(const char* path) noexcept {
     if (!path) return "moksha";
     const char* base = path;
@@ -523,8 +514,6 @@ bool OpenAIServer::route_completion(int fd, http::Request* req) noexcept {
     int32_t* raw_ids = nullptr;
     char*    text_owned = nullptr;
     if (prompt->type == json::Type::String) {
-        text_owned = dup_cstr("");
-        std::free(text_owned);
         text_owned = static_cast<char*>(std::malloc(prompt->str_len + 1));
         if (!text_owned) {
             (void)http::Server::send_error(fd, 500, "out_of_memory", "Allocation failed");

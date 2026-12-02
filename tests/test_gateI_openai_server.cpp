@@ -13,6 +13,8 @@
 #include "src/server/chat_template.h"
 #include "src/server/json.h"
 
+#include <cstdio>
+
 // The HTTP server + socket client only exist on POSIX (Linux / Android). Every other
 // platform compiles this file as a no-op so the gate matrix stays uniform.
 #if !defined(_WIN32)
