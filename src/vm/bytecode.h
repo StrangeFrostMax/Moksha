@@ -19,18 +19,25 @@ enum class OpCode : uint16_t {
 };
 
 struct TensorBinding {
-    const void* ptr  = nullptr;
-    GgmlType    type = GgmlType::F32;
-    uint32_t    rows = 0;
-    uint32_t    cols = 0;
+    const void* ptr           = nullptr;
+    GgmlType    type          = GgmlType::F32;
+    uint32_t    rows          = 0;
+    uint32_t    cols          = 0;
+    bool        hadamard_fwd  = false;
+    bool        gdn_v_grouped = false;
 };
 
 struct LayerBindings {
-    uint32_t            layer_idx        = 0;
-    bool                is_moe           = false;
-    bool                is_gdn           = false;
-    bool                is_mla           = false;
-    bool                use_rope         = true;
+    uint32_t            layer_idx               = 0;
+    bool                is_moe                  = false;
+    bool                is_gdn                  = false;
+    bool                is_mla                  = false;
+    bool                use_rope                = true;
+    bool                wq_has_interleaved_gate = false;
+    bool                ssm_in_is_qkv_only      = false;
+    bool                gdn_a_is_neg_exp        = false;
+    bool                ffn_exps_in_hadamard    = false;
+    bool                ffn_exps_down_hadamard  = false;
 
     const float*        attn_norm_f32    = nullptr;
     const float*        q_norm_f32       = nullptr; // Per-head Q RMSNorm (Qwen3 / Qwen 3.8 Flash / GLM-5 / FLINT)
@@ -82,15 +89,30 @@ struct MOKSHA_ALIGN64 BytecodeInst {
     uint32_t layer_idx = 0;
 };
 
+struct NextNBindings {
+    bool           enabled              = false;
+    uint32_t       layer_idx            = 0;
+    const float*   enorm_f32            = nullptr;
+    const float*   hnorm_f32            = nullptr;
+    TensorBinding  eh_proj;
+    TensorBinding  embed_tokens;
+    bool           embed_hadamard_inv   = false;
+    const float*   shared_head_norm_f32 = nullptr;
+    TensorBinding  shared_head_head;
+    LayerBindings  block;
+};
+
 struct ModelBindings {
     TensorBinding  tok_embd;
-    const float*   output_norm_f32 = nullptr;
+    bool           tok_embd_hadamard_inv = false;
+    const float*   output_norm_f32       = nullptr;
     TensorBinding  output_lm_head;
     TensorBinding  mtp_proj;
-    const float*   mtp_norm_f32    = nullptr;
-    LayerBindings* layers          = nullptr;
-    BytecodeInst*  program         = nullptr;
-    uint32_t       n_insts         = 0;
+    const float*   mtp_norm_f32          = nullptr;
+    NextNBindings  nextn;
+    LayerBindings* layers                = nullptr;
+    BytecodeInst*  program               = nullptr;
+    uint32_t       n_insts               = 0;
 };
 
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,

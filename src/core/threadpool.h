@@ -61,6 +61,8 @@ private:
 
     MOKSHA_ALIGN64 std::atomic<uint32_t> generation_{0};
     MOKSHA_ALIGN64 std::atomic<uint32_t> active_workers_{0};
+    MOKSHA_ALIGN64 std::atomic<uint32_t> sleeping_workers_{0};
+    MOKSHA_ALIGN64 std::atomic<uint32_t> master_waiting_{0};
     MOKSHA_ALIGN64 std::atomic<bool>     stop_flag_{false};
 };
 

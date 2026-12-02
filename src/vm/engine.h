@@ -55,8 +55,37 @@ public:
     const char*         last_error() const noexcept { return last_err_; }
 
 private:
+    void        lookup_token_embd(const TensorBinding& emb, bool had_inv, int32_t token,
+                                  float* dst) noexcept;
+    const float* prepare_act_for_weights(const float* x_in, uint32_t k, bool hadamard_fwd,
+                                         bool gdn_v_grouped, bool need_q8k, bool need_q80,
+                                         uint64_t* out_zero_mask = nullptr) noexcept;
+
     void parallel_gemv(const TensorBinding& w, const float* x_f32, const block_q8_K* x_q8k,
                        const block_q8_0* x_q80, float* y_out, uint64_t exact_zero_mask = 0) noexcept;
+    void parallel_gemv_qkv(const TensorBinding& wq, float* yq,
+                           const TensorBinding& wk, float* yk,
+                           const TensorBinding& wv, float* yv,
+                           const float* x_f32, const block_q8_K* x_q8k,
+                           const block_q8_0* x_q80) noexcept;
+    void parallel_fused_gate_up(const TensorBinding& w_gate, const TensorBinding& w_up,
+                                ActKind act, const float* x_f32, const block_q8_K* x_q8k,
+                                const block_q8_0* x_q80, float* y_mid) noexcept;
+
+    void parallel_gemm(const TensorBinding& w, const float* X_f32, uint32_t x_stride,
+                       const block_q8_K* X_q8k, const block_q8_0* X_q80,
+                       float* Y_out, uint32_t y_stride, uint32_t B,
+                       const uint64_t* zero_masks = nullptr) noexcept;
+    void parallel_gemm_qkv(const TensorBinding& wq, float* Yq, uint32_t yq_stride,
+                           const TensorBinding& wk, float* Yk, uint32_t yk_stride,
+                           const TensorBinding& wv, float* Yv, uint32_t yv_stride,
+                           const float* X_f32, uint32_t x_stride,
+                           const block_q8_K* X_q8k, const block_q8_0* X_q80, uint32_t B) noexcept;
+    void parallel_gemm_gate_up(const TensorBinding& w_gate, const TensorBinding& w_up,
+                               ActKind act, const float* X_f32, uint32_t x_stride,
+                               const block_q8_K* X_q8k, const block_q8_0* X_q80,
+                               float* Y_gate_out, float* Y_up_tmp, uint32_t ff_stride,
+                               uint32_t B) noexcept;
 
     void execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
                                  const float* h_in, float* proj_out) noexcept;
@@ -68,6 +97,12 @@ private:
     void execute_shared_expert(uint32_t layer, uint32_t seq_pos, bool is_prefill,
                                const LayerBindings& lb, const float* x_norm,
                                float h_mid_l2, float* accum_h) noexcept;
+
+    void forward_nextn_step(const float* h_trunk_pre_norm, int32_t next_tok,
+                            uint32_t nextn_pos, float* out_h_mtp, float* out_logits) noexcept;
+
+    void run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32_t B,
+                                   uint32_t base_pos) noexcept;
 
     void issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state, bool freeze_l) noexcept;
 
@@ -108,7 +143,12 @@ private:
 
     // Static arena scratch buffers (zero hot-path heap allocs!)
     float*            h_cur_        = nullptr;
+    float*            h_pre_norm_   = nullptr;
     float*            h_norm_       = nullptr;
+    float*            had_buf_      = nullptr;
+    float*            nextn_cat_    = nullptr;
+    float*            nextn_h_      = nullptr;
+    float*            qg_buf_       = nullptr;
     float*            q_buf_        = nullptr;
     float*            k_buf_        = nullptr;
     float*            v_buf_        = nullptr;
@@ -132,8 +172,18 @@ private:
     static constexpr uint32_t kPrefillChunk = 16;
     static constexpr uint32_t kMaxSpecBatch = 9; // Up to K=8 draft + 1 input token
     float*            pf_h_         = nullptr;
+    float*            pf_h_prev_    = nullptr;
     float*            pf_ffn_in_    = nullptr;
     float*            pf_ffn_out_   = nullptr;
+    float*            pf_q_         = nullptr;
+    float*            pf_k_         = nullptr;
+    float*            pf_v_         = nullptr;
+    float*            pf_z_gate_    = nullptr;
+    float*            pf_attn_out_  = nullptr;
+    float*            pf_ffn_gate_  = nullptr;
+    float*            pf_ffn_up_    = nullptr;
+    block_q8_K*       pf_q8k_       = nullptr;
+    block_q8_0*       pf_q80_       = nullptr;
     float*            spec_h_norm_  = nullptr; // [kMaxSpecBatch * d_model]
     float*            spec_logits_  = nullptr; // [kMaxSpecBatch * n_vocab]
     SelectedExpert*   pf_routes_    = nullptr;
@@ -141,6 +191,7 @@ private:
     int32_t*          tok_hist_     = nullptr;
     uint32_t          tok_hist_len_ = 0;
     uint32_t          tok_hist_cap_ = 0;
+    uint32_t          nextn_kv_pos_ = 0;
 
     uint16_t*         route_trace_  = nullptr;
     size_t            route_len_    = 0;

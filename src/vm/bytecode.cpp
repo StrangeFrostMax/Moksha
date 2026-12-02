@@ -1,18 +1,28 @@
 #include "src/vm/bytecode.h"
 #include <cstdio>
+#include <cstring>
 
 namespace moksha {
 
 namespace {
 
-bool bind_resident_tensor(const GgufReader& gguf, const char* name, StaticArena& arena,
-                          TensorBinding* out) noexcept {
+bool str_ends_with(const char* s, const char* suffix) noexcept {
+    if (!s || !suffix) return false;
+    const size_t ls = std::strlen(s);
+    const size_t lf = std::strlen(suffix);
+    return (ls >= lf) && (std::memcmp(s + (ls - lf), suffix, lf) == 0);
+}
+
+bool bind_resident_tensor(const GgufReader& gguf, const ModelHParams& hp, const char* name,
+                          StaticArena& arena, TensorBinding* out) noexcept {
     const GgufTensorInfo* ti = gguf.find_tensor(name);
     if (!ti || ti->byte_size == 0) return false;
 
-    out->type = ti->type;
-    out->cols = static_cast<uint32_t>(ti->ne[0]);
-    out->rows = static_cast<uint32_t>((ti->n_dims >= 2) ? ti->ne[1] : 1);
+    out->type          = ti->type;
+    out->cols          = static_cast<uint32_t>(ti->ne[0]);
+    out->rows          = static_cast<uint32_t>((ti->n_dims >= 2) ? ti->ne[1] : 1);
+    out->hadamard_fwd  = hp.hadamard.enabled && gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+    out->gdn_v_grouped = out->hadamard_fwd && hp.hadamard.gdn_v_grouped && str_ends_with(name, "ssm_out.weight");
 
     if (gguf.file().mapped_base != nullptr) {
         out->ptr = static_cast<const uint8_t*>(gguf.file().mapped_base) + ti->abs_offset;
@@ -26,7 +36,7 @@ bool bind_resident_tensor(const GgufReader& gguf, const char* name, StaticArena&
     return true;
 }
 
-const float* bind_vec_f32(const GgufReader& gguf, const KernelTable& kernels,
+const float* bind_vec_f32(const GgufReader& gguf, const ModelHParams& hp, const KernelTable& kernels,
                           const char* name, uint32_t expected_elems, StaticArena& arena) noexcept {
     const GgufTensorInfo* ti = gguf.find_tensor(name);
     if (!ti || ti->byte_size == 0) return nullptr;
@@ -34,7 +44,7 @@ const float* bind_vec_f32(const GgufReader& gguf, const KernelTable& kernels,
     if (expected_elems > 0 && total_elems < expected_elems) return nullptr;
 
     TensorBinding tb;
-    if (!bind_resident_tensor(gguf, name, arena, &tb)) return nullptr;
+    if (!bind_resident_tensor(gguf, hp, name, arena, &tb)) return nullptr;
     if (tb.type == GgmlType::F32) {
         return static_cast<const float*>(tb.ptr);
     }
@@ -52,6 +62,221 @@ const float* bind_vec_f32(const GgufReader& gguf, const KernelTable& kernels,
     return dst;
 }
 
+bool compile_single_layer(uint32_t l, bool force_full_attn, const GgufReader& gguf,
+                          const ModelHParams& hp, const KernelTable& kernels,
+                          bool build_ard_track_c, StaticArena& arena,
+                          LayerBindings* out_lb, char* err_buf, size_t err_cap) noexcept {
+    LayerBindings& lb = *out_lb;
+    lb                = LayerBindings{};
+    lb.layer_idx      = l;
+    lb.is_gdn         = (!force_full_attn) && hp.layer_is_gdn(l);
+    lb.is_mla         = (!force_full_attn) && hp.layer_is_mla(l);
+    lb.use_rope       = force_full_attn ? true : ((l < hp.n_layers) ? hp.layers[l].use_rope : true);
+
+    char name[128];
+    std::snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", l);
+    lb.attn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    if (!lb.attn_norm_f32) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+        return false;
+    }
+
+    std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
+    lb.q_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.head_dim, arena);
+    std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
+    lb.k_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.head_dim, arena);
+
+    if (lb.is_mla) {
+        if (hp.q_lora_rank > 0) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q_a.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq_a)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q_a_norm.weight", l);
+            lb.q_a_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.q_lora_rank, arena);
+
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q_b.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq_b)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+        } else {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+        }
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_mqa.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wkv_a_mqa)) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+            return false;
+        }
+        std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_norm.weight", l);
+        lb.kv_a_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.kv_lora_rank, arena);
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_kv_b.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wkv_b)) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+            return false;
+        }
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wo)) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+            return false;
+        }
+    } else {
+        std::snprintf(name, sizeof(name), "blk.%u.ssm_in.weight", l);
+        bool has_fused_ssm = lb.is_gdn && bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in);
+        if (!has_fused_ssm && lb.is_gdn) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_qkv.weight", l);
+            if (bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in)) {
+                has_fused_ssm          = true;
+                lb.ssm_in_is_qkv_only  = true;
+            }
+        }
+
+        if (!has_fused_ssm) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            if (!lb.is_gdn && (lb.wq.rows == 2 * hp.n_heads * hp.head_dim)) {
+                lb.wq_has_interleaved_gate = true;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wk)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wv)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
+            lb.q_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, lb.wq.rows, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
+            lb.k_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
+            lb.v_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
+        }
+
+        if (lb.is_gdn) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_z.weight", l);
+                (void)bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate);
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", l);
+            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_alpha);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
+            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_beta);
+
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
+            lb.ssm_conv1d_w_f32 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.bias", l);
+            lb.ssm_conv1d_b_f32 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+
+            const uint32_t ssm_heads = (hp.ssm_dt_rank > 0) ? hp.gdn_n_v_heads() : hp.n_kv_heads;
+            const uint32_t ssm_vdim  = (hp.ssm_dt_rank > 0) ? hp.gdn_v_head_dim() : hp.eff_v_head_dim();
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
+            lb.ssm_a_f32 = bind_vec_f32(gguf, hp, kernels, name, ssm_heads, arena);
+
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_dt.bias", l);
+            lb.ssm_dt_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, ssm_heads, arena);
+            if (lb.ssm_dt_bias_f32) {
+                lb.gdn_a_is_neg_exp = true;
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_dt_bias", l);
+                lb.ssm_dt_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, ssm_heads, arena);
+            }
+            if (hp.family == ArchFamily::QWEN35 || hp.family == ArchFamily::QWEN35_MOE) {
+                lb.gdn_a_is_neg_exp = true;
+            }
+
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
+            lb.ssm_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, ssm_vdim, arena);
+        }
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wo)) {
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wo)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing attn_output/ssm_out on layer %u", l);
+                return false;
+            }
+        }
+        std::snprintf(name, sizeof(name), "blk.%u.attn_output.bias", l);
+        lb.o_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    }
+
+    std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
+    lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    if (!lb.ffn_norm_f32) {
+        std::snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", l);
+        lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    }
+    if (!lb.ffn_norm_f32) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing ffn_norm/post_attention_norm on layer %u", l);
+        return false;
+    }
+
+    std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+    const bool allow_moe = (l < hp.n_layers) ? hp.layer_is_moe(l) : hp.is_moe();
+    if (allow_moe && bind_resident_tensor(gguf, hp, name, arena, &lb.w_router)) {
+        lb.is_moe = true;
+        if (hp.hadamard.enabled) {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_exps.weight", l);
+            lb.ffn_exps_in_hadamard = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_exps.weight", l);
+            lb.ffn_exps_down_hadamard = gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+        }
+
+        std::snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);
+        lb.router_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_experts, arena);
+        if (!lb.router_bias_f32) {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+            lb.router_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_experts, arena);
+        }
+
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
+        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
+        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_up);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
+        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_down);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp_shexp.weight", l);
+        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_shexp_gate_inp);
+    } else {
+        lb.is_moe = false;
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+            return false;
+        }
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_down)) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+            return false;
+        }
+    }
+
+    if (lb.w_up.ptr && lb.w_down.ptr && (lb.w_up.rows % 256 == 0) &&
+        !lb.w_up.hadamard_fwd && !lb.w_down.hadamard_fwd) {
+        (void)build_ard_layer_meta(kernels, lb.w_gate.type, lb.w_gate.ptr,
+                                   lb.w_up.type, lb.w_up.ptr, lb.w_down.type, lb.w_down.ptr,
+                                   hp.d_model, lb.w_up.rows, build_ard_track_c, arena, &lb.ard_meta);
+    }
+    return true;
+}
+
 } // namespace
 
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
@@ -61,25 +286,33 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     if (!out_bindings) return false;
     *out_bindings = ModelBindings{};
 
-    if (!bind_resident_tensor(gguf, "token_embd.weight", arena, &out_bindings->tok_embd)) {
+    if (!bind_resident_tensor(gguf, hp, "token_embd.weight", arena, &out_bindings->tok_embd)) {
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing token_embd.weight");
         return false;
     }
-    out_bindings->output_norm_f32 = bind_vec_f32(gguf, kernels, "output_norm.weight", hp.d_model, arena);
+    out_bindings->tok_embd_hadamard_inv =
+        hp.hadamard.enabled &&
+        (gguf.str_array_contains(hp.hadamard.inverse_weight_names_kv, "token_embd.weight") ||
+         hp.hadamard.tied_output);
+
+    out_bindings->output_norm_f32 = bind_vec_f32(gguf, hp, kernels, "output_norm.weight", hp.d_model, arena);
     if (!out_bindings->output_norm_f32) {
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing output_norm.weight");
         return false;
     }
-    if (!bind_resident_tensor(gguf, "output.weight", arena, &out_bindings->output_lm_head)) {
+    if (!bind_resident_tensor(gguf, hp, "output.weight", arena, &out_bindings->output_lm_head)) {
         out_bindings->output_lm_head = out_bindings->tok_embd;
+        if (hp.hadamard.enabled && hp.hadamard.tied_output) {
+            out_bindings->output_lm_head.hadamard_fwd = true;
+        }
     }
 
-    if (!bind_resident_tensor(gguf, "mtp.proj.weight", arena, &out_bindings->mtp_proj)) {
-        (void)bind_resident_tensor(gguf, "mtp_proj.weight", arena, &out_bindings->mtp_proj);
+    if (!bind_resident_tensor(gguf, hp, "mtp.proj.weight", arena, &out_bindings->mtp_proj)) {
+        (void)bind_resident_tensor(gguf, hp, "mtp_proj.weight", arena, &out_bindings->mtp_proj);
     }
-    out_bindings->mtp_norm_f32 = bind_vec_f32(gguf, kernels, "mtp.norm.weight", hp.d_model, arena);
+    out_bindings->mtp_norm_f32 = bind_vec_f32(gguf, hp, kernels, "mtp.norm.weight", hp.d_model, arena);
     if (!out_bindings->mtp_norm_f32) {
-        out_bindings->mtp_norm_f32 = bind_vec_f32(gguf, kernels, "mtp_norm.weight", hp.d_model, arena);
+        out_bindings->mtp_norm_f32 = bind_vec_f32(gguf, hp, kernels, "mtp_norm.weight", hp.d_model, arena);
     }
 
     out_bindings->layers = arena.alloc_array<LayerBindings>(hp.n_layers);
@@ -92,182 +325,11 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     uint32_t pc = 0;
     out_bindings->program[pc++] = BytecodeInst{OpCode::EMBED_LOOKUP, 0, 0};
 
-    char name[128];
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         LayerBindings& lb = out_bindings->layers[l];
-        lb           = LayerBindings{};
-        lb.layer_idx = l;
-        lb.is_gdn    = hp.layer_is_gdn(l);
-        lb.is_mla    = hp.layer_is_mla(l);
-        lb.use_rope  = hp.layers[l].use_rope;
-
-        std::snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", l);
-        lb.attn_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.d_model, arena);
-        if (!lb.attn_norm_f32) {
-            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+        if (!compile_single_layer(l, /*force_full_attn=*/false, gguf, hp, kernels, build_ard_track_c,
+                                  arena, &lb, err_buf, err_cap)) {
             return false;
-        }
-
-        // Optional QK-RMSNorm (Qwen3 / Qwen 3.8 Flash / GLM-4.5/5 / FLINT)
-        std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
-        lb.q_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.head_dim, arena);
-        std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
-        lb.k_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.head_dim, arena);
-
-        if (lb.is_mla) {
-            // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention (MLA)
-            if (hp.q_lora_rank > 0) {
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q_a.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wq_a)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q_a_norm.weight", l);
-                lb.q_a_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.q_lora_rank, arena);
-
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q_b.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wq_b)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-            } else {
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wq)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-            }
-
-            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_mqa.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.wkv_a_mqa)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_norm.weight", l);
-            lb.kv_a_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.kv_lora_rank, arena);
-
-            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_b.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.wkv_b)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-
-            std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.wo)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-        } else {
-            // Standard Attention or Qwen 3.8 Flash / Qwen3-Next Gated DeltaNet
-            std::snprintf(name, sizeof(name), "blk.%u.ssm_in.weight", l);
-            const bool has_fused_ssm = lb.is_gdn && bind_resident_tensor(gguf, name, arena, &lb.ssm_in);
-
-            if (!has_fused_ssm) {
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wq)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-                std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wk)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-                std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wv)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                    return false;
-                }
-                std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
-                lb.q_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_heads * hp.head_dim, arena);
-                std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
-                lb.k_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
-                std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
-                lb.v_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
-            }
-
-            if (lb.is_gdn) {
-                std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.attn_gate)) {
-                    std::snprintf(name, sizeof(name), "blk.%u.ssm_z.weight", l);
-                    (void)bind_resident_tensor(gguf, name, arena, &lb.attn_gate);
-                }
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", l);
-                (void)bind_resident_tensor(gguf, name, arena, &lb.ssm_alpha);
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
-                (void)bind_resident_tensor(gguf, name, arena, &lb.ssm_beta);
-
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
-                lb.ssm_conv1d_w_f32 = bind_vec_f32(gguf, kernels, name, 0, arena);
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.bias", l);
-                lb.ssm_conv1d_b_f32 = bind_vec_f32(gguf, kernels, name, 0, arena);
-
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
-                lb.ssm_a_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads, arena);
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_dt_bias", l);
-                lb.ssm_dt_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_kv_heads, arena);
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
-                lb.ssm_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.eff_v_head_dim(), arena);
-            }
-
-            std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.wo)) {
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
-                if (!bind_resident_tensor(gguf, name, arena, &lb.wo)) {
-                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing attn_output/ssm_out on layer %u", l);
-                    return false;
-                }
-            }
-            std::snprintf(name, sizeof(name), "blk.%u.attn_output.bias", l);
-            lb.o_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.d_model, arena);
-        }
-
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
-        lb.ffn_norm_f32 = bind_vec_f32(gguf, kernels, name, hp.d_model, arena);
-        if (!lb.ffn_norm_f32) {
-            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-            return false;
-        }
-
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
-        if (hp.layer_is_moe(l) && bind_resident_tensor(gguf, name, arena, &lb.w_router)) {
-            lb.is_moe = true;
-            // Optional DeepSeek V3/V4 / GLM-5 / Kimi-K2 Aux-Loss-Free router bias!
-            std::snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);
-            lb.router_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_experts, arena);
-            if (!lb.router_bias_f32) {
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
-                lb.router_bias_f32 = bind_vec_f32(gguf, kernels, name, hp.n_experts, arena);
-            }
-
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
-            (void)bind_resident_tensor(gguf, name, arena, &lb.w_gate);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
-            (void)bind_resident_tensor(gguf, name, arena, &lb.w_up);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
-            (void)bind_resident_tensor(gguf, name, arena, &lb.w_down);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp_shexp.weight", l);
-            (void)bind_resident_tensor(gguf, name, arena, &lb.w_shexp_gate_inp);
-        } else {
-            lb.is_moe = false;
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-            (void)bind_resident_tensor(gguf, name, arena, &lb.w_gate);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.w_up)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-            if (!bind_resident_tensor(gguf, name, arena, &lb.w_down)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-        }
-
-        if (lb.w_up.ptr && lb.w_down.ptr && (lb.w_up.rows % 256 == 0)) {
-            (void)build_ard_layer_meta(kernels, lb.w_gate.type, lb.w_gate.ptr,
-                                       lb.w_up.type, lb.w_up.ptr, lb.w_down.type, lb.w_down.ptr,
-                                       hp.d_model, lb.w_up.rows, build_ard_track_c, arena, &lb.ard_meta);
         }
 
         out_bindings->program[pc++] = BytecodeInst{
@@ -278,6 +340,47 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         out_bindings->program[pc++] = BytecodeInst{
             lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN, 0, l
         };
+    }
+
+    // Optional Qwen 3.5 / DeepSeek V3 / GLM-5 NextN Multi-Token Prediction (MTP) decoder layer (il = n_layers)
+    if (hp.nextn_predict_layers > 0) {
+        const uint32_t il = hp.n_layers;
+        char name[128];
+        NextNBindings& nx = out_bindings->nextn;
+        nx.layer_idx      = il;
+
+        std::snprintf(name, sizeof(name), "blk.%u.nextn.eh_proj.weight", il);
+        const bool has_eh = bind_resident_tensor(gguf, hp, name, arena, &nx.eh_proj);
+        std::snprintf(name, sizeof(name), "blk.%u.nextn.enorm.weight", il);
+        nx.enorm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+        std::snprintf(name, sizeof(name), "blk.%u.nextn.hnorm.weight", il);
+        nx.hnorm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+
+        if (has_eh && nx.enorm_f32 && nx.hnorm_f32 &&
+            compile_single_layer(il, /*force_full_attn=*/true, gguf, hp, kernels, false,
+                                 arena, &nx.block, nullptr, 0)) {
+            std::snprintf(name, sizeof(name), "blk.%u.nextn.embed_tokens.weight", il);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &nx.embed_tokens)) {
+                nx.embed_tokens       = out_bindings->tok_embd;
+                nx.embed_hadamard_inv = out_bindings->tok_embd_hadamard_inv;
+            } else {
+                nx.embed_hadamard_inv =
+                    hp.hadamard.enabled &&
+                    gguf.str_array_contains(hp.hadamard.inverse_weight_names_kv, name);
+            }
+
+            std::snprintf(name, sizeof(name), "blk.%u.nextn.shared_head_norm.weight", il);
+            nx.shared_head_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+            if (!nx.shared_head_norm_f32) {
+                nx.shared_head_norm_f32 = out_bindings->output_norm_f32;
+            }
+
+            std::snprintf(name, sizeof(name), "blk.%u.nextn.shared_head_head.weight", il);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &nx.shared_head_head)) {
+                nx.shared_head_head = out_bindings->output_lm_head;
+            }
+            nx.enabled = true;
+        }
     }
 
     out_bindings->program[pc++] = BytecodeInst{OpCode::FINAL_LOGITS, 0, 0};

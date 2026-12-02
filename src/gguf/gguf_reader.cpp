@@ -10,7 +10,7 @@ struct Cursor {
     size_t         pos;
 
     bool read_bytes(void* dst, size_t n) noexcept {
-        if (pos + n > len) return false;
+        if (n > len - pos) return false;
         std::memcpy(dst, base + pos, n);
         pos += n;
         return true;
@@ -22,7 +22,7 @@ struct Cursor {
     }
 
     bool skip(size_t n) noexcept {
-        if (pos + n > len) return false;
+        if (n > len - pos) return false;
         pos += n;
         return true;
     }
@@ -30,7 +30,7 @@ struct Cursor {
     bool read_str(GgufStrView* out) noexcept {
         uint64_t slen = 0;
         if (!read_pod(&slen)) return false;
-        if (pos + slen > len) return false;
+        if (slen > static_cast<uint64_t>(len - pos)) return false;
         out->ptr = reinterpret_cast<const char*>(base + pos);
         out->len = slen;
         pos += static_cast<size_t>(slen);
@@ -56,7 +56,8 @@ size_t scalar_val_size(GgufValType t) noexcept {
 }
 
 bool skip_gguf_value(Cursor& c, GgufValType t, GgufValType* out_arr_type, uint64_t* out_arr_cnt,
-                     const uint8_t** out_val_ptr) noexcept {
+                     const uint8_t** out_val_ptr, uint32_t depth = 0) noexcept {
+    if (depth > 4) return false;
     if (out_arr_type) *out_arr_type = GgufValType::UINT8;
     if (out_arr_cnt) *out_arr_cnt = 0;
     if (out_val_ptr) *out_val_ptr = c.base + c.pos;
@@ -76,10 +77,11 @@ bool skip_gguf_value(Cursor& c, GgufValType t, GgufValType* out_arr_type, uint64
 
         const size_t esz = scalar_val_size(et);
         if (esz > 0) {
+            if (cnt > static_cast<uint64_t>(c.len - c.pos) / esz) return false;
             return c.skip(static_cast<size_t>(cnt) * esz);
         }
         for (uint64_t i = 0; i < cnt; ++i) {
-            if (!skip_gguf_value(c, et, nullptr, nullptr, nullptr)) return false;
+            if (!skip_gguf_value(c, et, nullptr, nullptr, nullptr, depth + 1)) return false;
         }
         return true;
     }
@@ -111,6 +113,8 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
     Cursor c{nullptr, 0, 0};
     size_t max_hdr = 0;
 
+    // Dry-scan exact metadata byte length so we can trim meta_buf_ down from 64-512 MiB to exact header size!
+    size_t exact_meta_bytes = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         max_hdr       = (fh_.file_size < hdr_try) ? static_cast<size_t>(fh_.file_size) : hdr_try;
         meta_buf_cap_ = align_up(max_hdr, kSectorSize);
@@ -145,56 +149,59 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         n_tensors_ = static_cast<uint32_t>(tensor_cnt);
         n_kv_      = static_cast<uint32_t>(kv_cnt);
 
-        // Dry-scan header bounds if file > hdr_try to verify entire metadata section fits!
-        if (fh_.file_size > hdr_try && attempt == 0) {
-            Cursor probe = c;
-            bool fits    = true;
-            for (uint32_t i = 0; i < n_kv_ && fits; ++i) {
-                GgufStrView k{};
-                uint32_t vt = 0;
-                if (!probe.read_str(&k) || !probe.read_pod(&vt) ||
-                    !skip_gguf_value(probe, static_cast<GgufValType>(vt), nullptr, nullptr, nullptr)) {
-                    fits = false;
-                }
+        Cursor probe = c;
+        bool fits    = true;
+        for (uint32_t i = 0; i < n_kv_ && fits; ++i) {
+            GgufStrView k{};
+            uint32_t vt = 0;
+            if (!probe.read_str(&k) || !probe.read_pod(&vt) ||
+                !skip_gguf_value(probe, static_cast<GgufValType>(vt), nullptr, nullptr, nullptr)) {
+                fits = false;
             }
-            for (uint32_t i = 0; i < n_tensors_ && fits; ++i) {
-                GgufStrView tn{};
-                uint32_t nd = 0;
-                if (!probe.read_str(&tn) || !probe.read_pod(&nd) || nd == 0 || nd > 4 ||
-                    !probe.skip(nd * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t))) {
-                    fits = false;
-                }
+        }
+        for (uint32_t i = 0; i < n_tensors_ && fits; ++i) {
+            GgufStrView tn{};
+            uint32_t nd = 0;
+            if (!probe.read_str(&tn) || !probe.read_pod(&nd) || nd == 0 || nd > 4 ||
+                !probe.skip(nd * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t))) {
+                fits = false;
             }
-            if (!fits) {
+        }
+        if (!fits) {
+            if (fh_.file_size > hdr_try && attempt == 0) {
                 pal::vm_free(meta_buf_, meta_buf_cap_);
                 meta_buf_     = nullptr;
                 meta_buf_cap_ = 0;
                 hdr_try       = (512ULL << 20);
                 continue;
             }
+            close();
+            return false;
         }
+        exact_meta_bytes = probe.pos;
         break;
     }
 
-    // Allocate descriptor tables in a single VM block appended right after meta_buf_ if needed
+    // Allocate compact VM block sized to exact_meta_bytes + descriptor tables (saves 60-500 MiB RAM!)
     tensor_ht_cap_ = next_pow2(n_tensors_ * 2 + 16);
+    const size_t meta_aligned = align_up(exact_meta_bytes, kSectorSize);
     const size_t tables_bytes = align_up(n_kv_ * sizeof(GgufKvEntry), 64) +
                                 align_up(n_tensors_ * sizeof(GgufTensorInfo), 64) +
                                 align_up(tensor_ht_cap_ * sizeof(uint32_t), 64);
 
-    // Reallocate meta_buf_ with room for descriptor tables at the tail
-    uint8_t* combined = static_cast<uint8_t*>(pal::vm_alloc(meta_buf_cap_ + tables_bytes));
+    uint8_t* combined = static_cast<uint8_t*>(pal::vm_alloc(meta_aligned + tables_bytes));
     if (!combined) {
         close();
         return false;
     }
-    std::memcpy(combined, meta_buf_, max_hdr);
+    std::memcpy(combined, meta_buf_, exact_meta_bytes);
     pal::vm_free(meta_buf_, meta_buf_cap_);
     meta_buf_     = combined;
-    meta_buf_cap_ = meta_buf_cap_ + tables_bytes;
+    meta_buf_cap_ = meta_aligned + tables_bytes;
     c.base        = meta_buf_;
+    c.len         = exact_meta_bytes;
 
-    uint8_t* tbl_base = meta_buf_ + align_up(max_hdr, kSectorSize);
+    uint8_t* tbl_base = meta_buf_ + meta_aligned;
     kvs_ = reinterpret_cast<GgufKvEntry*>(tbl_base);
     tbl_base += align_up(n_kv_ * sizeof(GgufKvEntry), 64);
     tensors_ = reinterpret_cast<GgufTensorInfo*>(tbl_base);
@@ -257,11 +264,17 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
 
         uint64_t n_rows = 1;
         for (uint32_t d = 0; d < ndims; ++d) {
-            if (!c.read_pod(&ti.ne[d])) {
+            if (!c.read_pod(&ti.ne[d]) || ti.ne[d] == 0) {
                 close();
                 return false;
             }
-            if (d >= 1) n_rows *= ti.ne[d];
+            if (d >= 1) {
+                if (ti.ne[d] > UINT64_MAX / n_rows) {
+                    close();
+                    return false;
+                }
+                n_rows *= ti.ne[d];
+            }
         }
 
         uint32_t ttype_raw = 0;
@@ -272,8 +285,13 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         }
         ti.type       = static_cast<GgmlType>(ttype_raw);
         ti.rel_offset = rel_off;
+        const size_t blck = ggml_blck_size(ti.type);
+        if (blck == 0 || (ti.ne[0] % blck) != 0 || ti.ne[0] > (1ULL << 32)) {
+            close();
+            return false;
+        }
         const size_t row_b = ggml_row_bytes(ti.type, static_cast<size_t>(ti.ne[0]));
-        if (row_b == 0) {
+        if (row_b == 0 || n_rows > UINT64_MAX / static_cast<uint64_t>(row_b)) {
             close();
             return false;
         }
@@ -292,10 +310,19 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
         qhash = fnv1a_64(&ttype_raw, sizeof(ttype_raw), qhash);
     }
 
+    if (alignment_ == 0 || c.pos > UINT64_MAX - alignment_) {
+        close();
+        return false;
+    }
     data_offset_ = align_up_u64(c.pos, alignment_);
     for (uint32_t i = 0; i < n_tensors_; ++i) {
+        if (tensors_[i].rel_offset > fh_.file_size ||
+            data_offset_ > fh_.file_size - tensors_[i].rel_offset) {
+            close();
+            return false;
+        }
         tensors_[i].abs_offset = data_offset_ + tensors_[i].rel_offset;
-        if (tensors_[i].abs_offset + tensors_[i].byte_size > fh_.file_size) {
+        if (tensors_[i].byte_size > fh_.file_size - tensors_[i].abs_offset) {
             close();
             return false;
         }
@@ -405,6 +432,35 @@ bool GgufReader::get_str(const char* key, GgufStrView* out) const noexcept {
     out->ptr = reinterpret_cast<const char*>(e->val_ptr + sizeof(uint64_t));
     out->len = slen;
     return true;
+}
+
+bool GgufReader::get_arr_i32(const char* key, const int32_t** out_ptr, uint64_t* out_cnt) const noexcept {
+    const GgufKvEntry* e = find_kv(key);
+    if (!e || !out_ptr || !out_cnt || e->type != GgufValType::ARRAY) return false;
+    if (e->arr_elem_type != GgufValType::INT32 && e->arr_elem_type != GgufValType::UINT32) {
+        return false;
+    }
+    *out_ptr = reinterpret_cast<const int32_t*>(e->val_ptr);
+    *out_cnt = e->arr_count;
+    return true;
+}
+
+bool GgufReader::str_array_contains(const GgufKvEntry* e, const char* target) const noexcept {
+    if (!e || !target || e->type != GgufValType::ARRAY || e->arr_elem_type != GgufValType::STRING) {
+        return false;
+    }
+    const size_t tlen = std::strlen(target);
+    const uint8_t* p  = e->val_ptr;
+    for (uint64_t i = 0; i < e->arr_count; ++i) {
+        uint64_t slen = 0;
+        std::memcpy(&slen, p, sizeof(uint64_t));
+        p += sizeof(uint64_t);
+        if (slen == tlen && std::memcmp(p, target, tlen) == 0) {
+            return true;
+        }
+        p += static_cast<size_t>(slen);
+    }
+    return false;
 }
 
 bool GgufReader::read_tensor_bytes(const GgufTensorInfo* ti, void* dst) const noexcept {

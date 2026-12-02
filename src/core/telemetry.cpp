@@ -2,6 +2,40 @@
 
 namespace moksha {
 
+namespace {
+void json_escape_str(const char* src, char* dst, size_t dst_cap) noexcept {
+    if (!dst || dst_cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t w = 0;
+    for (size_t i = 0; src[i] != '\0' && w + 2 < dst_cap; ++i) {
+        const unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '"' || c == '\\') {
+            if (w + 3 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = static_cast<char>(c);
+        } else if (c == '\n') {
+            if (w + 3 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = 'n';
+        } else if (c == '\r') {
+            if (w + 3 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = 'r';
+        } else if (c == '\t') {
+            if (w + 3 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = 't';
+        } else if (c >= 0x20) {
+            dst[w++] = static_cast<char>(c);
+        }
+    }
+    dst[w] = '\0';
+}
+} // namespace
+
 bool TelemetryLogger::open(const char* jsonl_path) noexcept {
     close();
     if (!jsonl_path || !jsonl_path[0]) return false;
@@ -21,6 +55,10 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
                                      const moksha_config_t& cfg, uint64_t arena_cap,
                                      bool kernel_uring_active) noexcept {
     if (!fp_) return;
+    char esc_arch[64];
+    char esc_model[1024];
+    json_escape_str(cpu.arch_name, esc_arch, sizeof(esc_arch));
+    json_escape_str(model_path, esc_model, sizeof(esc_model));
     std::fprintf(
         fp_,
         "{\"schema_version\":\"1.2\",\"event\":\"moksha_open\",\"arch\":\"%s\",\"avx2\":%s,\"avx_vnni\":%s,"
@@ -28,7 +66,7 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
         "\"arena_cap\":%llu,\"slot_frac\":%.4f,\"n_logical\":%u,\"beta\":%.4f,"
         "\"kv_mode\":%d,\"kv_sparse_top_m\":%u,\"bp_tail_thresh\":%.4f,"
         "\"ard_mode\":%d,\"kernel_io_ring\":%s,\"model\":\"%s\"}\n",
-        cpu.arch_name,
+        esc_arch,
         cpu.has_avx2 ? "true" : "false",
         cpu.has_avx_vnni ? "true" : "false",
         cpu.has_arm_dotprod ? "true" : "false",
@@ -44,7 +82,7 @@ void TelemetryLogger::log_open_event(const char* model_path, const CpuFeatures& 
         static_cast<double>(cfg.bitplane_tail_threshold),
         static_cast<int>(cfg.ard_mode),
         kernel_uring_active ? "true" : "false",
-        model_path ? model_path : "");
+        esc_model);
     std::fflush(fp_);
 }
 

@@ -46,9 +46,11 @@ void neon_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t 
     }
     alignas(16) float cos_tbl[512];
     alignas(16) float sin_tbl[512];
+    const double step = std::pow(static_cast<double>(freq_base), -2.0 / static_cast<double>(rdim));
+    double cur_freq   = 1.0;
     for (uint32_t i = 0; i < half; ++i) {
-        const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
-        const float angle = static_cast<float>(pos) * freq;
+        const float angle = static_cast<float>(pos) * static_cast<float>(cur_freq);
+        cur_freq *= step;
         cos_tbl[i] = std::cos(angle);
         sin_tbl[i] = std::sin(angle);
     }

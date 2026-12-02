@@ -114,9 +114,9 @@ public:
 
     void add_tensor_2d(const char* name, uint64_t cols_ne0, uint64_t rows_ne1,
                        GgmlType qtype, const float* f32_rows) {
-        // Mirror llama-quantize: 256-wide K-quants fall back to Q8_0/F32 when cols % 256 != 0!
-        if ((qtype == GgmlType::Q2_K || qtype == GgmlType::Q3_K || qtype == GgmlType::Q4_K ||
-             qtype == GgmlType::Q5_K || qtype == GgmlType::Q6_K) && (cols_ne0 % QK_K != 0)) {
+        // Mirror llama-quantize: fall back to Q8_0/F32 when cols_ne0 is not a multiple of block size!
+        const size_t blck = ggml_blck_size(qtype);
+        if (blck > 1 && (cols_ne0 % blck != 0)) {
             qtype = (cols_ne0 % QK8_0 == 0) ? GgmlType::Q8_0 : GgmlType::F32;
         }
         TensorItem t{};

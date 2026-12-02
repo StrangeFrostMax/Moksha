@@ -16,6 +16,7 @@
 #include <linux/futex.h>
 #include <new>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -209,9 +210,14 @@ struct AsyncIoQueue {
     uint32_t*         cq_ring_mask  = nullptr;
     io_uring_cqe*     cqes          = nullptr;
 #endif
+    bool              direct_disabled = false;
 
     // Threaded pread fallback ring (used when container seccomp blocks io_uring)
-    static constexpr uint32_t kMaxRing = 256;
+    static constexpr uint32_t kMaxRing       = 256;
+    static constexpr uint32_t kMaxUringSlots = 512;
+    IoReadReq         uring_reqs[kMaxUringSlots]{};
+    bool              uring_busy[kMaxUringSlots]{};
+    uint32_t          uring_alloc_hint = 0;
     pthread_mutex_t   mtx           = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t    cv_work       = PTHREAD_COND_INITIALIZER;
     pthread_cond_t    cv_done       = PTHREAD_COND_INITIALIZER;
@@ -391,14 +397,29 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
             const uint32_t cap  = mask + 1;
             uint32_t batch = 0;
 
+            bool no_free_slot = false;
             while (submitted_total < n_reqs && (tail - head) < cap) {
+                uint32_t slot = AsyncIoQueue::kMaxUringSlots;
+                for (uint32_t probe = 0; probe < AsyncIoQueue::kMaxUringSlots; ++probe) {
+                    const uint32_t cand = (q->uring_alloc_hint + probe) & (AsyncIoQueue::kMaxUringSlots - 1);
+                    if (!q->uring_busy[cand]) {
+                        slot = cand;
+                        q->uring_alloc_hint = (cand + 1) & (AsyncIoQueue::kMaxUringSlots - 1);
+                        break;
+                    }
+                }
+                if (slot >= AsyncIoQueue::kMaxUringSlots) {
+                    no_free_slot = true;
+                    break;
+                }
+
                 const IoReadReq& r = reqs[submitted_total++];
                 const uint32_t idx = tail & mask;
                 io_uring_sqe& sqe  = q->sqes[idx];
                 std::memset(&sqe, 0, sizeof(sqe));
 
                 const bool ok_direct =
-                    q->fh->direct_io_active &&
+                    q->fh->direct_io_active && !q->direct_disabled &&
                     ((reinterpret_cast<uintptr_t>(r.dst) & (kSectorSize - 1)) == 0) &&
                     ((r.offset & (kSectorSize - 1)) == 0) &&
                     ((r.len & (kSectorSize - 1)) == 0) &&
@@ -414,13 +435,15 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
                     std::memset(static_cast<uint8_t*>(r.dst) + clamp_len, 0, r.len - clamp_len);
                 }
 
+                q->uring_busy[slot] = true;
+                q->uring_reqs[slot] = r;
                 sqe.opcode    = 22; // IORING_OP_READ (Linux 5.6+)
                 sqe.fd        = ok_direct ? static_cast<int>(q->fh->os_direct_fd)
                                           : static_cast<int>(q->fh->os_fd);
                 sqe.off       = r.offset;
                 sqe.addr      = reinterpret_cast<uint64_t>(r.dst);
                 sqe.len       = static_cast<uint32_t>(clamp_len);
-                sqe.user_data = r.user_tag;
+                sqe.user_data = static_cast<uint64_t>(slot);
                 q->sq_array[idx] = idx;
                 tail++;
                 batch++;
@@ -435,6 +458,10 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
                 } while (ret < 0 && errno == EINTR);
                 if (ret < 0) return false;
                 q->in_flight += static_cast<uint32_t>(batch);
+            } else if (no_free_slot) {
+                return false;
+            } else {
+                ::sched_yield();
             }
         }
         return true;
@@ -443,16 +470,9 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
 
     pthread_mutex_lock(&q->mtx);
     for (uint32_t i = 0; i < n_reqs; ++i) {
-        if (q->req_count >= AsyncIoQueue::kMaxRing) {
+        if ((q->req_count + q->done_count) >= AsyncIoQueue::kMaxRing) {
             pthread_mutex_unlock(&q->mtx);
-            // Synchronous spill if ring full
-            (void)file_pread_sync(q->fh, reqs[i].dst, reqs[i].len, reqs[i].offset, true);
-            pthread_mutex_lock(&q->mtx);
-            q->done_tags[q->done_tail] = reqs[i].user_tag;
-            q->done_tail = (q->done_tail + 1) % AsyncIoQueue::kMaxRing;
-            q->done_count++;
-            q->in_flight++;
-            continue;
+            return false;
         }
         q->req_ring[q->req_tail] = reqs[i];
         q->req_tail              = (q->req_tail + 1) % AsyncIoQueue::kMaxRing;
@@ -465,7 +485,7 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
 }
 
 uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tags, uint32_t max_tags) {
-    if (!q || q->in_flight == 0) return 0;
+    if (!q || q->in_flight == 0 || max_tags == 0) return 0;
     if (min_complete > q->in_flight) min_complete = q->in_flight;
 
 #if MOKSHA_HAS_LINUX_URING_HDR && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
@@ -477,7 +497,33 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
             uint32_t tail = __atomic_load_n(q->cq_tail, __ATOMIC_ACQUIRE);
             while (head != tail && reaped < max_tags) {
                 const io_uring_cqe& cqe = q->cqes[head & mask];
-                if (out_tags) out_tags[reaped] = cqe.user_data;
+                const uint32_t slot = static_cast<uint32_t>(cqe.user_data) & (AsyncIoQueue::kMaxUringSlots - 1);
+                const IoReadReq req = q->uring_reqs[slot];
+                q->uring_busy[slot] = false;
+                const size_t clamp_len =
+                    (req.offset < q->fh->file_size)
+                        ? ((req.offset + req.len <= q->fh->file_size)
+                               ? req.len
+                               : static_cast<size_t>(q->fh->file_size - req.offset))
+                        : 0;
+
+                if (cqe.res < 0) {
+                    if (cqe.res == -EINVAL) {
+                        q->direct_disabled = true;
+                    }
+                    // Recover deterministically via buffered pread so destination pages never hold stale/zero bytes
+                    if (!file_pread_sync(q->fh, req.dst, req.len, req.offset, false)) {
+                        std::memset(req.dst, 0, req.len);
+                    }
+                } else if (static_cast<size_t>(cqe.res) < clamp_len) {
+                    const size_t got = static_cast<size_t>(cqe.res);
+                    if (!file_pread_sync(q->fh, static_cast<uint8_t*>(req.dst) + got,
+                                         clamp_len - got, req.offset + got, false)) {
+                        std::memset(static_cast<uint8_t*>(req.dst) + got, 0, clamp_len - got);
+                    }
+                }
+
+                if (out_tags) out_tags[reaped] = req.user_tag;
                 reaped++;
                 head++;
                 q->in_flight--;

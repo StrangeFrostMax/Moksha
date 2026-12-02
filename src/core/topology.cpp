@@ -119,11 +119,13 @@ CpuFeatures probe_once() noexcept {
     long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
     f.logical_cpus = (nprocs > 0) ? static_cast<uint32_t>(nprocs) : 1u;
 
-    // Deduplicate SMT siblings so strictly 1 compute worker binds per physical core
+    // Deduplicate SMT siblings so strictly 1 compute worker binds per physical core,
+    // and sort P-cores ahead of E-cores on hybrid Intel/ARM systems via cpu_capacity / max_freq.
     bool sibling_seen[256] = {};
     uint32_t phys_count = 0;
+    uint64_t core_perf_score[128] = {};
     for (uint32_t cpu = 0; cpu < f.logical_cpus && cpu < 128; ++cpu) {
-        char path[128];
+        char path[160];
         std::snprintf(path, sizeof(path),
                       "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cpu);
         FILE* fp = std::fopen(path, "r");
@@ -133,12 +135,45 @@ CpuFeatures probe_once() noexcept {
                 std::fclose(fp);
                 if (sibling_seen[first_sib]) continue;
                 sibling_seen[first_sib] = true;
-                f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(cpu);
-                continue;
+            } else {
+                std::fclose(fp);
             }
-            std::fclose(fp);
         }
-        f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(cpu);
+
+        uint64_t score = 1024;
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cpu);
+        fp = std::fopen(path, "r");
+        if (fp) {
+            unsigned long long khz = 0;
+            if (std::fscanf(fp, "%llu", &khz) == 1 && khz > 0) score = khz;
+            std::fclose(fp);
+        } else {
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%u/cpu_capacity", cpu);
+            fp = std::fopen(path, "r");
+            if (fp) {
+                unsigned long long cap = 0;
+                if (std::fscanf(fp, "%llu", &cap) == 1 && cap > 0) score = cap;
+                std::fclose(fp);
+            }
+        }
+        core_perf_score[phys_count] = score;
+        f.compute_cpu_ids[phys_count] = static_cast<int32_t>(cpu);
+        ++phys_count;
+    }
+    // Stable descending sort by performance score so P-cores occupy [0 .. n_perf-1]
+    for (uint32_t i = 1; i < phys_count; ++i) {
+        const uint64_t sc = core_perf_score[i];
+        const int32_t  id = f.compute_cpu_ids[i];
+        uint32_t j = i;
+        while (j > 0 && core_perf_score[j - 1] < sc) {
+            core_perf_score[j]   = core_perf_score[j - 1];
+            f.compute_cpu_ids[j] = f.compute_cpu_ids[j - 1];
+            --j;
+        }
+        core_perf_score[j]   = sc;
+        f.compute_cpu_ids[j] = id;
     }
     f.physical_compute_cores = (phys_count > 0) ? phys_count : 1u;
 #elif defined(_WIN32)

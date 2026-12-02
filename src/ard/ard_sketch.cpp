@@ -20,15 +20,27 @@ bool build_ard_layer_meta(const KernelTable& kernels, GgmlType gate_type, const 
     // Temporary dequant buffer for full W_down [d_model x n_ff] or row-streaming
     // Using panel-wise 4-step power iteration per ARD v0.2 §21.4!
     const size_t max_dim = (n_ff > d_model) ? n_ff : d_model;
-    const size_t scratch_bytes = (static_cast<size_t>(max_dim) * 2 + static_cast<size_t>(n_panels) * 256 * 2 +
-                                  static_cast<size_t>(d_model)) * sizeof(float);
-    float* scratch = static_cast<float*>(pal::vm_alloc(scratch_bytes));
-    if (!scratch) return false;
+    const size_t float_elems = static_cast<size_t>(max_dim) * 2 +
+                               static_cast<size_t>(n_panels) * 256 * 2 +
+                               static_cast<size_t>(d_model) +
+                               static_cast<size_t>(n_panels);
+    const size_t scratch_bytes = float_elems * sizeof(float) +
+                                 static_cast<size_t>(n_panels) * 2 * sizeof(double) + 16;
+    void* raw_scratch = pal::vm_alloc(scratch_bytes);
+    if (!raw_scratch) return false;
+    float* scratch = static_cast<float*>(raw_scratch);
 
-    float* row_tmp = scratch;
-    float* acc_row = row_tmp + max_dim;
-    float* v_vec   = acc_row + max_dim;                // [n_panels * 256] right singular vectors
-    float* v_next  = v_vec + static_cast<size_t>(n_panels) * 256; // [n_panels * 256]
+    float* row_tmp   = scratch;
+    float* acc_row   = row_tmp + max_dim;
+    float* v_vec     = acc_row + max_dim;                         // [n_panels * 256] right singular vectors
+    float* v_next    = v_vec + static_cast<size_t>(n_panels) * 256; // [n_panels * 256]
+    float* sigma_est = v_next + static_cast<size_t>(n_panels) * 256 + d_model;
+    auto*  dbl_base  = reinterpret_cast<double*>(
+        (reinterpret_cast<uintptr_t>(sigma_est + n_panels) + 7u) & ~uintptr_t(7u));
+    double* panel_sq  = dbl_base;
+    double* u_norm_sq = dbl_base + n_panels;
+    std::memset(sigma_est, 0, static_cast<size_t>(n_panels) * sizeof(float));
+    std::memset(panel_sq,  0, static_cast<size_t>(n_panels) * sizeof(double));
 
     // Initialize deterministic unit vectors v_p in R^256 via SplitMix64
     SplitMix64 prng(0x4152445F504F5734ULL ^ (static_cast<uint64_t>(d_model) << 16) ^ n_ff);
@@ -45,14 +57,11 @@ bool build_ard_layer_meta(const KernelTable& kernels, GgmlType gate_type, const 
 
     // 4-step Simultaneous Power Iteration across all M panels of W_down [d_model x (n_panels*256)]
     // Step 0 simultaneously accumulates exact Frobenius norm ||W_down[:, p]||_F!
-    double panel_sq[256] = {};
-    float  sigma_est[256] = {};
-    MOKSHA_ASSERT(n_panels <= 256, "n_panels exceeds 256");
     const size_t down_row_bytes = ggml_row_bytes(down_type, n_ff);
 
     for (int iter = 0; iter < 4; ++iter) {
         std::memset(v_next, 0, static_cast<size_t>(n_panels) * 256 * sizeof(float));
-        double u_norm_sq[256] = {};
+        std::memset(u_norm_sq, 0, static_cast<size_t>(n_panels) * sizeof(double));
 
         // Single pass over rows r = 0 .. d_model-1 computes BOTH u_r = <P_r, v> AND v_next += u_r * P_r!
         // Because (P^T P) v = sum_r (P_r . v) P_r^T — ONE dequant pass per power iteration!

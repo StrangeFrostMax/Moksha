@@ -77,6 +77,7 @@ TESTS := \
 	$(BIN_DIR)/test_gateB_determinism \
 	$(BIN_DIR)/test_gateC_modern_moes \
 	$(BIN_DIR)/test_gateD_phase2_tasks \
+	$(BIN_DIR)/test_gateE_prism_qwen35 \
 	$(BIN_DIR)/test_kv_mrr
 
 .PHONY: all tools tests check clean
@@ -119,6 +120,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateB_determinism
 	$(BIN_DIR)/test_gateC_modern_moes
 	$(BIN_DIR)/test_gateD_phase2_tasks
+	$(BIN_DIR)/test_gateE_prism_qwen35
 	$(BIN_DIR)/test_kv_mrr
 
 clean:

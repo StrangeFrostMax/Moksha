@@ -77,6 +77,8 @@ public:
     bool get_f32(const char* key, float* out) const noexcept;
     bool get_bool(const char* key, bool* out) const noexcept;
     bool get_str(const char* key, GgufStrView* out) const noexcept;
+    bool get_arr_i32(const char* key, const int32_t** out_ptr, uint64_t* out_cnt) const noexcept;
+    bool str_array_contains(const GgufKvEntry* e, const char* target) const noexcept;
 
     // Load a tensor's raw bytes into dst (uses 128 KiB sequential chunks or mapped copy)
     bool read_tensor_bytes(const GgufTensorInfo* ti, void* dst) const noexcept;

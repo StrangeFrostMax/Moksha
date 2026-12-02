@@ -148,6 +148,7 @@ struct AsyncIoQueue {
     struct OpSlot {
         OVERLAPPED ov;
         uint64_t   user_tag;
+        IoReadReq  req;
         bool       active;
     };
 
@@ -205,6 +206,7 @@ bool io_queue_submit(AsyncIoQueue* q, const IoReadReq* reqs, uint32_t n_reqs) {
             sl.ov.Offset     = static_cast<DWORD>(r.offset & 0xFFFFFFFFULL);
             sl.ov.OffsetHigh = static_cast<DWORD>(r.offset >> 32);
             sl.user_tag      = r.user_tag;
+            sl.req           = r;
             sl.active        = true;
 
             DWORD got = 0;
@@ -251,6 +253,20 @@ uint32_t io_queue_reap(AsyncIoQueue* q, uint32_t min_complete, uint64_t* out_tag
             break;
         }
         auto* sl = reinterpret_cast<AsyncIoQueue::OpSlot*>(pov);
+        const IoReadReq req = sl->req;
+        const size_t clamp_len =
+            (req.offset < q->fh->file_size)
+                ? ((req.offset + req.len <= q->fh->file_size)
+                       ? req.len
+                       : static_cast<size_t>(q->fh->file_size - req.offset))
+                : 0;
+        if (!ok || static_cast<size_t>(bytes) < clamp_len) {
+            if (!file_pread_sync(q->fh, req.dst, req.len, req.offset, false)) {
+                std::memset(req.dst, 0, req.len);
+            }
+        } else if (clamp_len < req.len) {
+            std::memset(static_cast<uint8_t*>(req.dst) + clamp_len, 0, req.len - clamp_len);
+        }
         if (out_tags) out_tags[reaped] = sl->user_tag;
         sl->active = false;
         q->in_flight--;
