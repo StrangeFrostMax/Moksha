@@ -26,6 +26,7 @@
    - **Track B (`MOKSHA_ARD_CERT_FROBENIUS` / `STATELESS_GATE`):** Shared cumulative Frobenius upper-bound certificate ($\sum_{i \in D} \|W_i\|_F \|a_i\|_2 \le \epsilon_\ell$) and stateless gate screening.
    - **Track C (`MOKSHA_ARD_STATEFUL_UCB`):** 8-byte UCB directory + rank-4 `Q8_0` input sketch + deterministic `SplitMix64` squared-space Horvitz-Thompson dormant audit.
 9. **Batched Speculative Verification & Drafter Refresh v3.1 (`src/vm/`):** Single-pass $(K+1)$-token Layer-Major verification (amortizing MoE SSD loads across draft tokens) with transactional KV / `GDN` / `conv1d` / `PSR` state rollback, exact Leviathan et al. lossless stochastic rejection sampling (including `top-k` / `top-p` / `min-p` / `XTC`), native `MTP` / `NextN` decoder block + zero-weight Suffix N-Gram drafter, and non-blocking `W = 64` verified segment capture (`mlock` per-shard ephemeral DEKs, 256 MiB shard rotation, `.idx` index, `0600` **RFC 8439 ChaCha20-Poly1305 AEAD** shards + volatile crypto-shredding).
+10. **Unified Information-Proportional MoE & Dense Execution Roadmap (`docs/DENSE_STREAMING_SPEC.md` v3.1):** Extends sub-RAM `PAGED_ASYNC` to 27B–34B Dense & Hybrid models and unifies MoE/Dense acceleration via `DensePingPongStore`, `16 GB` Split-Plane `Plane-0` Residency, Zero-I/O `RAM-Spine` drafting (Dense Damped `(Q_l, P_l)` Secant Subspace + `B<=16` Compute-Bubble Token Tree; MoE `INV-2` `LogicalCache L`-Spine + `SpecFit` `B=1..6` EWMA), Two-Stage `LM_head` (`4,096`-token shortlist + $\ell_1$ `Plane-0` interval bound), Soft-Aged Session Specialization, and `.moksha.bp --dense-panels [--permute-ffn]` Super-Weight Quarantine + Spherical $k$-Means slabs.
 
 ## Build & Run Verification Gates
 
@@ -47,9 +48,9 @@ ctest --test-dir build --output-on-failure
 
 ## Architecture & Specification Documents
 
-1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture & mathematical contracts (v1.1).
-2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, regime comparisons, and empirical design guardrails.
-3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (ARD v0.2) Track A/B/C specification.
-4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (v3.1) specification.
-5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Sub-RAM Dense & Hybrid Execution (`DensePingPongStore`, Split-Plane Residency, `RAM-Spine` Secant Tree Speculation & Coalesced `.moksha.bp` Slabs).
-6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Phased engineering & verification gate roadmap.
+1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–G/S contracts.
+2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and honest physical/algorithmic guardrails.
+3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (ARD v0.2) Track A/B/C specification & v3.1 panel/sketch addendum.
+4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (v3.1, RFC 8439 ChaCha20-Poly1305 AEAD) specification.
+5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution v3.1 (`DensePingPongStore`, Split-Plane Residency, `RAM-Spine` Damped Secant & `L`-Spine Speculation, Two-Stage `LM_head` & Coalesced `.moksha.bp` Slabs).
+6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Phased engineering & verification gate roadmap (Phases 1–7).

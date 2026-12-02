@@ -37,6 +37,7 @@ CORE_SRCS := \
 	src/moe/logical_cache.cpp \
 	src/moe/predictor.cpp \
 	src/moe/physical_store.cpp \
+	src/moe/dense_pingpong_store.cpp \
 	src/moe/moe_exec.cpp \
 	src/kv/turbo_roto_kv.cpp \
 	src/kv/kv_fetch.cpp \

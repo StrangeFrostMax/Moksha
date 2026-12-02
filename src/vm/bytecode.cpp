@@ -1,4 +1,5 @@
 #include "src/vm/bytecode.h"
+#include "src/pal/pal.h"
 #include <cstdio>
 #include <cstring>
 
@@ -11,6 +12,20 @@ bool str_ends_with(const char* s, const char* suffix) noexcept {
     const size_t ls = std::strlen(s);
     const size_t lf = std::strlen(suffix);
     return (ls >= lf) && (std::memcmp(s + (ls - lf), suffix, lf) == 0);
+}
+
+bool bind_streamed_tensor_meta(const GgufReader& gguf, const ModelHParams& hp,
+                               const char* name, TensorBinding* out) noexcept {
+    const GgufTensorInfo* ti = gguf.find_tensor(name);
+    if (!ti || ti->byte_size == 0) return false;
+
+    out->ptr           = nullptr;
+    out->type          = ti->type;
+    out->cols          = static_cast<uint32_t>(ti->ne[0]);
+    out->rows          = static_cast<uint32_t>((ti->n_dims >= 2) ? ti->ne[1] : 1);
+    out->hadamard_fwd  = hp.hadamard.enabled && gguf.str_array_contains(hp.hadamard.weight_names_kv, name);
+    out->gdn_v_grouped = out->hadamard_fwd && hp.hadamard.gdn_v_grouped && str_ends_with(name, "ssm_out.weight");
+    return true;
 }
 
 bool bind_resident_tensor(const GgufReader& gguf, const ModelHParams& hp, const char* name,
@@ -62,10 +77,11 @@ const float* bind_vec_f32(const GgufReader& gguf, const ModelHParams& hp, const 
     return dst;
 }
 
-bool compile_single_layer(uint32_t l, bool force_full_attn, const GgufReader& gguf,
-                          const ModelHParams& hp, const KernelTable& kernels,
-                          bool build_ard_track_c, StaticArena& arena,
-                          LayerBindings* out_lb, char* err_buf, size_t err_cap) noexcept {
+bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ffn,
+                          const GgufReader& gguf, const ModelHParams& hp,
+                          const KernelTable& kernels, bool build_ard_track_c,
+                          StaticArena& arena, LayerBindings* out_lb,
+                          char* err_buf, size_t err_cap) noexcept {
     LayerBindings& lb = *out_lb;
     lb                = LayerBindings{};
     lb.layer_idx      = l;
@@ -269,17 +285,61 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, const GgufReader& gg
         (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_shexp_gate_inp);
     } else {
         lb.is_moe = false;
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
-            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-            return false;
-        }
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-        if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_down)) {
-            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-            return false;
+        if (stream_dense_ffn) {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+            (void)bind_streamed_tensor_meta(gguf, hp, name, &lb.w_gate);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+            if (!bind_streamed_tensor_meta(gguf, hp, name, &lb.w_up)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+            if (!bind_streamed_tensor_meta(gguf, hp, name, &lb.w_down)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+
+            if ((lb.w_up.rows % 256 == 0) && !lb.w_up.hadamard_fwd && !lb.w_down.hadamard_fwd) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                const GgufTensorInfo* tg = gguf.find_tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                const GgufTensorInfo* tu = gguf.find_tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                const GgufTensorInfo* td = gguf.find_tensor(name);
+                if (tu && td) {
+                    const size_t sg  = tg ? static_cast<size_t>(tg->byte_size) : 0u;
+                    const size_t su  = static_cast<size_t>(tu->byte_size);
+                    const size_t sd  = static_cast<size_t>(td->byte_size);
+                    const size_t tot = sg + su + sd;
+                    uint8_t* tmp = static_cast<uint8_t*>(pal::vm_alloc(tot));
+                    if (tmp) {
+                        const void* pg = nullptr;
+                        if (tg && sg > 0 && gguf.read_tensor_bytes(tg, tmp)) pg = tmp;
+                        if (gguf.read_tensor_bytes(tu, tmp + sg) &&
+                            gguf.read_tensor_bytes(td, tmp + sg + su)) {
+                            (void)build_ard_layer_meta(kernels, lb.w_gate.type, pg,
+                                                       lb.w_up.type, tmp + sg,
+                                                       lb.w_down.type, tmp + sg + su,
+                                                       hp.d_model, lb.w_up.rows,
+                                                       build_ard_track_c, arena, &lb.ard_meta);
+                        }
+                        pal::vm_free(tmp, tot);
+                    }
+                }
+            }
+        } else {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_down)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
         }
     }
 
@@ -297,7 +357,8 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, const GgufReader& gg
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const KernelTable& kernels, bool build_ard_track_c,
                             StaticArena& arena, ModelBindings* out_bindings,
-                            char* err_buf, size_t err_cap) noexcept {
+                            char* err_buf, size_t err_cap,
+                            const bool* stream_dense_ffn) noexcept {
     if (!out_bindings) return false;
     *out_bindings = ModelBindings{};
 
@@ -342,8 +403,9 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
 
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         LayerBindings& lb = out_bindings->layers[l];
-        if (!compile_single_layer(l, /*force_full_attn=*/false, gguf, hp, kernels, build_ard_track_c,
-                                  arena, &lb, err_buf, err_cap)) {
+        const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
+        if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
+                                  build_ard_track_c, arena, &lb, err_buf, err_cap)) {
             return false;
         }
 
@@ -372,8 +434,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         nx.hnorm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
 
         if (has_eh && nx.enorm_f32 && nx.hnorm_f32 &&
-            compile_single_layer(il, /*force_full_attn=*/true, gguf, hp, kernels, false,
-                                 arena, &nx.block, nullptr, 0)) {
+            compile_single_layer(il, /*force_full_attn=*/true, /*stream_dense_ffn=*/false,
+                                 gguf, hp, kernels, false, arena, &nx.block, nullptr, 0)) {
             std::snprintf(name, sizeof(name), "blk.%u.nextn.embed_tokens.weight", il);
             if (!bind_resident_tensor(gguf, hp, name, arena, &nx.embed_tokens)) {
                 nx.embed_tokens       = out_bindings->tok_embd;

@@ -30,10 +30,11 @@ typedef enum moksha_status {
 } moksha_status_t;
 
 typedef enum moksha_kv_mode {
-    MOKSHA_KV_FP16   = 0,  // Exact FP16 KV cache
+    MOKSHA_KV_FP16   = 0,  // Exact FP16 KV cache (1.00x)
     MOKSHA_KV_ROTO4  = 1,  // FWHT + per-32 RMS sigma + 4-bit Gaussian Lloyd-Max (3.56x)
     MOKSHA_KV_ROTO3  = 2,  // FWHT + per-32 RMS sigma + 3-bit Gaussian Lloyd-Max (4.57x)
-    MOKSHA_KV_TURBO3 = 3   // FWHT + per-head sigma + 3-bit Lloyd-Max + 1-bit QJL (5.12x)
+    MOKSHA_KV_TURBO3 = 3,  // FWHT + per-head sigma + 3-bit Lloyd-Max + 1-bit QJL (4.74x-5.12x)
+    MOKSHA_KV_TURBO4 = 4   // FWHT + per-head fp16 sigma + 4-bit 16-level Lloyd-Max (3.88x-3.94x)
 } moksha_kv_mode_t;
 
 typedef enum moksha_io_regime {

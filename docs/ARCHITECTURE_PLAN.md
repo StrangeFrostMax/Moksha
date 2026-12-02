@@ -252,6 +252,20 @@ On both Intel 135H/235U (Arc Xe-LPG / Xe-LPG+) and Android phones (Adreno / Mali
 
 ---
 
+### 4.6 Layer 5 — Unified Information-Proportional MoE & Dense Execution (`docs/DENSE_STREAMING_SPEC.md` v3.1)
+
+To run **27B–34B Dense & Hybrid (`GDN`/Attention) models** inside `<12–16 GB` RAM without `0.25 tok/s` batch-1 NVMe thrashing — while eliminating speculative expert-union blowups and `200K`-vocab `LM_head` bandwidth bottlenecks on **MoE** models — Moksha unifies Dense `256`-neuron panels and MoE experts under five mechanisms (see [`docs/DENSE_STREAMING_SPEC.md`](DENSE_STREAMING_SPEC.md)):
+
+1. **`DensePingPongStore` + Split-Plane `Plane-0` Residency:** Double-buffered `4096B` `O_DIRECT` / `io_uring` / `IoRing` engine supporting unaligned 32B GGUF envelopes, mixed-quant `GgmlType types[3]` (`Q4_K_M` safe), hybrid-safe stream ordinals, Cross-Step Keep-Busy prefetching, and **Split-Plane Residency** (pinning `80 B` `Plane-0` MSBs for *all* 64 layers in `~6.2 GB` on 16 GB laptops so verification only streams `64 B` `Plane-1` LSBs).
+2. **Unified Zero-I/O `RAM-Spine` Drafter (`INV-1`/`INV-2` Exact):**
+   - **Dense / Hybrid:** Drafts in pure RAM using Split-Plane `Plane-0` (`4·msb + 1.5` folded into `block_q8_K::bsums`) on 16 GB laptops, or Block-Influence Anchor FFNs (`{0..2}`, strided interior, `{L-4..L-1}`, `Panel-0`) + a **Tikhonov-Damped Online Secant Subspace `(Q_l, P_l)` (`r=16`, Good-Broyden collinear guard + Pythagorean norm rescaling)** calibrated live from prefill and verified sweeps on 8–12 GB phones.
+   - **Paged MoE:** Masks draft routing strictly to **`LogicalCache L`'s deterministic resident set** + Shared Expert (`PhysicalStore P` never inspected $\implies$ `0-byte` `Gate B` parity preserved at all $T \ge 0$ with `0` draft SSD reads).
+3. **Scaling-Law-Bifurcated Verification (`Dense B<=16 Tree` vs `MoE SpecFit B=1..6`):** Exploits constant-I/O scaling on Dense (`Bytes_NVMe(16) == Bytes_NVMe(1)`) via a width-2 / `16`-node token tree (`uint16_t tree_anc_mask[16]`), while governing Paged MoE batch depth via an online `SpecFit` `cold_dma_bytes / accepted_tokens` EWMA controller.
+4. **Two-Stage `LM_head` & Soft-Aged Session Specialization:** Cuts draft `LM_head` DRAM traffic `40×` via a deterministic `4,096`-token shortlist $S_t$ ($q(v)=0$ outside $S_t$, 100% Leviathan-lossless), pairs L1-tiled batched `LM_head` verification with exact elementwise $\ell_1$ `Plane-0` interval pruning, and seeds `PhysicalStore P` LFU counters (`>> 1` per 32 steps) from prefill hit histograms.
+5. **Coalesced `.moksha.bp` Slabs + Super-Weight Quarantine (`moksha-pack --dense-panels [--permute-ffn]`):** Segregates `[All P0]` / `[All P1]` extents, isolates top-256 coupled-norm super-weights into pinned **Panel 0**, clusters SwiGLU neurons via round-robin balanced spherical $k$-means, and screens panels via Two-Stage Cross-Layer (`l-1 -> l`) FWHT-256 sketches.
+
+---
+
 ## 5. Verification Gates & Non-Negotiable Determinism Contract
 
 Following `FRESH_LLM_ENGINE_GAPS.md` and `ENGINE_MASTER_SPEC.md` §19.4 (`D1–D11`), no optimization ships without passing its pre-registered gate:
@@ -261,7 +275,9 @@ Following `FRESH_LLM_ENGINE_GAPS.md` and `ENGINE_MASTER_SPEC.md` §19.4 (`D1–D
 | **Gate F0 (Device Contract)** | Enforce minimum hardware floor & self-describing telemetry | Refuse `<2 GB` free address space cleanly; emit `device_class`, ISA flags, RAM budget, `(n_logical, beta, slot_frac)` in every run JSON. |
 | **Gate 0 (Tokenizer Parity)** | Exact BPE / SentencePiece / Byte-fallback parity | **100% bit-exact token ID match** against `llama.cpp` across multilingual, code, LaTeX, special-token, and edge-case UTF-8 corpus (`2610.21679`). |
 | **Gate M0 (Roofline & I/O Bound)** | Hardware ceiling measurement before predictors (`D5`) | Measure raw NVMe/UFS QD1 & QD8 bandwidth, DRAM triad bandwidth, and compute `MoE-Lens` (`2504.09345`) theoretical max tok/s for the model+device. |
-| **Gate A (Oracle Numerics)** | Resident forward accuracy (`beta = 0`) | F32 CPU reference & quantized kernels within pre-declared max-abs logit tolerance vs reference; greedy longest-common-prefix match across fixed prompt suite. |
+| **Gate A (Oracle Numerics)** | Resident forward accuracy (`beta = 0`) | All 22 quantized formats (`F32`..`Q6_K`, `TQ1_0`/`TQ2_0`, PrismML Bonsai `Q1_0`..`PTQ1_0`) match `fp64` reference oracle (`cos >= 0.999999`). |
 | **Gate B (Determinism Contract)** | **Paged vs Resident on same backend** | **ZERO byte difference (`memcmp == 0`) on `route.bin` and `logits.bin`** across 100%, 50%, and 25% `P`-arena residency and 1 vs $N$ I/O threads (`EXPERT_CACHE_V0_1.md` §9). |
-| **Gate C (End-to-End Paged)** | Constrained-budget MoE generation (`beta = 0`) | Greedy prefix parity vs `llama.cpp` under `<16 GB` laptop and `<12 GB` phone memory caps, reporting `(logical_agree, physical_hit, bytes_per_token, stall_ms)` separately (`D1`). |
-| **Gate S (Quant & Routing Safety)** | Safety stability under low-bit / biased routing | Measure RTSI refusal template stability (`2606.10154`) and task-interface protection (`SafeStart` `2611.06147`) whenever `beta > 0` or sub-4-bit quant is active. |
+| **Gate C–E (Modern MoEs, UMA & PrismML)** | Architecture, SPIR-V UMA, Bitplane, `KVFetch` & Bonsai parity | Qwen 3.5/3.8 GDN, DeepSeek V4 MLA/`NextN`, FLINT, Llama-4, Kimi-K2, GLM-5, SPIR-V 1.3 UMA, `.moksha.bp` P0/P1, POPCNT `KVFetch`, and Hadamard v2 exactness. |
+| **Gate F (Security & Sanitizer Hardening)** | Adversarial GGUF/sidecar bounds, RFC 8439 AEAD & `>64`-panel ARD | Truncated/tampered GGUF & `.moksha.bp` rejection, ChaCha20-Poly1305 AEAD + crypto-shredding, `320`-panel `ArdPanelMask`, odd-dim `RotoKV`, and `0` ASan/UBSan errors. |
+| **Gate G (Unified Dense & `RAM-Spine` Streaming)** | Sub-RAM Dense/Hybrid `PAGED_ASYNC`, Split-Plane & `L`-Spine parity | **0-byte logit diff** on mixed-quant `Q4_K_M` Dense/Hybrid `PAGED_ASYNC`, `.moksha.bp` coalesced slabs, Damped `(Q_l, P_l)` `B=16` tree verify, and MoE `L`-Spine at $T \ge 0$. |
+| **Gate S (Quant & Routing Safety)** | Safety stability under low-bit / biased / adaptive routing | Measure RTSI refusal template stability (`2606.10154`) and task-interface protection (`SafeStart` `2611.06147`) whenever `beta > 0`, `ARD Track B/C`, or `ADAPTIVE_SKIP` is active. |

@@ -1,0 +1,144 @@
+#ifndef MOKSHA_MOE_DENSE_PINGPONG_STORE_H
+#define MOKSHA_MOE_DENSE_PINGPONG_STORE_H
+
+#include "include/moksha.h"
+#include "src/core/arena.h"
+#include "src/gguf/arch_registry.h"
+#include "src/gguf/gguf_reader.h"
+#include "src/pal/pal.h"
+
+namespace moksha {
+
+// ============================================================================
+// DensePingPongStore — Regime B (PAGED_ASYNC) Streaming Engine for Dense FFNs
+//   - Pins k_pin Dense FFN layers in StaticArena (Prefix + Strided Anchors) so
+//     RAM-Spine speculative drafting runs at 0 cold SSD bytes!
+//   - Streams all remaining (n_dense - k_pin) Dense FFN layers asynchronously
+//     through a 2-slot 4096B-aligned Ping-Pong DMA arena via pal::AsyncIoQueue
+//     (Linux io_uring / Win32 IoRing / pread pool), handling arbitrary 32B/4096B
+//     GGUF tensor offsets via 4096B-aligned envelope reads + exact lead_pad!
+//   - Overlaps layer N+1 FFN DMA with layer N FFN compute + layer N+1 Attention,
+//     plus Cross-Step Keep-Busy prefetch across LM_head + sampling + drafting!
+// ============================================================================
+class DensePingPongStore {
+public:
+    static constexpr uint32_t kMaxLayers = 256;
+
+    struct Plan {
+        bool     active                = false;
+        uint32_t n_dense_layers        = 0;
+        uint32_t n_pinned              = 0;
+        uint32_t n_streamed            = 0;
+        size_t   total_dense_ffn_bytes = 0;
+        size_t   pinned_ffn_bytes      = 0;
+        size_t   streamed_ffn_bytes    = 0;
+        size_t   slot_stride_bytes     = 0; // Per Ping-Pong slot (x2 total in arena)
+        bool     is_dense_ffn[kMaxLayers]{};
+        bool     is_pinned[kMaxLayers]{};
+    };
+
+    static Plan compute_plan(const GgufReader& gguf, const ModelHParams& hp,
+                             moksha_io_regime_t regime, float slot_fraction,
+                             uint64_t ram_budget_bytes, size_t non_dense_fixed_bytes) noexcept;
+
+    DensePingPongStore() noexcept = default;
+    ~DensePingPongStore() noexcept { shutdown(); }
+
+    DensePingPongStore(const DensePingPongStore&) = delete;
+    DensePingPongStore& operator=(const DensePingPongStore&) = delete;
+
+    bool init(const GgufReader& gguf, const ModelHParams& hp, const Plan& plan,
+              uint32_t io_threads, StaticArena& arena) noexcept;
+    void shutdown() noexcept;
+
+    bool     enabled() const noexcept { return active_; }
+    uint32_t total_dense_layers() const noexcept { return n_dense_layers_; }
+    uint32_t pinned_count() const noexcept { return n_pinned_; }
+    uint32_t streamed_count() const noexcept { return n_streamed_; }
+    size_t   pingpong_arena_bytes() const noexcept { return active_ ? (2 * slot_stride_) : 0; }
+
+    bool is_dense_layer(uint32_t layer) const noexcept {
+        return (layer < n_layers_) && is_dense_[layer];
+    }
+    bool is_pinned(uint32_t layer) const noexcept {
+        return (layer < n_layers_) && is_pinned_[layer];
+    }
+    bool is_streamed(uint32_t layer) const noexcept {
+        return active_ && (layer < n_layers_) && (layer_to_ord_[layer] >= 0);
+    }
+
+    bool consume_io_error() noexcept {
+        if (io_q_ && pal::io_queue_consume_error(io_q_)) {
+            io_error_ = true;
+        }
+        const bool e = io_error_;
+        io_error_    = false;
+        return e;
+    }
+
+    // Ensure streamed layer `layer` is in flight upon entering its Attention/GDN block
+    void on_enter_layer_attn(uint32_t layer) noexcept;
+
+    // Cross-Step Keep-Busy: stage stream_schedule_[0] across LM_head + sampling + drafting!
+    void prefetch_first_streamed_layer() noexcept;
+
+    // Wait for `layer`'s Ping-Pong slot (if not already READY), expose exact tensor pointers,
+    // and immediately dispatch async DMA for the next unpinned layer into the opposite slot!
+    bool acquire_layer(uint32_t layer, const void** out_gate, const void** out_up,
+                       const void** out_down, uint64_t* io_hits, uint64_t* io_misses,
+                       uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
+
+    void release_layer(uint32_t layer) noexcept;
+
+    uint64_t trim_memory() noexcept;
+
+private:
+    struct CompExtent {
+        bool     present      = false;
+        uint64_t aligned_off  = 0;
+        size_t   aligned_len  = 0;
+        size_t   raw_bytes    = 0;
+        size_t   slot_dst_off = 0;
+        uint32_t lead_pad     = 0;
+    };
+
+    struct LayerDmaDesc {
+        CompExtent comp[3]{}; // 0: gate (optional), 1: up, 2: down
+        size_t     raw_total_bytes = 0;
+    };
+
+    struct PingPongSlot {
+        uint8_t* base           = nullptr;
+        int32_t  loaded_ord     = -1;
+        uint32_t pending_reqs   = 0;
+        bool     ready          = false;
+        bool     leased         = false;
+        bool     was_prefetched = false;
+        uint32_t epoch          = 0;
+    };
+
+    void drain_completions(bool wait_at_least_one) noexcept;
+    void dispatch_ord(uint32_t ord, bool is_prefetch) noexcept;
+
+    bool               active_         = false;
+    bool               io_error_       = false;
+    uint32_t           n_layers_       = 0;
+    uint32_t           n_dense_layers_ = 0;
+    uint32_t           n_pinned_       = 0;
+    uint32_t           n_streamed_     = 0;
+    size_t             slot_stride_    = 0;
+    uint32_t           epoch_counter_  = 1;
+
+    pal::AsyncIoQueue* io_q_           = nullptr;
+    PingPongSlot       slots_[2]{};
+
+    bool               is_dense_[kMaxLayers]{};
+    bool               is_pinned_[kMaxLayers]{};
+    int32_t            layer_to_ord_[kMaxLayers]{};
+    uint32_t           stream_schedule_[kMaxLayers]{};
+    LayerDmaDesc*      descs_          = nullptr;
+};
+
+} // namespace moksha
+
+#endif // MOKSHA_MOE_DENSE_PINGPONG_STORE_H
