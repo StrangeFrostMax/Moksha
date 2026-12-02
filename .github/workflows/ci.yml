@@ -25,11 +25,33 @@ jobs:
           echo "Detected AVX-512 / AMX instructions: ${ZMM_CNT}"
           test "${ZMM_CNT}" -eq 0
 
-      - name: Run Gate 0, Gate A, Gate B, Gate C, Gate D, Gate E, Gate F, Gate G & KV MRR Suites
+      - name: Run Gate 0, A, B, C, D, E, F, G, H, I & KV MRR Suites
         run: make check
 
       - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Gate Suite
         run: make check-asan
+
+      - name: OpenAI-Compatible Server End-to-End Smoke Test
+        run: |
+          # Start the server on an ephemeral port, then drive it over HTTP like a real client.
+          ./build/bin/moksha-serve --model /tmp/moksha_ci.gguf --help >/dev/null
+          ./build/bin/moksha-bench --emit-synthetic /tmp/moksha_ci.gguf
+          ./build/bin/moksha-serve --model /tmp/moksha_ci.gguf --host 127.0.0.1 --port 18080 \
+            --api-key sk-ci --max-tokens-cap 8 & SERVER_PID=$!
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:18080/health >/dev/null; then break; fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:18080/health
+          curl -sf -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/v1/models | grep -qx 401
+          curl -sf http://127.0.0.1:18080/v1/models -H 'Authorization: Bearer sk-ci' | grep -q '"object":"list"'
+          curl -sf http://127.0.0.1:18080/v1/chat/completions \
+            -H 'Authorization: Bearer sk-ci' -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}' | grep -q '"chat.completion"'
+          curl -sfN http://127.0.0.1:18080/v1/chat/completions \
+            -H 'Authorization: Bearer sk-ci' -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":true}' | grep -q 'data: \[DONE\]'
+          kill $SERVER_PID; wait $SERVER_PID 2>/dev/null || true
 
       - name: Run Roofline & Dual-Regime MoE Benchmark Smoke Test
         run: ./build/bin/moksha-bench --synthetic --pp 16 --tg 16
@@ -132,5 +154,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-android -j$(nproc)
+          # Surface clang diagnostics as workflow annotations so a failure is
+          # diagnosable from the checks API, not only from the raw job log.
+          cmake --build build-android -j$(nproc) 2>&1 | tee /tmp/android-build.log
+          rc=${PIPESTATUS[0]}
+          grep -E 'error:|error \[' /tmp/android-build.log | head -20 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          test "$rc" -eq 0
           file build-android/bin/moksha | grep -E "ARM aarch64"

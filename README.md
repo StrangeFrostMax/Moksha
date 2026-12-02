@@ -1,8 +1,29 @@
-# Moksha (`v1.4.0`)
+# Moksha (`v1.5.0`)
 
 **Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, **zero post-init heap allocations**, and **strictly zero `AVX-512` / `AMX` instructions**.
 
 ### 📖 New here? Read the **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
+
+**`v1.5.0` — OpenAI-compatible remote LLM server.** `moksha-serve` turns any GGUF checkpoint into
+an OpenAI API endpoint that any SDK, LangChain, or editor plugin can use unmodified:
+
+```bash
+./build/bin/moksha-serve --model qwen3-8b-q4km.gguf --host 0.0.0.0 --port 8080 --api-key sk-local
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://your-host:8080/v1", api_key="sk-local")
+print(client.chat.completions.create(model="qwen3-8b-q4km",
+      messages=[{"role": "user", "content": "Hi"}]).choices[0].message.content)
+```
+
+`GET /health` · `GET /v1/models` · `POST /v1/completions` · `POST /v1/chat/completions` — with SSE
+streaming (`data: [DONE]`), bearer auth, CORS, OpenAI-shaped errors, and **language-native chat
+templating** (ChatML / Llama-3 / Llama-2 / Gemma / Phi-3) so chat completions actually work.
+Still **zero dependencies**: hand-written HTTP/1.1, a hand-written RFC 8259 JSON parser, no TLS
+library, no Python. Plain HTTP by design — terminate TLS in front (recipes included).
+Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 **`v1.4.0` additions (all implemented, gated, and documented):**
 
@@ -67,7 +88,7 @@
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`10/10` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`11/11` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -81,6 +102,7 @@
 | **Gate F** | `test_gateF_hardening` | GGUF header/extent hardening, weight-sensitive `quant_hash`, RFC 8439 ChaCha20-Poly1305 AEAD tamper refusal, odd-dim (`d=80`) KV safety, 80-panel ARD UCB certificate | **PASS** |
 | **Gate G** | `test_gateG_dense_streaming` | 8L Dense Ping-Pong `0-ULP` parity, Dense `.moksha.bp` `0-ULP` full + unbiased `+1.5` Plane-0 (`55.6%` I/O) + tamper refusal, `RAM-Spine` **`INV-2` (`0 B` cold read)**, SWA (`win=8`) + GDN wrap rollback, `BF16` GEMM & 256-panel mask | **PASS** |
 | **Gate H** | `test_gateH_elastic_context` | KV bytes linear in context to `1M` tokens (`8K→1M` within `0.8%` of `128x`), context-independent GDN/SWA KV, `plan_arena` == live arena within one `4 KiB` page, `moksha_suggest_ctx` monotone in RAM, `--kv-top-m` clamp at `1024`, **Looped Transformer** (`x1` vs `x3` at identical arena) + missing loop-scale tensor refusal, **live `1,048,576`-token context** open + KV allocation + 4 K-token prefill | **PASS** |
+| **Gate I** | `test_gateI_openai_server` | Hand-written RFC 8259 JSON parser (escapes, surrogate pairs, 7 malformed bodies, depth bombs), five chat templates, real-socket HTTP parsing, every OpenAI route + status code, SSE chunk framing with JSON-valid payloads and `[DONE]`, **KV isolation across sequential requests** | **PASS** |
 
 - **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
 
@@ -233,7 +255,28 @@ whole history) gives `125 tok/s` / `63 tok/s` — a `6.6x`/`7.5x` penalty. Use `
 ~8 K tokens. Quality beyond a checkpoint's training window is a model property, not an
 engine cap — the guide says so explicitly.
 
-### 6. Looped Transformer Mode (`--loop`)
+### 6. Serve It as an OpenAI API (`moksha-serve`)
+
+```bash
+# Any OpenAI SDK / LangChain / editor plugin can now talk to this
+./build/bin/moksha-serve --model model.gguf --host 0.0.0.0 --port 8080 --api-key sk-local
+
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-local" -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+`GET /health` (no auth) · `GET /v1/models` · `GET /v1/models/{id}` · `POST /v1/completions` ·
+`POST /v1/chat/completions`. Real SSE streaming, bearer auth, CORS, OpenAI-shaped errors, and
+per-family chat templating (ChatML / Llama-3 / Llama-2 / Gemma / Phi-3). `POST /v1/embeddings`
+returns an honest `501` — the engine has no embedding head.
+
+Zero new dependencies: hand-written HTTP/1.1 + RFC 8259 JSON, no TLS library, no Python. The
+server is plain HTTP, so terminate TLS in front (Caddy/nginx recipes and the full endpoint
+reference are in [`docs/SERVER.md`](docs/SERVER.md)). Every engine flag works under it —
+`--ram-gb`, `--kv-top-m`, `--sidecar`, `--loop`, 1M-token contexts.
+
+### 7. Looped Transformer Mode (`--loop`)
 
 Re-execute the same block stack `N` times per token — deeper effective depth with **identical RAM
 and identical disk footprint**:
@@ -256,10 +299,11 @@ effective passes per token.
 
 ## Architecture & Specification Documents
 
-0. **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** — **Start here.** Build, pack, run, every file extension, every CLI/ABI option, ultra-long context (800K–1M), elastic RAM, looped transformer, telemetry, troubleshooting.
-1. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–H contracts.
-2. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
-3. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
-4. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
-5. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
-6. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
+1. **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** — **Start here.** Build, pack, run, every file extension, every CLI/ABI option, ultra-long context (800K–1M), elastic RAM, looped transformer, telemetry, troubleshooting.
+2. **[`docs/SERVER.md`](docs/SERVER.md)** — OpenAI-compatible server: endpoint matrix, request fields, chat templating, SDK/curl examples, TLS-proxy recipes, concurrency model, and the not-implemented matrix.
+3. **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete system architecture, Layer 1–5 design & Gate F0–I contracts.
+4. **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Roofline bandwidth math, MoE & 27B Dense regime comparisons, and physical/algorithmic guardrails.
+5. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
+6. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
+7. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
+8. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.

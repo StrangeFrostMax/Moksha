@@ -1,4 +1,4 @@
-# Moksha User Guide (`v1.4.0`)
+# Moksha User Guide (`v1.5.0`)
 
 Everything you need to **build**, **pack**, **run**, **scale**, and **embed** Moksha — a clean-sheet
 Orthodox C++20 GGUF inference engine for disk-streamed MoE, Dense, and Hybrid (Gated DeltaNet /
@@ -8,6 +8,8 @@ MLA / SWA) LLMs.
 > [4. File formats](#4-file-formats-and-extensions) tells you what every extension means.
 > [7. Ultra-long context](#7-ultra-long-context-800k1m-tokens) is the 800K–1M-context playbook.
 > [11. CLI reference](#11-cli-reference) is the complete flag list.
+> [23. OpenAI-compatible server](#23-openai-compatible-server-moksha-serve) turns any checkpoint
+> into a remote LLM endpoint (full reference in [`docs/SERVER.md`](SERVER.md)).
 
 ---
 
@@ -35,6 +37,7 @@ MLA / SWA) LLMs.
 20. [Troubleshooting](#20-troubleshooting)
 21. [Known limits and honest caveats](#21-known-limits-and-honest-caveats)
 22. [Research backlog mapped to Moksha subsystems](#22-research-backlog-mapped-to-moksha-subsystems)
+23. [OpenAI-compatible server (`moksha-serve`)](#23-openai-compatible-server-moksha-serve)
 
 ---
 
@@ -68,6 +71,7 @@ Three binaries are produced in `build/bin/`:
 | `moksha` | Run a model: prompt in, tokens out, memory plan, telemetry. |
 | `moksha-pack` | Convert a GGUF into a `.moksha.bp` sidecar (coalesced or 2-plane bitplane). |
 | `moksha-bench` | Roofline probe, synthetic/sidecar scorecards, and production memory projections. |
+| `moksha-serve` | OpenAI-compatible HTTP server (§23). Linux/Android only. |
 
 ---
 
@@ -888,8 +892,11 @@ Diagnostic one-liner:
 * **Looped mode is a runtime depth recurrence.** Weights trained without loop scales still run,
   but coherence follows the checkpoint's own training, not the flag.
 * **Paged MoE caps speculative draft length at 3** to avoid re-reads.
-* **No OpenAI-compatible HTTP server is shipped.** The ABI is an in-process C library; see
-  [§22](#22-research-backlog-mapped-to-moksha-subsystems) for the planned endpoint.
+* **The OpenAI-compatible server is a separate binary** (`moksha-serve`, §23) and is **Linux/Android
+  only** — it links POSIX sockets. Windows users should embed `libmoksha.a` (§18) or run the server
+  in WSL/container. It is also **plain HTTP**: terminate TLS in front for public exposure.
+* **`moksha-serve` is single-request-at-a-time.** One KV cache means concurrent clients are
+  serialized (correct, not parallel). Scale by running several instances behind a proxy.
 * **No tokenizer/model downloader.** Bring your own GGUF.
 
 ---
@@ -919,18 +926,120 @@ gated, and benchmarked. Nothing below is claimed as a feature.
 | **Scaling laws for LLM memory sparsity** | Docs/roadmap | Analysis-only. |
 | **Looped Transformer (loop scaling/specialization)** | `src/vm/bytecode.*`, `src/vm/engine.*` | **Implemented** — `--loop`, `--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last`, verified by `Gate H7`. |
 
-### 22.1 Where an OpenAI-compatible endpoint would go
+### 22.1 OpenAI-compatible endpoint — shipped in `v1.5.0`
 
-There is no HTTP server in the repository today. The clean seam is the existing C ABI plus
-`--prompt-file`, which is why this guide documents it as a **planned** component:
+The endpoint is no longer planned; it exists. See **[`docs/SERVER.md`](SERVER.md)** for the full
+reference and §23 below for the short version.
 
-* A `tools/moksha_serve.cpp` target linking `libmoksha.a`, mapping
-  `POST /v1/completions` and `POST /v1/chat/completions` onto `moksha_prefill` +
-  `moksha_decode_speculative` + `moksha_detokenize_one`, with `GET /v1/models` reading
-  `--plan` output.
-* Streaming via `data: {...}\n\n` SSE chunks fed by the same token loop the CLI uses.
-* Zero new dependencies: a small hand-written HTTP/1.1 parser would keep the
-  zero-third-party-runtime rule intact.
+---
 
-Until that exists, the supported integration surface is **embedding `libmoksha.a`** (§18) or
-scripting the CLI with `--prompt-file` / `--telemetry`.
+---
+
+## 23. OpenAI-compatible server (`moksha-serve`)
+
+A fourth binary turns any checkpoint into an **OpenAI-compatible remote LLM server**. Any OpenAI
+SDK — Python, Node, Go, Rust — plus LangChain, LlamaIndex, Continue, Cline, and Roo can talk to it
+unmodified.
+
+```bash
+./build/bin/moksha-serve --model qwen3-8b-q4km.gguf --host 0.0.0.0 --port 8080 --api-key sk-local
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://your-host:8080/v1", api_key="sk-local")
+print(client.chat.completions.create(
+    model="qwen3-8b-q4km",
+    messages=[{"role": "user", "content": "Explain Hadamard KV caches."}],
+    max_tokens=256,
+).choices[0].message.content)
+```
+
+### 23.1 Endpoints
+
+| Method | Path | Result |
+| :--- | :--- | :--- |
+| `GET` | `/health`, `/healthz` | `200` — liveness, **no auth** |
+| `GET` | `/v1/models` | `200` — model list with `context_length` |
+| `GET` | `/v1/models/{id}` | `200` / `404` |
+| `POST` | `/v1/completions` | `200` — legacy completion, SSE + `n>1` |
+| `POST` | `/v1/chat/completions` | `200` — chat, template-rendered per family |
+| `POST` | `/v1/embeddings` | `501` — no embedding head exists |
+| `POST` | `/v1/responses` | `501` — not implemented |
+| `OPTIONS` | any | `204` — CORS preflight |
+
+`501` is deliberate. The engine produces next-token logits and has no trained embedding head, so a
+fake `200` would be a lie no client could detect. `logprobs` is emitted as `null` for the same
+reason — a truthful gap beats plausible garbage.
+
+### 23.2 Key flags
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--host <addr>` | `127.0.0.1` | `0.0.0.0` exposes all interfaces |
+| `--port <N>` | `8080` | `0` = ephemeral (printed on startup) |
+| `--api-key <key>` | *none* | Require `Authorization: Bearer <key>` |
+| `--model-id <id>` | GGUF basename | The id clients must send in `model` |
+| `--system <text>` | *none* | Force a system prompt on every chat request |
+| `--max-tokens-cap <N>` | `16384` | Per-request output ceiling |
+| `--default-max-tokens <N>` | `256` | Used when the request omits `max_tokens` |
+
+Every engine flag from §11 works here unchanged: `--ctx`, `--ram-gb`, `--kv`, `--kv-top-m`,
+`--regime`, `--slot-frac`, `--sidecar`, `--loop*`, and the rest. **A streamed, 1M-context, looped
+model is servable over HTTP with no extra machinery.**
+
+### 23.3 Chat templating
+
+Chat requests are rendered with the checkpoint's own convention — ChatML (Qwen, DeepSeek, Kimi,
+GLM, MiniMax, Step, …), Llama-3 `<|start_header_id|>`, Llama-2 `[INST]`, Gemma
+`<start_of_turn>`, or Phi-3 `<|user|>` — selected from `general.architecture`, overridable with the
+`chat_template` request field. Every style ends on the assistant prefix so the model continues as
+the assistant. `--system` overrides whatever system message the client sent.
+
+This is conventions, not Jinja. A model with a bespoke template needs `chat_template` or literal
+framing in the prompt; the engine does not ship a template interpreter (attack surface for no gain
+in a zero-dependency binary).
+
+### 23.4 Exposing it remotely
+
+The server speaks **plain HTTP and links no TLS stack**. Put a terminator in front:
+
+```caddyfile
+# Caddy — automatic TLS + unbuffered SSE
+llm.example.com {
+    reverse_proxy 127.0.0.1:8080 { flush_interval -1 }
+}
+```
+
+```nginx
+# nginx equivalent
+location /v1/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;          # without this, SSE arrives all at once at the end
+    proxy_read_timeout 3600s;
+}
+```
+
+For a one-off remote session, `ssh -L 8080:127.0.0.1:8080 user@host` is enough and needs no proxy
+configuration.
+
+### 23.5 Concurrency
+
+The engine owns **one** KV cache in a frozen `StaticArena`, so the accept loop is single-threaded:
+one request runs to completion, then the KV cache resets. Concurrent clients are **serialized, not
+interleaved** — correct, never corrupting each other's cache, but not parallel. On a single-machine
+server that is the right trade (two generations at half speed is not faster in aggregate). Scale
+horizontally by running one `moksha-serve` per port and load-balancing in front.
+
+### 23.6 Verified
+
+`Gate I` (`tests/test_gateI_openai_server.cpp`) covers the JSON parser and writer, five chat
+templates, real-socket request parsing, every route and status code, SSE frame validity, and KV
+isolation across sequential requests. Locally, the unmodified `openai` Python SDK 3.x drives
+`models.list()`, `completions.create()`, `chat.completions.create()`, both streaming variants,
+`n=2`, `stop`, and the 400/401/404 paths successfully.
+
+Full reference, client examples (curl / Python / Node / editors), proxy recipes, and the
+not-implemented matrix: **[`docs/SERVER.md`](SERVER.md)**.

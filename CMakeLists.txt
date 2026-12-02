@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(moksha VERSION 1.4.0 LANGUAGES CXX)
+project(moksha VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,6 +86,16 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
     endif()
 endif()
 
+# OpenAI-compatible HTTP server (POSIX sockets; skipped on Windows).
+if(NOT WIN32)
+    list(APPEND MOKSHA_SRCS
+        src/server/json.cpp
+        src/server/http.cpp
+        src/server/chat_template.cpp
+        src/server/openai_server.cpp
+    )
+endif()
+
 add_library(moksha_lib STATIC ${MOKSHA_SRCS})
 target_include_directories(moksha_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(MSVC)
@@ -122,6 +132,12 @@ else()
     target_compile_options(moksha-pack PRIVATE -fno-exceptions -fno-rtti)
 endif()
 
+if(NOT WIN32)
+    add_executable(moksha-serve tools/moksha_serve.cpp)
+    target_link_libraries(moksha-serve PRIVATE moksha_lib)
+    target_compile_options(moksha-serve PRIVATE -fno-exceptions -fno-rtti)
+endif()
+
 enable_testing()
 foreach(t
     test_gate0_tokenizer
@@ -134,6 +150,7 @@ foreach(t
     test_gateF_hardening
     test_gateG_dense_streaming
     test_gateH_elastic_context
+    test_gateI_openai_server
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
