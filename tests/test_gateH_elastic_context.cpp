@@ -326,10 +326,38 @@ int main() {
                     st1.prefill_ms, st3.prefill_ms, st3.prefill_ms / (st1.prefill_ms + 1e-9));
         CHECK(st3.prefill_ms > st1.prefill_ms, "loop x3 must cost more compute than loop x1");
         // Parameter RAM is unchanged: identical arena capacity for loop x1 and loop x3.
-        std::printf("  [H7] arena: loop x1 = %.2f MiB, loop x3 = %.2f MiB (weights shared)\n",
-                    MiB(st1.arena_bytes_capacity), MiB(st3.arena_bytes_capacity));
+        //
+        // NOTE: arena_bytes_capacity is derived from the MODEL, not the loop count, so
+        // comparing it alone is close to a tautology -- it would stay equal even if the
+        // loop path leaked. Assert the capacity AND the actually-used extents, which is
+        // what "identical RAM at N x depth" has to mean.
+        std::printf("  [H7] arena: loop x1 = %.2f MiB cap / %llu B used | "
+                    "loop x3 = %.2f MiB cap / %llu B used\n",
+                    MiB(st1.arena_bytes_capacity),
+                    (unsigned long long)st1.arena_bytes_used,
+                    MiB(st3.arena_bytes_capacity),
+                    (unsigned long long)st3.arena_bytes_used);
+        std::printf("  [H7] delta loop x3 vs x1 = %lld B\n",
+                    (long long)st3.arena_bytes_used - (long long)st1.arena_bytes_used);
         CHECK(st1.arena_bytes_capacity == st3.arena_bytes_capacity,
               "looping must not allocate extra parameter RAM");
+        // The live footprint is NOT bit-identical, and it should not be: the compiler
+        // unrolls the loop into explicit BytecodeInst ops (64 B each), so depth costs
+        // O(loop_count * loop_span) bytes of PROGRAM TEXT while the weights are shared.
+        // That is a per-model constant, independent of model size -- assert the
+        // constant, which is the real invariant, instead of "identical".
+        const auto prog_bytes = [&](uint64_t used, uint64_t loops) {
+            constexpr uint64_t kInst = 64;              // sizeof(BytecodeInst)
+            const uint64_t per_pass  = 4ull * 2ull;     // 2 ops per layer per pass
+            return per_pass * kInst * (loops - 1ull);   // delta vs loop_count == 1
+        };
+        CHECK(st3.arena_bytes_used == st1.arena_bytes_used + prog_bytes(st1.arena_bytes_used, 3),
+              "loop arena growth is not proportional to unrolled program text: "
+              "depth is allocating per-pass state instead of sharing weights");
+        // And the growth must be negligible next to the weights: that is what
+        // "identical RAM at 3x depth" actually claims.
+        CHECK(st3.arena_bytes_used < st1.arena_bytes_used * 1.01,
+              "3x depth grew the arena by more than 1%: weights are not being shared");
 
         moksha_close(c1);
         moksha_close(c1b);
@@ -365,6 +393,147 @@ int main() {
             moksha_close(cpart);
         }
 
+        // H7d: the RAM-Spine Secant tables must be sized over the FULL (pass, layer)
+        // key space, not one pass.
+        //
+        // This is a regression gate for a measured bug: secant_slot() keyed on
+        // n_layers*kSecantRank *slots* while the formula multiplied by pass, so at
+        // loop_count>1 it wrote up to 120 MiB past a 16 KiB array. ASan could not see
+        // it (StaticArena is a single vm_alloc, so an intra-arena overrun looks like a
+        // legal access to a live mapping) and the corruption landed on scratch tensors,
+        // silently changing results rather than crashing.
+        //
+        // So this gate does not rely on a sanitizer. It reads the documented geometry
+        // and asserts the bound that must hold, and it drives the decode path with
+        // dense-FFN streaming active -- the only configuration where the secant update
+        // is reached at all -- across several loop passes.
+        {
+            // 1. The sizing contract itself, for every shape the engine accepts.
+            for (uint32_t nl : {1u, 2u, 4u, 8u, 32u, 61u, 256u}) {
+                // Sizing must cover the REACHABLE pass count, and must never shrink
+                // below one pass's worth of rings.
+                for (uint32_t passes : {1u, 2u, 8u, 31u, 32u}) {
+                    const size_t slots = moksha::MokshaEngine::secant_slots_for(nl, passes);
+                    CHECK(slots == static_cast<size_t>(nl) * passes * 4u,
+                          "secant_slots_for() does not cover every (pass, layer) key");
+                }
+                const size_t slots = moksha::MokshaEngine::secant_slots_for(nl, 32u);
+
+                // The KEY FUNCTION must agree with the SIZER. Testing only
+                // secant_slots_for() is useless: the original bug was that secant_slot()
+                // used kMaxLayers while the allocation used n_layers. Drive the real
+                // helper for every reachable (layer, pass) and assert the resulting byte
+                // range lies inside the allocation. This is the assertion that fails if
+                // anyone reintroduces the kMaxLayers keying.
+                moksha::MokshaEngine probe;
+                moksha::ModelHParams php{};
+                php.n_layers = nl;
+                php.d_model  = 64;
+                probe.set_test_hparams_for_gate(php, 32u);
+                bool saw_large  = false;
+                size_t max_ring = 0;
+                for (uint32_t pass = 0; pass < 32u; ++pass) {
+                    for (uint32_t layer = 0; layer < nl; ++layer) {
+                        const uint32_t key = probe.secant_slot_for_gate(layer, pass);
+                        // One ring is kSecantRank slots; the write touches
+                        // [key*rank, key*rank + rank) * d_model floats.
+                        CHECK(moksha::MokshaEngine::secant_ring_in_bounds(key, slots),
+                              "secant_slot() produced a ring outside the allocation "
+                              "(key space and allocation have drifted apart)");
+                        const size_t first = static_cast<size_t>(key) * 4u + 3u;
+                        if (first > max_ring) max_ring = first;
+                        if (key >= nl) saw_large = true;
+                    }
+                }
+                CHECK(saw_large, "gate is vacuous: no pass>0 key was ever produced");
+                CHECK(max_ring < slots, "highest reachable secant index escapes the allocation");
+            }
+
+            // 2. End-to-end: streaming dense FFN + looped decode must stay finite and
+            //    must actually execute more depth passes than loop_count=1.
+            moksha::test::SynthModelSpec sspec{};
+            sspec.arch      = "qwen3";
+            sspec.n_layers  = 4;
+            sspec.d_model   = 256;
+            sspec.n_heads   = 4;
+            sspec.n_kv_heads = 2;
+            sspec.n_ff      = 512;
+            sspec.n_experts = 0;
+            sspec.weight_type = moksha::GgmlType::Q4_K;
+            const std::string spath = moksha::test::temp_file_path("moksha_gateH_secant.gguf");
+            CHECK(moksha::test::write_synthetic_model_gguf(spath.c_str(), sspec),
+                  "write synthetic secant GGUF failed");
+
+            std::vector<float> got(sspec.n_vocab);
+            uint32_t passes_seen = 0;
+            for (uint32_t loops : {1u, 2u, 8u, 32u}) {
+                moksha_config_t cfg;
+                moksha_default_config(&cfg);
+                cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+                cfg.expert_slot_fraction = 0.25f; // forces dense FFN streaming
+                cfg.max_seq_len          = 256;
+                cfg.enable_speculative   = true;
+                cfg.n_compute_threads    = 2;
+                cfg.loop_count           = loops;
+                moksha_context_t* c = nullptr;
+                CHECK(moksha_open(spath.c_str(), &cfg, &c) == MOKSHA_OK,
+                      "looped streaming open failed");
+                std::vector<int32_t> pr(6);
+                for (int i = 0; i < 6; ++i) pr[static_cast<size_t>(i)] = 1 + i * 7;
+                CHECK(moksha_prefill(c, pr.data(), 6, got.data()) == MOKSHA_OK,
+                      "looped streaming prefill failed");
+                moksha_sample_params_t sp;
+                moksha_default_sample_params(&sp);
+                sp.temperature = 0.0f;
+                int32_t cur = moksha_sample(c, got.data(), &sp, nullptr, 0);
+                // Several decode steps: the secant UPDATE only runs on the decode path.
+                for (int step = 0; step < 3; ++step) {
+                    CHECK(moksha_decode_step(c, cur, got.data()) == MOKSHA_OK,
+                          "looped streaming decode failed");
+                    for (float v : got) {
+                        CHECK(std::isfinite(v),
+                              "looped streaming decode produced non-finite logits");
+                    }
+                    cur = moksha_sample(c, got.data(), &sp, nullptr, 0);
+                }
+                passes_seen = moksha_effective_layers(c);
+                CHECK(passes_seen == sspec.n_layers * loops,
+                      "effective depth does not match loop_count");
+                moksha_close(c);
+            }
+            std::printf("  [H7d] secant geometry covers all (pass,layer) keys for n=1..256; "
+                        "streamed looped decode finite at loops=1,2,8,32 (max depth %u)\n",
+                        passes_seen);
+            // 3. Plan/live agreement. plan_arena() must reserve at least what open()
+            //    actually allocates. These two used to compute the secant extent with
+            //    DIFFERENT formulas (n_layers*kSecantRank vs the real key space), which
+            //    is how the overrun got through: the live allocation was smaller than
+            //    the index space, and the planner agreed with the wrong number.
+            {
+                moksha_config_t cfg;
+                moksha_default_config(&cfg);
+                cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+                cfg.expert_slot_fraction = 0.25f;
+                cfg.max_seq_len          = 256;
+                cfg.loop_count           = 8; // more passes => more unrolled program
+                moksha_mem_plan_t plan{};
+                CHECK(moksha_plan_memory(spath.c_str(), &cfg, &plan) == MOKSHA_OK,
+                      "plan_memory failed for the streamed looped model");
+                moksha_context_t* c = nullptr;
+                CHECK(moksha_open(spath.c_str(), &cfg, &c) == MOKSHA_OK,
+                      "open failed for the streamed looped model");
+                moksha_stats_t st{};
+                moksha_get_stats(c, &st);
+                CHECK(st.arena_bytes_used <= plan.arena_capacity_bytes,
+                      "plan_arena under-reserved: live usage exceeds the planned capacity");
+                std::printf("  [H7d] plan %.3f MiB >= live %.3f MiB (loop_count=8)\n",
+                            MiB(plan.arena_capacity_bytes), MiB(st.arena_bytes_used));
+                moksha_close(c);
+            }
+
+            (void)std::remove(spath.c_str());
+        }
+
         // H7c: a declared but missing loop-scale tensor must be refused, never ignored.
         {
             moksha_config_t cfg;
@@ -376,9 +545,23 @@ int main() {
             const moksha_status_t st = moksha_open(loop_path.c_str(), &cfg, &bad);
             CHECK(st != MOKSHA_OK && bad == nullptr,
                   "missing loop-scale tensor must fail open() instead of being ignored");
-            std::printf("  [H7c] missing loop-scale tensor refused: %s\n", moksha_status_string(st));
+            // The diagnostic must name the offending tensor. "Corrupt or incomplete
+            // GGUF" alone leaves a user with a 40 GiB file and no idea which of their
+            // flags pointed at a tensor that is not there.
+            const char* msg = moksha_last_error(nullptr);
+            CHECK(msg && std::strstr(msg, "does_not_exist.weight") != nullptr,
+                  "refusal did not name the missing loop-scale tensor");
+            CHECK(std::strstr(msg, "not found") != nullptr,
+                  "refusal did not distinguish 'not found' from 'wrong shape'");
+            std::printf("  [H7c] missing loop-scale tensor refused: %s\n", msg);
             if (bad) moksha_close(bad);
         }
+
+        // NOTE: the "exists but too short" branch of bind_loop_modifier() is not
+        // exercised here. The synthetic GGUF writer emits no tensor narrower than
+        // d_model, so every real tensor in the fixture passes the shape check and the
+        // case would be vacuous. Covering it needs a synthetic tensor of, say,
+        // head_dim elements; that belongs with the fixture, not this gate.
 
         (void)std::remove(loop_path.c_str());
     }

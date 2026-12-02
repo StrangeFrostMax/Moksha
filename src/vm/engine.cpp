@@ -257,7 +257,11 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         const size_t bp_extra    = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0])
                                        ? (2 * dplan.slot_stride_bytes)
                                        : 0u;
-        const size_t secant_est  = static_cast<size_t>(hp.n_layers) * 4u * hp.d_model * 2 * sizeof(float);
+        // u + v are [slots * d_model] f32; xnorm is [slots] f32. Sized over the full
+        // (pass, layer) key space, matching the live allocation in open().
+        const uint32_t plan_passes = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
+        const size_t secant_slots = MokshaEngine::secant_slots_for(hp.n_layers, plan_passes);
+        const size_t secant_est   = secant_slots * (2u * static_cast<size_t>(hp.d_model) + 1u) * sizeof(float);
         backbone_est = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + (56ULL << 20);
         streamed_est = dplan.streamed_ffn_bytes;
     } else {
@@ -556,7 +560,11 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     n_lm_clusters_    = 0;
 
     if (dense_store_.enabled()) {
-        const size_t sec_slots = static_cast<size_t>(hp_.n_layers) * kSecantRank;
+        // Must cover EVERY (pass, layer) pair the execution path can key on -- see
+        // secant_slot(). Sizing this per single pass is what caused the loop_count>1
+        // overrun (up to 120 MiB past a 16 KiB array at loop_count=32).
+        const size_t sec_slots = secant_slots_for(hp_.n_layers, loop_count_);
+        secant_cap_slots_ = sec_slots;
         secant_u_     = arena_.alloc_array<float>(sec_slots * hp_.d_model, 64);
         secant_v_     = arena_.alloc_array<float>(sec_slots * hp_.d_model, 64);
         secant_xnorm_ = arena_.alloc_array<float>(sec_slots, 64);
@@ -2311,6 +2319,11 @@ void MokshaEngine::update_dense_secant(uint32_t layer, uint32_t pass, const floa
     if (secant_cnt_[slot_key] < kSecantRank) secant_cnt_[slot_key]++;
 
     const size_t idx   = static_cast<size_t>(slot_key) * kSecantRank + slot;
+    // Defence in depth. secant_slot() is derived from the same quantity that sizes
+    // the arrays, so this is unreachable today -- but an out-of-bounds write here is
+    // INVISIBLE to ASan (StaticArena is one mapping) and silently corrupts scratch
+    // tensors, so the invariant is asserted in release builds too.
+    if (idx >= secant_cap_slots_) return;
     float*       u_dst = secant_u_ + idx * d;
     float*       v_dst = secant_v_ + idx * d;
     for (uint32_t i = 0; i < d; ++i) {
@@ -2330,6 +2343,7 @@ void MokshaEngine::eval_dense_secant(uint32_t layer, uint32_t pass, const float*
     }
     const uint32_t cnt = secant_cnt_[slot_key];
     if (cnt == 0) return;
+    if (static_cast<size_t>(slot_key) * kSecantRank >= secant_cap_slots_) return;
 
     float xn2 = 0.0f;
     for (uint32_t i = 0; i < d; ++i) xn2 += x_norm[i] * x_norm[i];

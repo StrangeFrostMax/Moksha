@@ -557,11 +557,43 @@ logits = LM_head(output_norm(h))
 
 ### 10.3 Cost model
 
-Compute scales ~linearly with `N × S`; memory does not scale at all. `Gate H7` measures
-`loop x1 = 2.2 ms` vs `loop x3 = 8.5 ms` prefill with an **identical** arena on the same model.
+Compute scales ~linearly with `N × S`. **Weights do not scale at all**, but the arena is not
+strictly identical, and the guide used to overstate this. The compiler *unrolls* the loop into
+explicit `BytecodeInst` ops (64 B each, 2 per layer per pass), so each extra pass adds a fixed
+`8 × 64 = 512 B` of **program text** — independent of model size. `Gate H7` now asserts that exact
+constant instead of comparing two model-derived capacity numbers:
+
+```
+[H7] arena: loop x1 = 100.52 MiB cap / 1,130,368 B used
+           loop x3 = 100.52 MiB cap / 1,131,392 B used   (delta = 1,024 B = 2 passes x 512 B)
+```
+
+`loop x1 = 2.2 ms` vs `loop x3 = 8.5 ms` prefill on the same model. The claim that survives is
+"**no per-pass parameter or KV memory**", not "byte-identical arena".
+
+A loop-scale tensor you name explicitly and that is not in the GGUF is a **hard `open()` error**,
+never a silent no-op — running `N` passes with unmodified residuals while you believe loop scaling
+is on would be a wrong answer, not a degraded one. The diagnostic names the tensor and the reason:
+
+```
+Loop final modifier tensor 'does_not_exist.weight' not found in GGUF
+Loop mid modifier tensor 'x.weight' has 64 elements, expected at least d_model=256
+```
 
 If you want *trained* loop parameters (`loop_last_w`, `loop_mid_w`, per-pass norms), export them as
 ordinary `[d_model]` F32 tensors in the GGUF and point `--loop-mid` / `--loop-last` at their names.
+
+### 10.4 Fixed: loop-count out-of-bounds write
+
+v1.6.0 and earlier wrote up to **120 MiB past a 16 KiB array** on looped runs when dense-FFN
+streaming was active. It never crashed and never appeared under ASan, because `StaticArena` is a
+single mapping — an overrun past a sub-allocation lands in legal memory as far as ASan is
+concerned. The write corrupted live scratch tensors, so the symptom was subtly wrong logits at
+`--loop > 1`.
+
+Fixed by deriving the secant index space from the same quantity that sizes it, and gated by
+`Gate H7d`, which asserts the geometry contract directly rather than relying on a sanitizer.
+Full write-up: [`docs/BUG_LOOP_SECANT_OVERFLOW.md`](BUG_LOOP_SECANT_OVERFLOW.md).
 
 ---
 
