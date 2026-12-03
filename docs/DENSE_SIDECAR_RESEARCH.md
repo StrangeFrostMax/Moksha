@@ -75,10 +75,22 @@ product is nonzero for every panel. Replaying the trace confirms it — at a 32 
 positional layer pinning we already do. A cache cannot beat reading, when every byte is
 wanted every token.
 
-This is corroborated independently by the ARD counters on a real checkpoint: on Qwen2.5
-0.5B, ARD EXACT_ZERO omitted **0 of 1290 panels** and cold I/O was identical with ARD on
-and off (40.31 MiB both ways, docs/TEST_PLAN_AND_STATUS.md §1.F6–F7). Two different
-measurements, same answer.
+**Confirmed on real checkpoints in CI** (`f1-probe`, which downloads Qwen2.5-0.5B and
+SmolLM2-135M and runs the probe on both):
+
+```
+qwen: touches=2736 (100.0% of all panels)
+smol: touches=1080 (100.0% of all panels)
+```
+
+Two real SwiGLU checkpoints, two different shapes (896/4864/24 and 576/1536/30), the same
+answer as the synthetic fixture. It is a property of the activation function, not of one
+model.
+
+This is corroborated independently by the ARD counters: on Qwen2.5 0.5B, ARD EXACT_ZERO
+omitted **0 of 1290 panels** and cold I/O was identical with ARD on and off (40.31 MiB
+both ways, docs/TEST_PLAN_AND_STATUS.md §1.F6–F7). Three different measurements, one
+answer.
 
 **Verdict: dead. Do not build.** The probe is kept so the claim can be re-tested against
 any future architecture without new code.
