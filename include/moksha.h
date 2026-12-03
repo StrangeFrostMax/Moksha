@@ -172,6 +172,7 @@ typedef struct moksha_mem_plan {
     uint64_t streamed_weight_bytes;  // Weights read from disk on demand (Ping-Pong / Paged DMA)
     uint64_t arena_capacity_bytes;   // StaticArena capacity that moksha_open() would reserve
     uint64_t peak_budget_bytes;      // arena + mmap/IO buffers: the real process budget
+    uint64_t required_bytes;         // minimum this plan needs; `fits` compares this to the budget
     uint32_t max_seq_len;            // Context length this plan was computed for
     uint32_t loop_unroll;            // Layer passes executed per token (loop_count x stack)
     uint32_t paged_regime;           // 1 = PAGED_ASYNC resolved, 0 = RESIDENT

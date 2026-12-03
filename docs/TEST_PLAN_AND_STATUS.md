@@ -21,7 +21,8 @@ Nothing in this file is a performance claim. See §7 for why.
 
 ## 1. Open failures
 
-**Currently open: F6** (ARD docs). **F5 is fixed and gated.** **F1 is closed as "does not
+**Currently open: F6** (ARD docs) and **F7** (the low-RAM ceiling, plus `--plan`'s FITS verdict
+being tautological). **F5 is fixed and gated.** **F1 is closed as "does not
 reproduce"** with its root cause explicitly unknown — read §1.F1 before treating the engine as
 proven safe on that path. F2, F3, F4, F5 are fixed and gated.
 
@@ -245,8 +246,10 @@ it. The only observable effect is that the superblock count becomes non-zero onc
 selected (`0/0` versus `0/1290`).
 
 So: **ARD is not a low-RAM mechanism.** It does not shrink resident weights or cold I/O on dense.
-The thing that actually makes low-RAM work is the paged/streamed path plus the sidecar, and that
-is measured separately in §5.
+
+> **Correction.** An earlier revision of this section said "the paged/streamed path plus the
+> sidecar is what actually makes low-RAM work". That was wrong: the sidecar reduces *bytes read*,
+> not memory, and only in `--bp-tail-thresh 1.0` mode. See §1.F7, which measures both.
 
 **(b) `gate` and `ucb` change the model output.** On a 4-layer MoE fixture, greedy, fixed seed:
 
@@ -272,6 +275,117 @@ before anyone claims ARD is useful.
 
 **Docs correction needed:** README §8 (the ARD bullet) should split Track A (`EXACT_ZERO`, lossless,
 measured) from Tracks B and C (statistical, change output by design).
+
+
+
+### F7 — New: what actually limits large models on low RAM, and what the sidecar is for
+
+Measured on this branch with `moksha-genmodel` fixtures, because the earlier claim that "the
+sidecar is the low-RAM mechanism" was not supported by any measurement. It is not.
+
+**Fixtures:** `dense-large` 165.3 MiB on disk, 24 layers, `d_model` 1024 (KV 61.7 MiB @ ctx 4096);
+`moe-large` 200.8 MiB, 24 layers x 32 experts / 2 used. Spliced files (`cat` x N) produce models of
+any size for structural streaming tests, since nothing below depends on the weights being real.
+
+#### (a) The sidecar does not reduce memory. Not by one byte.
+
+Setting the budget changes `peak_rss` and nothing else. Below the floor the process is refused
+outright; it never pages the shortfall.
+
+| `--ram-mb` | rc | peak RSS |
+| ---: | :--- | ---: |
+| 2048 | 0 | 190.1 MiB |
+| 512 | 0 | 188.9 MiB |
+| 256 | 0 | 189.2 MiB |
+| 192 | 0 | 190.1 MiB |
+| 128 | **1** | 122.8 MiB |
+| 96 | **1** | 99.5 MiB |
+| 64 | **1** | 67.3 MiB |
+
+`peak_rss` tracks the budget almost exactly, so the cap is real. The failure is a **hard floor**
+refusal (`Gate F0`), not degradation. Measured floor for this model: 130 MiB succeeds, 128 MiB
+fails with `StaticArena exhausted allocating RAM-Spine secants`.
+
+#### (b) The floor is the KV cache plus fixed scratch, and it does not shrink
+
+- KV at ctx 4096 is 61.7 MiB and **scales with context**, not with weights.
+- Dropping `--ctx` to 512 cuts KV to 9.2 MiB and moves the floor from 130 to somewhere at or below
+  120 MiB (not bisected further).
+- Even with `--slot-frac 0.0` (stream every FFN layer) the plan still reports **119.92 MiB
+  "resident weights"**. Those are attention, norms and embeddings, which are per-layer and
+  inherently resident in this design. Only FFN weights stream.
+
+So a 720 MiB dense model cannot run in 64 MiB of RAM on this engine, regardless of sidecar,
+because the *non-weight* floor alone is around 120 MiB at 4K context. Streaming a 0.5 GB model in
+a 128 MiB budget is arithmetically impossible when 120 MiB is spoken for before any weight loads.
+
+#### (c) What the sidecar is actually for: fewer bytes read, not less memory
+
+16 tokens, `--slot-frac 0.0`, three runs, median decode.
+
+| model | configuration | cold I/O | decode | Plane-0 reads |
+| :--- | :--- | ---: | ---: | ---: |
+| dense-large | plain, no sidecar | 1336.50 MiB | 7.7 tok/s | 0 |
+| dense-large | sidecar, full 4-bit (default) | 1336.50 MiB | 9.6 tok/s | 0 |
+| dense-large | sidecar, Plane-0 only (`--bp-tail-thresh 1.0`) | **742.50 MiB (-44.4%)** | 10.2 tok/s | 289 |
+| moe-large | plain, no sidecar | 45.35 MiB | 89.3 tok/s | 0 |
+| moe-large | sidecar, full 4-bit (default) | 45.35 MiB | 55.6 tok/s | 0 |
+| moe-large | sidecar, Plane-0 only | **26.13 MiB (-42.4%)** | 56.2 tok/s | 223 |
+
+**Two findings that change the story told so far:**
+
+1. **The default sidecar configuration saves nothing.** With `--bp-tail-thresh` at its default of
+   `0.0` (full 4-bit), cold I/O is *byte-identical* to running without a sidecar on both models.
+   It only pays off in Plane-0 mode. Any claim that `moksha-pack` reduces I/O by default is false.
+2. **On MoE, the sidecar is a large net loss.** 89.3 → 55.6 tok/s at *identical* cold I/O, and
+   56.2 tok/s even in the mode that saves 19 MiB. The coalescing and unpack cost exceeds the
+   savings because expert reads were already sequential and page-cached. On flash or spinning
+   storage, where 19 MiB of the 45.35 MiB is real `read()` time, this inverts. **On page-cached NVMe
+   it is a 37% slowdown**, and the docs currently present it as free.
+
+#### (d) What would actually move the low-RAM ceiling
+
+In descending order of expected value, and none of it is done yet:
+
+1. **Shrink the KV cache.** It is the largest fixed cost (61.7 MiB at 4K, 9.2 MiB at 512) and it
+   scales with context, so it, not the weights, sets the floor for small budgets. ROTO/TURBO already
+   claim 2.77x / 2.95x compression in Gate KV; the floor here uses uncompressed KV. Wiring a lossy KV
+   mode into the floor calculation is the single highest-leverage change.
+2. **Per-layer attention streaming.** 119.92 MiB of "resident weights" at `--slot-frac 0.0` is
+   attention + norms + embedding. Only FFN streams today. Attention is per-layer and *could* stream;
+   it is simply not implemented.
+3. **Fix `--plan`'s FITS verdict.** *(Done in this branch; see below.)* At `--ram-mb 128` the plan
+   used to print `StaticArena 128.00 MiB`, `Peak budget 128.00 MiB`, and `-> FITS`, then the engine
+   refused to open the model. `fits` was `peak_budget <= ram_budget`, and `peak_budget` is derived
+   *from* `ram_budget`, so it reduced to `x <= x` and could essentially never be false.
+
+   It is replaced by an estimate plus a three-way verdict. Measured behaviour now:
+
+   | case | `--plan` says | reality |
+   | :--- | :--- | :--- |
+   | dense-large, `--ram-mb 131` | LIKELY FITS (129.62 MiB estimate) | opens |
+   | dense-large, `--ram-mb 130` | LIKELY FITS (129.62 MiB estimate) | opens |
+   | dense-large, `--ram-mb 128` | UNCERTAIN | fails to open |
+   | moe-large, `--ram-mb 160` | UNCERTAIN | opens |
+   | moe-large, `--ram-mb 150` | UNCERTAIN | fails to open |
+   | any model, budget < KV cache | WILL FAIL | fails to open |
+
+   Every disagreement between the estimate and reality is now in the **safe** direction: there is
+   no case where `--plan` promises a fit and the engine refuses.
+
+   **The estimate is not authoritative, and the doc should not pretend otherwise.** It carries
+   +56 MiB / +48 MiB safety margins, and for MoE it sizes the expert pool from `expert_slot_fraction`
+   only when that is in `(0,1)`, defaulting to a full-residency `1.0f` otherwise. So `--slot-frac 0.0`
+   on a MoE model is not modelled at all: `moe-large` estimates 340.12 MiB and opens in 160 MiB. Making
+   that exact would mean modelling the paged expert path in the planner; until then UNCERTAIN is the
+   honest answer and closing F7.3 means exactly that, not a bit that flips.
+4. **Per-record sidecar digests**, so the payload verification added in F5 does not read the whole
+   file at cold start on a large sidecar.
+
+**Honest summary.** The engine's low-memory story today is: weights above the floor stream from
+disk, and memory use is genuinely capped at the budget you pass. That is real and it works. But the
+floor is the KV cache plus resident attention, the sidecar does not reduce it, and the sidecar only
+helps at all in a non-default mode that the docs do not point at.
 
 
 ---
@@ -626,7 +740,8 @@ A backtrace from either checkpoint closes F1. Please attach it to an issue.
 | Priority | Item | Why |
 | ---: | :--- | :--- |
 | 1 | **D1–D5 + F6 doc half** — doc defects | Cheap, and they currently mislead readers. F6 adds a concrete case: ARD is documented as one lossless feature when Track A is lossless and B/C are statistical |
-| 2 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
-| 3 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
-| 4 | **U8** — macOS CI job | Largest untested platform surface |
-| 5 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |
+| 2 | **F7.3** — fix `--plan` FITS | It compares the budget to itself and printed FITS for a budget the engine then refused. Anyone sizing a machine is misled. Small, contained fix |
+| 3 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
+| 4 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
+| 5 | **U8** — macOS CI job | Largest untested platform surface |
+| 6 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |

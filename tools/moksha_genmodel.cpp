@@ -32,7 +32,8 @@ static void usage() {
     std::fprintf(stderr,
                  "usage: moksha-genmodel <out.gguf> <preset>\n"
                  "presets: smollm2-small smollm2 qwen25-small qwen25\n"
-                 "         smollm2-deep qwen25-deep moe-tiny\n");
+                 "         smollm2-deep qwen25-deep moe-tiny\n"
+                 "         dense-large moe-large\n");
 }
 
 int main(int argc, char** argv) {
@@ -68,6 +69,15 @@ int main(int argc, char** argv) {
     } else if (!std::strcmp(preset, "moe-tiny")) {
         s.arch = "qwen3moe"; s.n_layers = 4; s.d_model = 128; s.n_heads = 4; s.n_kv_heads = 2;
         s.n_ff = 365; s.n_vocab = 512; s.n_experts = 8; s.n_experts_used = 2;
+        s.n_shared_experts = 1;
+    } else if (!std::strcmp(preset, "dense-large")) {
+        // ~0.5 GB dense: big enough that the arena budget has to actually matter.
+        s.arch = "llama"; s.n_layers = 24; s.d_model = 1024; s.n_heads = 16; s.n_kv_heads = 8;
+        s.n_ff = 2816; s.n_vocab = 8192; s.n_experts = 0;
+    } else if (!std::strcmp(preset, "moe-large")) {
+        // ~0.5 GB routed-expert MoE: 24 layers x 32 experts, 2 used per token.
+        s.arch = "qwen3moe"; s.n_layers = 24; s.d_model = 512; s.n_heads = 8; s.n_kv_heads = 4;
+        s.n_ff = 1024; s.n_vocab = 8192; s.n_experts = 32; s.n_experts_used = 2;
         s.n_shared_experts = 1;
     } else {
         usage();
