@@ -33,7 +33,7 @@ static void usage() {
                  "usage: moksha-genmodel <out.gguf> <preset>\n"
                  "presets: smollm2-small smollm2 qwen25-small qwen25\n"
                  "         smollm2-deep qwen25-deep moe-tiny\n"
-                 "         dense-large moe-large\n");
+                 "         dense-large moe-large moe-twins\n");
 }
 
 int main(int argc, char** argv) {
@@ -79,6 +79,14 @@ int main(int argc, char** argv) {
         s.arch = "qwen3moe"; s.n_layers = 24; s.d_model = 512; s.n_heads = 8; s.n_kv_heads = 4;
         s.n_ff = 1024; s.n_vocab = 8192; s.n_experts = 32; s.n_experts_used = 2;
         s.n_shared_experts = 1;
+    } else if (!std::strcmp(preset, "moe-twins")) {
+        // moe-large geometry with byte-identical expert twins (2k == 2k+1). Gate N uses
+        // this: when two experts really are the same weights, substituting one for the
+        // other is not an approximation, so logits must not move by a single bit.
+        s.arch = "qwen3moe"; s.n_layers = 24; s.d_model = 512; s.n_heads = 8; s.n_kv_heads = 4;
+        s.n_ff = 1024; s.n_vocab = 8192; s.n_experts = 32; s.n_experts_used = 2;
+        s.n_shared_experts = 1;
+        s.twin_experts = true;
     } else if (!std::strcmp(preset, "dense-1g")) {
         // ~1 GB dense, llama-7B-shaped ratios (head_dim 64, 3 FFN matrices).
         s.arch = "llama"; s.n_layers = 16; s.d_model = 2048; s.n_heads = 32; s.n_kv_heads = 8;

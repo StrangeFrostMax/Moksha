@@ -107,8 +107,14 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     if (active_k == 0) return; // All null experts (FLINT zero-compute token!)
 
     ExpertPtrs ptrs[LogicalCache::kMaxTopK];
+    // Under resident substitution the store may serve a slot that belongs to a different
+    // expert than routing asked for. Leases must be released against the expert that was
+    // actually charged, or the substituted slot leaks a lease forever and becomes
+    // permanently un-evictable.
+    uint32_t eff_ids[LogicalCache::kMaxTopK];
     pstore.acquire_layer_experts(layer, eids, active_k, /*policy_votes=*/true, ptrs,
-                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, ewts);
+                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, ewts,
+                                 eff_ids);
 
     bool need_x_q8k = false, need_x_q80 = false;
     bool need_m_q8k = false, need_m_q80 = false;
@@ -182,7 +188,7 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
                            mid_zmasks, ws.exp_down, down_tiles, q8k_stride, q80_stride};
     pool.parallel_for_tiles(active_k * down_tiles, decode_down_task, &down_ctx);
 
-    pstore.release_layer_leases(layer, eids, active_k);
+    pstore.release_layer_leases(layer, eff_ids, active_k);
 
     // 4. Canonical ascending expert_id FP32 reduction (INV-7 -> 0-byte diff in Gate B!)
     for (uint32_t k = 0; k < active_k; ++k) {
@@ -216,24 +222,34 @@ void execute_moe_decode_batch(uint32_t layer, uint32_t width,
     // ---- 1. Union of every slot's experts, in slot-major order ----------------
     uint32_t uniq_ids[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
     uint32_t n_uniq = 0;
+    // Each unique expert carries the largest router weight it holds in ANY slot of the
+    // batch. Resident substitution needs that: the importance gate asks "how much does
+    // this expert contribute", and in a union of independent sequences the answer is the
+    // strongest contribution, not whichever sequence happened to be visited first. Passing
+    // no weights at all (as this call did before) silently pins the gate shut, because a
+    // zero weight can never clear `w > ratio * max_w`.
+    float uniq_w[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
     for (uint32_t sl = 0; sl < width; ++sl) {
         const SelectedExpert* s = selected.sel[sl];
         if (!s) continue;
         for (uint32_t k = 0; k < topk; ++k) {
             const uint32_t eid = s[k].expert_id;
             if (eid >= hp.n_experts || s[k].weight == 0.0f) continue;
-            bool dup = false;
-            for (uint32_t u = 0; u < n_uniq; ++u) {
-                if (uniq_ids[u] == eid) { dup = true; break; }
+            uint32_t u = 0;
+            for (; u < n_uniq; ++u) {
+                if (uniq_ids[u] == eid) break;
             }
-            if (!dup) uniq_ids[n_uniq++] = eid;
+            if (u == n_uniq) { uniq_ids[n_uniq] = eid; uniq_w[n_uniq] = s[k].weight; ++n_uniq; }
+            else if (s[k].weight > uniq_w[u]) { uniq_w[u] = s[k].weight; }
         }
     }
     if (n_uniq == 0) return;
 
     ExpertPtrs ptrs[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
+    uint32_t eff_ids[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
     pstore.acquire_layer_experts(layer, uniq_ids, n_uniq, /*policy_votes=*/true, ptrs,
-                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, nullptr);
+                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, uniq_w,
+                                 eff_ids);
 
     const uint32_t up_tiles   = (n_ff + kRowTile - 1) / kRowTile;
     const uint32_t down_tiles = (d_mod + kRowTile - 1) / kRowTile;
@@ -325,7 +341,7 @@ void execute_moe_decode_batch(uint32_t layer, uint32_t width,
         }
     }
 
-    pstore.release_layer_leases(layer, uniq_ids, n_uniq);
+    pstore.release_layer_leases(layer, eff_ids, n_uniq);
 }
 
 void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
@@ -396,8 +412,10 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         }
 
         ExpertPtrs ep;
+        uint32_t   eff_e = e;
         pstore.acquire_layer_experts(layer, &e, 1, policy_votes, &ep,
-                                     io_hits, io_misses, io_cold_bytes, io_stall_ms, &max_w);
+                                     io_hits, io_misses, io_cold_bytes, io_stall_ms, &max_w,
+                                     &eff_e);
 
         const uint32_t mid_q8k_stride = (n_ff + QK_K - 1) / QK_K;
         const uint32_t mid_q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
@@ -531,7 +549,7 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
             }
         }
 
-        pstore.release_layer_leases(layer, &e, 1);
+        pstore.release_layer_leases(layer, &eff_e, 1);
     }
 }
 

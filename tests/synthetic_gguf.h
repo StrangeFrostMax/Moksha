@@ -364,6 +364,17 @@ inline void fill_deterministic_weights(std::vector<float>& buf, size_t n, uint64
     }
 }
 
+// Duplicate the first half of an expert stack over the second half so experts 2k and
+// 2k+1 hold identical weights. `per_expert` is the element count of one expert.
+inline void twin_expert_stack(std::vector<float>& w, uint32_t n_experts, size_t per_expert) {
+    if (n_experts < 2) return;
+    for (uint32_t e = 0; e + 1 < n_experts; e += 2) {
+        const float* src = w.data() + static_cast<size_t>(e) * per_expert;
+        float*       dst = w.data() + static_cast<size_t>(e + 1) * per_expert;
+        std::memcpy(dst, src, per_expert * sizeof(float));
+    }
+}
+
 struct SynthModelSpec {
     const char* arch               = "qwen3moe";
     uint32_t    n_vocab            = 320;
@@ -400,6 +411,12 @@ struct SynthModelSpec {
     // Test-only fault injection: emit ffn_up_exps / ffn_down_exps with ne[] swapped
     // (a transposing arch). Used by Gate K10 to prove the geometry contract rejects it.
     bool        transpose_expert_tensors = false;
+
+    // Test-only: make expert 2k and 2k+1 byte-identical (a "twin" pair). Real checkpoints
+    // do not contain exact twins; this exists so resident substitution can be tested for
+    // the one case where its answer is unambiguous -- if two experts ARE the same weights,
+    // substituting one for the other must change nothing at all in the logits.
+    bool        twin_experts       = false;
 
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
@@ -627,10 +644,12 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             if (!s.relu2_ffn) {
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_exps.weight", l);
                 fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.n_ff_exp * s.d_model, 0x7000ULL + l, 0.08f);
+                if (s.twin_experts) twin_expert_stack(w, s.n_experts, static_cast<size_t>(s.n_ff_exp) * s.d_model);
                 b.add_tensor_3d_experts(tname, s.d_model, s.n_ff_exp, s.n_experts, s.expert_type, w.data());
             }
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.n_ff_exp * s.d_model, 0x8000ULL + l, 0.08f);
+            if (s.twin_experts) twin_expert_stack(w, s.n_experts, static_cast<size_t>(s.n_ff_exp) * s.d_model);
             b.add_tensor_3d_experts(tname,
                                     s.transpose_expert_tensors ? s.n_ff_exp : s.d_model,
                                     s.transpose_expert_tensors ? s.d_model : s.n_ff_exp,
@@ -638,6 +657,7 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
 
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down_exps.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.n_experts) * s.d_model * s.n_ff_exp, 0x9000ULL + l, 0.08f);
+            if (s.twin_experts) twin_expert_stack(w, s.n_experts, static_cast<size_t>(s.d_model) * s.n_ff_exp);
             b.add_tensor_3d_experts(tname,
                                     s.transpose_expert_tensors ? s.d_model : s.n_ff_exp,
                                     s.transpose_expert_tensors ? s.n_ff_exp : s.d_model,

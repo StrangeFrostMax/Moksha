@@ -274,6 +274,11 @@ private:
     uint32_t draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept;
     uint32_t draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept;
 
+    // (E) Resident substitution: compute every expert's functional signature and hand
+    // the per-layer tables to the expert policy. Called once from open(), before
+    // freeze(). Returns false (leaving substitution disabled) if they cannot be built.
+    bool build_expert_signatures() noexcept;
+
     moksha_config_t   cfg_{};
     CpuFeatures       cpu_{};
     KernelTable       kernels_{};

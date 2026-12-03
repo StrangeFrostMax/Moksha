@@ -99,6 +99,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | M7 | Ostinato static cross-layer pool | **MISSING** | per-layer policy only | Cross-layer pool |
 | M8 | HeteroMoE live CPU/GPU partition | **MISSING** | — | Needs the GPU path (V1) |
 | M9 | **Vulkan expert affinity (GPU half)** | **DARK** | `device_ready()` false; `MOKSHA_TODO_VULKAN_EXPERT` ×16; 20 open checkboxes | §3.2 descriptor, §3.3 dispatch, §3.4 validation, §3.5 CLI. Mirror half **is** wired. |
+| M10 | **Resident substitution** (BuddyMoE / SMoE class) | **SHIPPED, OFF BY DEFAULT** | Gate N: twin fixture **46 substitutions, logits bit-identical, physical misses 52→20 (−61.5%)**; random-weight fixture: **0 substitutions in 213 misses** (correct refusal) | Needs a model with real expert redundancy AND an accuracy budget. **Not bit-exact in general** — see `docs/EXPERT_SUBSTITUTION.md`. |
 
 ### 1.5 Server / API
 

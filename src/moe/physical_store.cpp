@@ -26,7 +26,12 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
     min_keep_slots_ = hp.n_experts_used * 2 + 4;
     policy_pins_    = 0;
     policy_tick_    = 1;
-    if (policy && (policy->enable_temporal || policy->enable_balancing || policy->enable_admission)) {
+    // enable_substitution must be in this list. It was not, on the first pass, and the
+    // effect was that a substitution-only configuration fell into the else branch, wiped
+    // the policy, and reported "signature build failed" -- a dead feature that had been
+    // switched on. Anything that can make the policy do work belongs in this condition.
+    if (policy && (policy->enable_temporal || policy->enable_balancing ||
+                   policy->enable_admission || policy->enable_substitution)) {
         if (!policy_.init(index.n_layers(), n_experts_, *policy, arena)) return false;
         policy_pins_ = policy->pinned_experts;
     } else {
@@ -521,20 +526,34 @@ void PhysicalStore::prefetch_experts_async(uint32_t layer, const uint32_t* exper
     }
 }
 
+namespace {
+// Slot-table lookup handed to ExpertPolicy::substitute_for(). The policy deliberately
+// does not own residency state, so it asks the store through this adapter.
+bool ps_is_resident(void* ctx, uint32_t layer, uint32_t expert) noexcept {
+    const PhysicalStore* st = static_cast<const PhysicalStore*>(ctx);
+    return st->is_resident_expert(layer, expert);
+}
+} // namespace
+
 void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t count,
                                           bool policy_votes, ExpertPtrs* out_ptrs,
                                           uint64_t* io_hits, uint64_t* io_misses,
                                           uint64_t* io_cold_bytes, double* io_stall_ms,
-                                          const float* expert_weights) noexcept {
+                                          const float* expert_weights,
+                                          uint32_t* effective_ids) noexcept {
     if (count == 0 || layer >= n_layers_) return;
     if (count > 64) {
         for (uint32_t off = 0; off < count; off += 64) {
             const uint32_t sub = (count - off > 64) ? 64u : (count - off);
             acquire_layer_experts(layer, expert_ids + off, sub, policy_votes, out_ptrs + off,
                                   io_hits, io_misses, io_cold_bytes, io_stall_ms,
-                                  expert_weights ? (expert_weights + off) : nullptr);
+                                  expert_weights ? (expert_weights + off) : nullptr,
+                                  effective_ids ? (effective_ids + off) : nullptr);
         }
         return;
+    }
+    if (effective_ids) {
+        for (uint32_t i = 0; i < count; ++i) effective_ids[i] = expert_ids[i];
     }
 
     if (zero_copy_) {
@@ -579,6 +598,14 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
     bool     bypass[64]   = {};
     MOKSHA_ASSERT(count <= 64, "count exceeds 64 in acquire_layer_experts");
 
+    // Largest router weight in this acquisition, for the substitution importance gate.
+    float max_expert_weight = 0.0f;
+    if (expert_weights != nullptr) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (expert_weights[i] > max_expert_weight) max_expert_weight = expert_weights[i];
+        }
+    }
+
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t e    = expert_ids[i];
         const size_t   tidx = static_cast<size_t>(layer) * n_experts_ + e;
@@ -596,6 +623,46 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             assigned_slots[i] = s;
             if (io_hits) (*io_hits)++;
             continue;
+        }
+
+        // (E) RESIDENT SUBSTITUTION. Before deciding how to PAY for this miss, ask
+        // whether a functionally similar expert is already here. If so, no read, no
+        // eviction, no bypass -- just use the resident expert's weights.
+        //
+        // This is an accuracy trade, not a free win, which is why it is off by default
+        // and counted. It is placed before admission on purpose: admission would send
+        // this miss to the transient bypass buffer and still pay for the bytes.
+        if (policy_.enabled() && policy_.similarity_ready()) {
+            const float w = expert_weights ? expert_weights[i] : 0.0f;
+            const uint32_t sub_id =
+                policy_.substitute_for(layer, e, w, max_expert_weight, &ps_is_resident, this);
+            if (sub_id != ExpertPolicy::kNoSubstitute) {
+                const uint16_t ss = slot_table_[static_cast<size_t>(layer) * n_experts_ + sub_id];
+                const bool ss_usable =
+                    ss != kInvalidSlot &&
+                    (slots_[ss].state == SlotState::READY ||
+                     slots_[ss].state == SlotState::INFLIGHT);
+                if (ss_usable) {
+                    // The twin may be INFLIGHT in this very acquisition wave (batched
+                    // lockstep: several sequences miss several experts at once). Waiting
+                    // for it is exactly what the ordinary cached path does, and it is
+                    // still far cheaper than issuing a second read of the same bytes.
+                    if (slots_[ss].state == SlotState::INFLIGHT) need_wait = true;
+                    slots_[ss].lease_count++;
+                    slots_[ss].last_touch = ++access_tick_;
+                    if (policy_votes && slots_[ss].freq_count < 60000) slots_[ss].freq_count++;
+                    assigned_slots[i] = ss;
+                    if (effective_ids) effective_ids[i] = sub_id;
+                    policy_.note_substitution(true);
+                    if (io_hits) (*io_hits)++;   // no I/O: this is the point
+                    // Fall through to the common pointer-fill below. It reads the entry
+                    // of effective_ids[i] == sub_id, so the kernel gets the resident
+                    // expert's own slices, padding and quant types. The executor then
+                    // weights them with the *requested* expert's router weight.
+                    continue;
+                }
+                policy_.note_substitution(false);
+            }
         }
 
         // Cache-aware admission (v1.6), as the literature defines it: compare the
@@ -806,7 +873,10 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             }
         }
         const uint8_t* base = slot_arena_ + static_cast<size_t>(s) * slot_bytes_;
-        const ExpertEntry& ent        = index_->entry(layer, expert_ids[i]);
+        // Under substitution this is the resident expert we actually serve, not the one
+        // routing asked for.
+        const uint32_t     eff        = effective_ids ? effective_ids[i] : expert_ids[i];
+        const ExpertEntry& ent        = index_->entry(layer, eff);
         const bool has_sc             = index_->has_sidecar();
         const size_t pad0             = has_sc ? 0u : ent.slices[0].lead_pad;
         const size_t pad1             = has_sc ? 0u : ent.slices[1].lead_pad;
