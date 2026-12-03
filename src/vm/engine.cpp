@@ -588,6 +588,11 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     suf_head_    = arena_.alloc_array<int32_t>(kSuffixBucketCap);
     suf_prev_    = arena_.alloc_array<int32_t>(tok_hist_cap_);
     suf_indexed_ = 0;
+    // Must initialise here, not only in close(): suf_head_[] is -1-terminated, and a
+    // stale or zeroed bucket head puts position 0 into a chain, where suf_prev_[0] was
+    // never written and the walk never terminates. That hung the process (2 s -> >60 s
+    // on an 8-token generate) rather than crashing.
+    suffix_index_clear();
 
     route_cap_    = hp_.is_moe() ? (static_cast<size_t>(max_seq) * hp_.n_layers * hp_.n_experts_used) : 64;
     route_trace_  = arena_.alloc_array<uint16_t>(route_cap_);
@@ -2835,14 +2840,22 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
     // Depth is adaptive (also per the paper): a longer verified match justifies a
     // deeper draft, and the previous step's acceptance throttles it, because on a
     // disk-streamed model every rejected draft slot is wasted bytes read.
-    if (tok_hist_len_ >= 2 && suf_head_) {
-        // Bring the index up to date. Append is O(1) and happens once per new token.
+    if (tok_hist_len_ >= 3 && suf_head_ && suf_prev_) {
+        // Bring the index up to date FIRST. Append is O(1) and happens once per token.
+        // Order matters: reading suf_prev_[] before this loop reads uninitialised arena
+        // memory, which made the match/no-match decision depend on whatever was in the
+        // arena. That is what made a deterministic gate fail intermittently.
         while (suf_indexed_ + 1u < tok_hist_len_) {
             suffix_index_append(suf_indexed_ + 1u);
             suf_indexed_ += 1u;
         }
 
         const uint32_t last = tok_hist_len_ - 1u;
+        // Require genuine evidence: this 2-token context must have occurred earlier.
+        // Without it, a random prompt "matches" on its own context, drafts one token of
+        // noise, and shadows the RAM-Spine surrogate below, which has real information.
+        const bool have_evidence = (suf_prev_[last] >= 0);
+        if (have_evidence) {
         const uint32_t b    = suffix_bucket(last);
 
         // Longest suffix match: walk occurrences of the 2-token context ending at
@@ -2869,8 +2882,12 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
             int32_t  cand_tok[8];
             uint32_t cand_cnt[8];
             uint32_t n_cand = 0;
-            for (int32_t p = suf_head_[b]; p >= 0;
-                 p = suf_prev_[static_cast<uint32_t>(p)]) {
+            // Bounded walk: positions strictly decrease along the chain, so the count
+            // cannot exceed the history length. The cap is a belt-and-braces guard
+            // against a corrupted index turning into an infinite loop on the hot path.
+            uint32_t walked = 0;
+            for (int32_t p = suf_head_[b]; p >= 0 && walked < tok_hist_len_;
+                 p = suf_prev_[static_cast<uint32_t>(p)], ++walked) {
                 const uint32_t np = static_cast<uint32_t>(p) + 1u;
                 if (np >= tok_hist_len_) continue;
                 const int32_t nxt = tok_hist_[np];
@@ -2910,6 +2927,7 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
                 out_draft[drafted++] = tok_hist_[src++];
             }
             if (drafted > 0) return drafted;
+        }
         }
     }
 
