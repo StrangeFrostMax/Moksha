@@ -86,6 +86,13 @@ public:
     static constexpr uint32_t kMaxBatchSeqs = 4;
 
     bool batch_supported() const noexcept;              // no GDN layers, KV multiplexable
+
+    // True when this model carries a real drafter (NextN block or a linear MTP head),
+    // i.e. when decode_speculative() can beat decode_step() rather than merely adding
+    // verify overhead. The n-gram path is not counted: it is content-dependent and
+    // costs nothing when it does not fire, so it never justifies disabling speculation.
+    // Callers that must not pay a tax on drafter-less models should gate on this.
+    bool has_drafter() const noexcept;
     bool batch_begin(uint32_t width) noexcept;          // width in [2, kMaxBatchSeqs]
     void batch_end() noexcept;                          // restore single-sequence addressing
     uint32_t batch_width() const noexcept { return batch_width_; }

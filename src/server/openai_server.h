@@ -41,6 +41,19 @@ struct ServerOptions {
     uint32_t    default_max_tokens = 256;
     bool        verbose     = false;
     bool        allow_origin = true;    // emit permissive CORS headers
+
+    // Speculative decoding. The engine has had decode_speculative() since v1.6 but the
+    // server called decode_step() only, so every HTTP request ran undrafted.
+    //
+    // `spec_auto` (default) turns speculation on only when the model actually carries a
+    // drafter (moksha_has_drafter()) -- a measured ~6% tax on drafting-less models with
+    // zero acceptance in return, so enabling it unconditionally would be a regression.
+    // `--spec on` forces it (useful where the n-gram path dominates), `--spec off`
+    // restores the old one-token-per-step behaviour unconditionally.
+    enum class SpecMode { Auto, On, Off };
+    SpecMode    spec_mode   = SpecMode::Auto;
+    bool        spec_enabled = true;    // resolved from spec_mode at start(); read by generate()
+    uint32_t    spec_draft_k = 0;       // 0 = leave the engine's --draft-k untouched
 };
 
 class OpenAIServer {

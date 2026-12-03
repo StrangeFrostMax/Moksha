@@ -2683,6 +2683,13 @@ int32_t MokshaEngine::draft_lm_shortlist_argmax(const float* x_norm) noexcept {
 // where the recurrent state summarises one sequence and cannot be multiplexed.
 // ============================================================================
 
+bool MokshaEngine::has_drafter() const noexcept {
+    if (bindings_.nextn.enabled) return true;
+    return bindings_.mtp_proj.ptr != nullptr &&
+           bindings_.mtp_proj.cols == hp_.d_model &&
+           bindings_.mtp_proj.rows == hp_.d_model;
+}
+
 bool MokshaEngine::batch_supported() const noexcept {
     if (hp_.n_layers == 0) return false;
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
@@ -3905,6 +3912,10 @@ moksha_status_t moksha_prefill(moksha_context_t* ctx, const int32_t* tokens, uin
                                float* out_logits) {
     if (!ctx) return MOKSHA_ERR_INVALID_ARG;
     return ctx->impl.prefill(tokens, n_tokens, out_logits);
+}
+
+int moksha_has_drafter(const moksha_context_t* ctx) {
+    return (ctx && ctx->impl.has_drafter()) ? 1 : 0;
 }
 
 moksha_status_t moksha_decode_step(moksha_context_t* ctx, int32_t token_id, float* out_logits) {

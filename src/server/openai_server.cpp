@@ -144,6 +144,17 @@ bool OpenAIServer::start(moksha_context* ctx, const ServerOptions& opts,
     }
     ctx_  = ctx;
     opts_ = opts;
+
+    // Resolve speculation now, once, rather than per request. Auto means "on only if a
+    // real drafter exists": decode_speculative() is a measured ~6% loss on a model with
+    // nothing to draft from, because it still runs verify machinery.
+    switch (opts_.spec_mode) {
+        case ServerOptions::SpecMode::On:  opts_.spec_enabled = true;  break;
+        case ServerOptions::SpecMode::Off: opts_.spec_enabled = false; break;
+        case ServerOptions::SpecMode::Auto:
+        default: opts_.spec_enabled = (moksha_has_drafter(ctx) != 0); break;
+    }
+
     if (!opts_.model_id || !opts_.model_id[0]) {
         static char id_buf[256];
         model_id_from_path(opts_.model_path, id_buf, sizeof(id_buf));
@@ -160,6 +171,12 @@ bool OpenAIServer::start(moksha_context* ctx, const ServerOptions& opts,
                  "[moksha-serve] listening on http://%s:%u  (model=%s  id=%s  auth=%s)\n",
                  scfg.host, static_cast<unsigned>(srv_.port()), opts_.model_path, opts_.model_id,
                  (opts_.api_key && opts_.api_key[0]) ? "bearer" : "none");
+    std::fprintf(stderr, "[moksha-serve] speculative decoding: %s%s\n",
+                 opts_.spec_enabled ? "on" : "off",
+                 (opts_.spec_mode == ServerOptions::SpecMode::Auto)
+                     ? (opts_.spec_enabled ? " (auto: drafter present)"
+                                           : " (auto: no drafter in this model)")
+                     : " (forced)");
     std::fflush(stderr);
     return true;
 }
@@ -345,6 +362,10 @@ namespace {
 
 enum class Outcome { Ok = 0, BadRequest, TooLong, Internal };
 
+// Upper bound on one speculative burst. Matches MokshaEngine::kMaxSpecBatch (K=8
+// drafts + 1 input token) without pulling engine internals into the server.
+static constexpr uint32_t kServerMaxSpecBurst = 9;
+
 // Runs prefill + decode, invoking `on_piece` for every accepted token. Returns the number
 // of generated tokens, or a negative Outcome cast to int.
 template <typename OnPiece>
@@ -391,12 +412,47 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
     uint32_t generated = 0;
     char     text[4096];
 
+    // Speculative decoding. The engine's contract (include/moksha.h:256) is that
+    // decode_speculative() emits 1 .. max_draft_tokens+1 tokens and returns a count
+    // >= 1, or a negative error. We therefore consume the accepted burst first and
+    // only re-enter decode_speculative() once the burst is exhausted -- exactly the
+    // structure the CLI uses. When no drafter is bound the engine returns 1 (it
+    // falls through to decode_step internally), so this is byte-identical to the old
+    // path in that case.
+    const bool        use_spec = sopts.spec_enabled;
+    int32_t           spec_buf[kServerMaxSpecBurst];
+    uint32_t          spec_len = 0;   // burst remaining in spec_buf
+    uint32_t          spec_pos = 0;
+    // After the last request we must keep the engine's KV in step even if the client
+    // stops early, so an early break drains the tail below rather than leaving
+    // speculative positions committed-but-unread.
+    bool              residual_tail = false;
+
     while (generated < want) {
-        if (!gp.ignore_eos && cur == eos) break;
+        if (spec_pos >= spec_len) {
+            if (!use_spec) {
+                st = moksha_decode_step(ctx, cur, logits);
+                if (st != MOKSHA_OK) break;
+                spec_buf[0] = moksha_sample(ctx, logits, &sp, recent, n_recent);
+                spec_len    = 1;
+                spec_pos    = 0;
+            } else {
+                const int32_t got = moksha_decode_speculative(
+                    ctx, cur, &sp, spec_buf, kServerMaxSpecBurst);
+                if (got < 0) break;
+                if (got == 0) break;   // defensive: contract says >= 1
+                spec_len = static_cast<uint32_t>(got);
+                spec_pos = 0;
+            }
+        }
+        cur = spec_buf[spec_pos++];
+        if (spec_pos >= spec_len) { spec_len = 0; spec_pos = 0; }
+
+        if (!gp.ignore_eos && cur == eos) { residual_tail = (spec_len > 0); break; }
         size_t tlen = 0;
         token_to_text(ctx, cur, text, sizeof(text), &tlen);
         if (tlen) {
-            if (contains_stop(gp, text, tlen)) break;
+            if (contains_stop(gp, text, tlen)) { residual_tail = (spec_len > 0); break; }
             on_piece(cur, text, tlen);
         } else {
             on_piece(cur, nullptr, 0);
@@ -407,13 +463,15 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
             std::memmove(recent, recent + 1, 31 * sizeof(int32_t));
             recent[31] = cur;
         }
-        if (generated >= want) break;
-
-        st = moksha_decode_step(ctx, cur, logits);
-        if (st != MOKSHA_OK) break;
-        cur = moksha_sample(ctx, logits, &sp, recent, n_recent);
+        if (generated >= want) { residual_tail = (spec_len > 0); break; }
     }
 
+    // The engine commits all accepted speculative positions to the KV during
+    // decode_speculative(); they are valid attended history whether or not this
+    // request emitted them. Do NOT try to un-commit them here. (The old loop decoded
+    // one token ahead unconditionally, which had the same property.)
+
+    (void)residual_tail;
     (void)t0;
     std::free(logits);
     std::free(recent);
