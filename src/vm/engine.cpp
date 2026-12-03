@@ -538,7 +538,18 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         //
         // Costs one dequantise pass over every expert's up matrix at open -- the same
         // bytes the first token would have read anyway. Runs only when requested.
-        if (want_substitution) {
+        // In the RESIDENT regime every expert is already mapped, so no acquisition can
+        // miss and substitution can never fire. Refuse to spend a full read pass building
+        // signatures that no call site will consult -- and say so, rather than reporting a
+        // failure that looks like a bug.
+        const bool sub_effective = want_substitution && !physical_store_.resident_regime();
+        if (want_substitution && !sub_effective) {
+            std::fprintf(stderr,
+                         "[moksha] expert substitution inactive: model is fully resident "
+                         "(no expert misses exist to substitute for). Use --regime paged to "
+                         "measure it.\n");
+        }
+        if (sub_effective) {
             if (!build_expert_signatures()) {
                 // Non-fatal by design: a failed signature build must never stop the model
                 // from loading. It only forfeits the optimisation.
