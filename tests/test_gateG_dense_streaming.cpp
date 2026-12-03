@@ -938,6 +938,23 @@ static bool test_gateG6_dense_rawcopy_sidecar(const std::string& gguf_path) {
 //   2. the tag encoder and decoder agree across the whole depth and epoch range
 //   3. a slot is never reused before the layer that occupies it is released -- i.e.
 //      lookahead must be < depth, or two live layers alias one buffer
+// setenv()/unsetenv() are POSIX-only; MSVC has _putenv_s. The gate matrix builds on
+// Windows, so the env plumbing is wrapped rather than making the test platform-specific.
+static void gateG_setenv(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+static void gateG_unsetenv(const char* k) {
+#if defined(_WIN32)
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+
 static bool test_gateG8_prefetch_ring_invariants() {
     std::printf("[Gate G8] Testing prefetch-ring depth invariants (slot mapping, tag codec, aliasing)...\n");
     bool ok = true;
@@ -1003,8 +1020,8 @@ static bool test_gateG8_prefetch_ring_invariants() {
         {"99", DensePingPongStore::kMaxSlots, DensePingPongStore::kMaxSlots},
     };
     for (const auto& c : cases) {
-        if (c.v) setenv("MOKSHA_PREFETCH_SLOTS", c.v, 1);
-        else    unsetenv("MOKSHA_PREFETCH_SLOTS");
+        if (c.v) gateG_setenv("MOKSHA_PREFETCH_SLOTS", c.v);
+        else    gateG_unsetenv("MOKSHA_PREFETCH_SLOTS");
         const uint32_t got = DensePingPongStore::slot_count_from_env();
         if (got < c.lo || got > c.hi) {
             std::fprintf(stderr, "[FAIL] MOKSHA_PREFETCH_SLOTS='%s' -> depth %u, expected [%u,%u]\n",
@@ -1012,7 +1029,7 @@ static bool test_gateG8_prefetch_ring_invariants() {
             ok = false;
         }
     }
-    unsetenv("MOKSHA_PREFETCH_SLOTS");
+    gateG_unsetenv("MOKSHA_PREFETCH_SLOTS");
 
     std::printf("  [G8] ring depth clamped to [2,%u]; slot mapping, tag codec and lookahead "
                 "aliasing hold at every depth\n", DensePingPongStore::kMaxSlots);
