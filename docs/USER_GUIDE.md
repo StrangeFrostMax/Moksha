@@ -671,7 +671,7 @@ Measured on a 104 MiB dense Q4_K fixture, 24 tokens per sequence, paged async
 | width | sequential | batched | speed | cold bytes |
 | ---: | ---: | ---: | ---: | ---: |
 | 2 | 8.2 tok/s | 13.5 tok/s | **1.64x** | 1.92x fewer |
-| 4 | 7.5 tok/s | 24.9 tok/s | **3.32x** | 3.57x fewer |
+| 4 | 7.6 tok/s | 25.0 tok/s | **3.30x** | 3.57x fewer |
 
 Costs and refusals, stated plainly:
 

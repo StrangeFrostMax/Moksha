@@ -257,12 +257,22 @@ prompt, paged async, same total work on both sides):
 | width | sequential | batched | speed | cold bytes |
 | ---: | ---: | ---: | ---: | ---: |
 | 2 | 5820.8 ms, 8.2 tok/s, 4177 MB | 3547.4 ms, 13.5 tok/s, 2172 MB | **1.64x** | **1.92x fewer** |
-| 4 | 12812.4 ms, 7.5 tok/s, 8353 MB | 3860.7 ms, 24.9 tok/s, 2339 MB | **3.32x** | **3.57x fewer** |
+| 4 | 12672.3 ms, 7.6 tok/s, 8353 MB | 3837.0 ms, 25.0 tok/s, 2339 MB | **3.30x** | **3.57x fewer** |
 
 The important number is the second row's *marginal* cost: going from B=2 to B=4 added
-347 ms for twice the output (13.7 → 24.9 tok/s). Batching is almost free once the weight
+330 ms for twice the output (13.7 → 25.0 tok/s). Batching is almost free once the weight
 pass is already paid for, which is exactly what the model predicts and why width, not
 acceptance, is the lever.
+
+One detail of how that number is obtained, because it is the difference between a
+guarantee and a coincidence: the batch reuses the weight **rows** (one `acquire_layer` per
+layer — that is where every cold byte comes from) but runs the *same* `gemv_rows` kernel
+the single-sequence path runs, once per sequence. The fused batch kernels
+(`avx2_gemm_batch_rows`, `arm_gemm_batch_rows`) sum sub-blocks in a different association
+order; on x86 that rounds identically to `gemv_rows`, on ARM dotprod it does not, and CI
+caught a `3.98e-02` logit difference. Routing every sequence through `gemv_rows` makes the
+bit-exactness structural instead of numerical — it holds on any backend, including future
+ones. The measured cost of that choice was 3.32x → 3.30x at B=4.
 
 Correctness bar, asserted by Gate G9: **max logit diff 0.00e+00** against the same two
 sequences run separately, for prefill and every decode step. The batch is not

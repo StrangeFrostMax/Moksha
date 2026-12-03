@@ -888,6 +888,41 @@ void MokshaEngine::parallel_gemm(const TensorBinding& w, const float* X_f32, uin
                                  const block_q8_K* X_q8k, const block_q8_0* X_q80,
                                  float* Y_out, uint32_t y_stride, uint32_t B,
                                  const uint64_t* zero_masks) noexcept {
+    // ------------------------------------------------------------------
+    // Bit-exact batch: call the SAME gemv kernel the single-sequence path calls,
+    // once per sequence, instead of the fused batch kernel.
+    //
+    // The fused kernels (avx2_gemm_batch_rows / arm_gemm_batch_rows) accumulate
+    // differently from gemv_rows -- they sum whole rows into a scalar per sub-block
+    // rather than per-lane partials. On x86 that happens to round identically to
+    // gemv_rows, so Gate G9 was bit-exact for weeks; on ARM dotprod it does not, and
+    // CI reported a 3.98e-02 logit difference. A gate that passes on one ISA and
+    // fails on another because of summation order is a bad gate: it asserts a
+    // property of the compiler, not of the batching design.
+    //
+    // So the guarantee is now structural rather than numerical. batching shares the
+    // WEIGHT READ (one acquire_layer per layer, which is where every cold byte comes
+    // from); it does not re-associate the arithmetic. Sequences remain bit-identical
+    // to running alone on every backend, including a future one.
+    //
+    // Prefill is deliberately NOT routed here: it uses large chunks (up to 32 rows)
+    // where the fused kernel is a genuine compute win and correctness is measured
+    // against a single chunked pass anyway.
+    // ------------------------------------------------------------------
+    if (B > 1 && exact_batch_) {
+        const size_t q8k_stride = (w.cols % QK_K == 0) ? (w.cols / QK_K) : 0;
+        const size_t q80_stride = (w.cols % QK8_0 == 0) ? (w.cols / QK8_0) : 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            kernels_.gemv_rows(w.type, w.ptr,
+                               X_f32 ? (X_f32 + static_cast<size_t>(b) * x_stride) : nullptr,
+                               X_q8k ? (X_q8k + b * q8k_stride) : nullptr,
+                               X_q80 ? (X_q80 + b * q80_stride) : nullptr,
+                               Y_out + static_cast<size_t>(b) * y_stride, w.rows, w.cols,
+                               zero_masks ? zero_masks[b] : 0ULL, false);
+        }
+        return;
+    }
+
     if (w.type == GgmlType::F32 && !zero_masks && x_stride == w.cols && y_stride == w.rows &&
         should_offload_batch_to_uma(vk_ctx_, B)) {
         if (dispatch_uma_prefill_f32_gemm(&vk_ctx_, static_cast<const float*>(w.ptr),
@@ -972,6 +1007,28 @@ void MokshaEngine::parallel_gemm_qkv(const TensorBinding& wq, float* Yq, uint32_
         ggml_row_bytes(wv.type, wv.cols)
     };
 
+    // Bit-exact batch (see parallel_gemm for the full rationale): q/k/v use the same
+    // gemv_rows kernel as the single-sequence path, so decode logits stay identical
+    // across backends. The weight rows are already resident, so nothing is re-read.
+    if (B > 1 && exact_batch_) {
+        struct QkvTriple { const TensorBinding* w; float* y; uint32_t ys; };
+        const QkvTriple trips[3] = {{&wq, Yq, yq_stride}, {&wk, Yk, yk_stride}, {&wv, Yv, yv_stride}};
+        for (const QkvTriple& t : trips) {
+            if (!t.w->ptr) continue;
+            const size_t q8k_stride = (t.w->cols % QK_K == 0) ? (t.w->cols / QK_K) : 0;
+            const size_t q80_stride = (t.w->cols % QK8_0 == 0) ? (t.w->cols / QK8_0) : 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                kernels_.gemv_rows(t.w->type, t.w->ptr,
+                                   X_f32 ? (X_f32 + static_cast<size_t>(b) * x_stride) : nullptr,
+                                   X_q8k ? (X_q8k + b * q8k_stride) : nullptr,
+                                   X_q80 ? (X_q80 + b * q80_stride) : nullptr,
+                                   t.y + static_cast<size_t>(b) * t.ys, t.w->rows, t.w->cols,
+                                   0ULL, false);
+            }
+        }
+        return;
+    }
+
     auto fn = [](uint32_t flat_idx, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<QkvGemmCtx*>(raw);
         const TensorBinding* w   = nullptr;
@@ -1003,6 +1060,31 @@ void MokshaEngine::parallel_gemm_gate_up(const TensorBinding& w_gate, const Tens
                                          const block_q8_K* X_q8k, const block_q8_0* X_q80,
                                          float* Y_gate_out, float* Y_up_tmp, uint32_t ff_stride,
                                          uint32_t B) noexcept {
+    // Same reasoning as parallel_gemm(): in a multi-sequence batch we reuse the weight
+    // ROWS (already resident after one acquire_layer) but keep gemv_rows' arithmetic,
+    // so every sequence's gate/up activations are bit-identical to running alone.
+    if (B > 1 && exact_batch_) {
+        const size_t q8k_stride = (w_up.cols % QK_K == 0) ? (w_up.cols / QK_K) : 0;
+        const size_t q80_stride = (w_up.cols % QK8_0 == 0) ? (w_up.cols / QK8_0) : 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            kernels_.gemv_rows(w_up.type, w_up.ptr,
+                               X_f32 ? (X_f32 + static_cast<size_t>(b) * x_stride) : nullptr,
+                               X_q8k ? (X_q8k + b * q8k_stride) : nullptr,
+                               X_q80 ? (X_q80 + b * q80_stride) : nullptr,
+                               Y_up_tmp + static_cast<size_t>(b) * ff_stride, w_up.rows, w_up.cols,
+                               0ULL, false);
+            if (w_gate.ptr) {
+                kernels_.gemv_rows(w_gate.type, w_gate.ptr,
+                                   X_f32 ? (X_f32 + static_cast<size_t>(b) * x_stride) : nullptr,
+                                   X_q8k ? (X_q8k + b * q8k_stride) : nullptr,
+                                   X_q80 ? (X_q80 + b * q80_stride) : nullptr,
+                                   Y_gate_out + static_cast<size_t>(b) * ff_stride, w_gate.rows,
+                                   w_gate.cols, 0ULL, false);
+            }
+        }
+        return;
+    }
+
     struct GateUpGemmCtx {
         const KernelTable*   kernels;
         const TensorBinding* w_gate;
@@ -2613,14 +2695,41 @@ bool MokshaEngine::batch_supported() const noexcept {
 
 bool MokshaEngine::batch_begin(uint32_t width) noexcept {
     if (batch_width_ != 0) batch_end();
-    if (!batch_supported()) return false;
-    if (width < 2 || width > kMaxBatchSeqs) return false;
+    // Every refusal states a reason: this is reached from --slot-count and from the
+    // server, and "refused ()" with an empty explanation is not actionable.
+    if (!batch_supported()) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "model has Gated-DeltaNet layers; their recurrent state is "
+                      "per-sequence and cannot be multiplexed");
+        return false;
+    }
+    if (width < 2 || width > kMaxBatchSeqs) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "batch width %u out of range [2, %u]", width, kMaxBatchSeqs);
+        return false;
+    }
     // Never hand out more slots than were paid for at open(): the exact-value islands
     // (and, for sparse recall, the sketch directory) are sized from n_decode_slots.
     // Silently allowing a wider batch would run slot 1 off the end of those arrays --
     // which is exactly how Gate G9 first crashed.
-    if (width > cfg_.n_decode_slots) return false;
-    if (kv_.slot_capacity(width) < 8) return false;   // too little context to be useful
+    if (width > cfg_.n_decode_slots) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "batch width %u exceeds n_decode_slots=%u reserved at open(); "
+                      "raise --slot-count", width, cfg_.n_decode_slots);
+        return false;
+    }
+    if (kv_.max_seq_len() % width != 0) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "context %u does not divide evenly by %u slots",
+                      kv_.max_seq_len(), width);
+        return false;
+    }
+    if (kv_.slot_capacity(width) < 8) {
+        std::snprintf(last_err_, sizeof(last_err_),
+                      "context %u split %u ways leaves %u positions per sequence; 8 required",
+                      kv_.max_seq_len(), width, kv_.slot_capacity(width));
+        return false;
+    }
 
     // Every slot starts empty at its own position 0.
     for (uint32_t sl = 0; sl < width; ++sl) kv_.set_slot_pos(sl, 0);
@@ -2628,12 +2737,18 @@ bool MokshaEngine::batch_begin(uint32_t width) noexcept {
     // size_t zero[1] = {0};
     // (no heap on the hot path; nothing to allocate here)
     batch_width_ = width;
+    // exact_batch_ stays false here on purpose. A prefill chunk is also "B > 1", and
+    // switching its GEMM granularity would make a batched prefill differ from the
+    // single-sequence reference prefill it is checked against. Only the multi-sequence
+    // DECODE step opts in (see batch_decode_step).
+    exact_batch_ = false;
     return true;
 }
 
 void MokshaEngine::batch_end() noexcept {
     if (batch_width_ == 0) return;
     batch_width_ = 0;
+    exact_batch_ = false;
     // Restoring width 1 rewrites every per-layer offset back to the full allocation
     // and points cur_pos_ at slot 0's cursor, which is the pre-batching state.
     (void)kv_.select_slot(0, 1);
@@ -2663,6 +2778,11 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
     int32_t step_tok[kMaxBatchSeqs];
     for (uint32_t sl = 0; sl < W; ++sl) step_tok[sl] = tokens_per_slot[sl];
 
+    // Multi-sequence decode, not a prefill chunk: from here on every projection runs
+    // the same kernel the single-sequence path runs, once per sequence, so each
+    // sequence's logits are bit-identical to running it alone. What the batch shares is
+    // the weight READ (one acquire_layer per layer), which is where the bytes are.
+    exact_batch_ = true;
     const uint32_t n_ops = bindings_.n_insts;
     for (uint32_t pc = 0; pc < n_ops; ++pc) {
         const BytecodeInst& inst = bindings_.program[pc];
@@ -2694,86 +2814,125 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
         case OpCode::LAYER_DENSE_FFN: {
             const LayerBindings& lb   = bindings_.layers[inst.layer_idx];
             const uint32_t      d_m   = hp_.d_model;
-            const uint32_t      n_ff  = lb.w_up.rows;
-            LayerBindings       eff   = lb;
-            bool                leased = false;
 
-            if (dense_store_.is_streamed(inst.layer_idx)) {
-                // ONE acquire for the whole batch. This is the win: B tokens cost one
-                // read of this layer instead of B reads.
-                leased = dense_store_.acquire_layer(
-                    inst.layer_idx, &eff.w_gate.ptr, &eff.w_up.ptr, &eff.w_down.ptr,
-                    &stats_.physical_slot_hits, &stats_.physical_slot_misses,
-                    &stats_.cold_bytes_read, &stats_.io_stall_ms);
-                if (!leased) break;
-            } else if (dense_store_.enabled() && dense_store_.is_pinned(inst.layer_idx)) {
-                stats_.physical_slot_hits++;
-            }
-
-            // Normalise every slot into the batched scratch, then run one batched GEMM.
-            for (uint32_t sl = 0; sl < W; ++sl) {
-                float*       xn = pf_ffn_in_ + static_cast<size_t>(sl) * d_m;
-                const float* h  = pf_h_ + static_cast<size_t>(sl) * d_m;
-                kernels_.rmsnorm(xn, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
-            }
-
-            const uint32_t dm_q8k = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
-            const uint32_t dm_q80 = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
-            const bool need_up_q8k = ggml_uses_q8_K(eff.w_up.type) ||
-                                     (eff.w_gate.ptr && ggml_uses_q8_K(eff.w_gate.type));
-            const bool need_up_q80 = ggml_uses_q8_0(eff.w_up.type) ||
-                                     (eff.w_gate.ptr && ggml_uses_q8_0(eff.w_gate.type));
-            if (dm_q8k && need_up_q8k) {
+            if (exact_batch_) {
+                // ------------------------------------------------------------------
+                // Bit-exact batch: run the SINGLE-SEQUENCE dense-FFN routine once per
+                // sequence, against weights that were acquired ONCE.
+                //
+                // Re-implementing the projections here was a mistake I made once: the
+                // single path goes through prepare_act_for_weights() (Hadamard rotation,
+                // ARD panel screening, per-activation quantisation) and anything that
+                // skips a term can still look plausible. Calling execute_dense_ffn() is
+                // the only way to guarantee the batch cannot drift from the reference by
+                // construction rather than by my enumeration of its terms.
+                //
+                // The win is preserved: acquire happens outside this loop, so the layer
+                // is read from storage once and applied to W sequences.
+                // ------------------------------------------------------------------
+                LayerBindings eff = lb;
+                bool          leased = false;
+                if (dense_store_.is_streamed(inst.layer_idx)) {
+                    leased = dense_store_.acquire_layer(
+                        inst.layer_idx, &eff.w_gate.ptr, &eff.w_up.ptr, &eff.w_down.ptr,
+                        &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                        &stats_.cold_bytes_read, &stats_.io_stall_ms);
+                    if (!leased) break;
+                } else if (dense_store_.enabled() && dense_store_.is_pinned(inst.layer_idx)) {
+                    stats_.physical_slot_hits++;
+                }
                 for (uint32_t sl = 0; sl < W; ++sl) {
-                    kernels_.quantize_q8_K(pf_ffn_in_ + static_cast<size_t>(sl) * d_m,
-                                           pf_q8k_ + static_cast<size_t>(sl) * dm_q8k, d_m,
-                                           nullptr, nullptr);
+                    float*       h     = pf_h_ + static_cast<size_t>(sl) * d_m;
+                    const float  h_l2  = vec_l2_norm(h, d_m);
+                    kernels_.rmsnorm(h_norm_, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
+                    const uint32_t saved_gs = gen_steps_;
+                    gen_steps_ = saved_gs + sl;
+                    execute_dense_ffn(inst.layer_idx, kv_.slot_pos(sl), /*is_prefill=*/false,
+                                      eff, h_norm_, h_l2, ffn_out_);
+                    gen_steps_ = saved_gs;
+                    for (uint32_t i = 0; i < d_m; ++i) h[i] += ffn_out_[i];
                 }
+                if (leased) {
+                    update_dense_secant(inst.layer_idx, loop_pass_, h_norm_, ffn_out_);
+                    dense_store_.release_layer(inst.layer_idx);
+                }
+                break;
             }
-            if (dm_q80 && need_up_q80) {
+
+            // Single-sequence behaviour must still be reachable from a batch of width 1.
+            if (W == 1) {
+                const uint32_t    n_ff  = lb.w_up.rows;
+                LayerBindings     eff   = lb;
+                bool              leased = false;
+                if (dense_store_.is_streamed(inst.layer_idx)) {
+                    leased = dense_store_.acquire_layer(
+                        inst.layer_idx, &eff.w_gate.ptr, &eff.w_up.ptr, &eff.w_down.ptr,
+                        &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                        &stats_.cold_bytes_read, &stats_.io_stall_ms);
+                    if (!leased) break;
+                } else if (dense_store_.enabled() && dense_store_.is_pinned(inst.layer_idx)) {
+                    stats_.physical_slot_hits++;
+                }
                 for (uint32_t sl = 0; sl < W; ++sl) {
-                    kernels_.quantize_q8_0(pf_ffn_in_ + static_cast<size_t>(sl) * d_m,
-                                           pf_q80_ + static_cast<size_t>(sl) * dm_q80, d_m, nullptr);
+                    float*       xn = pf_ffn_in_ + static_cast<size_t>(sl) * d_m;
+                    const float* h  = pf_h_ + static_cast<size_t>(sl) * d_m;
+                    kernels_.rmsnorm(xn, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
                 }
-            }
-
-            const ActKind act = (eff.w_gate.ptr || hp_.act_kind == ActKind::GELU)
-                                    ? hp_.act_kind
-                                    : ActKind::RELU2;
-            parallel_gemm_gate_up(eff.w_gate, eff.w_up, act, pf_ffn_in_, d_m, pf_q8k_, pf_q80_,
-                                  pf_ffn_gate_, pf_ffn_up_, n_ff, W);
-
-            const uint32_t ff_q8k = (n_ff % QK_K == 0) ? (n_ff / QK_K) : 0u;
-            const uint32_t ff_q80 = (n_ff % QK8_0 == 0) ? (n_ff / QK8_0) : 0u;
-            const bool need_dn_q8k = ggml_uses_q8_K(eff.w_down.type);
-            const bool need_dn_q80 = ggml_uses_q8_0(eff.w_down.type);
-            const bool use_skip = (ard_.mode() == MOKSHA_ARD_EXACT_ZERO) &&
-                                  (n_ff % QK_K == 0) && ((n_ff / 256) <= 64);
-            uint64_t zmasks[kMaxSpecBatch] = {};
-            for (uint32_t sl = 0; sl < W; ++sl) {
-                const float* mid = pf_ffn_gate_ + static_cast<size_t>(sl) * n_ff;
-                if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
-                    kernels_.quantize_q8_K(mid, pf_q8k_ + static_cast<size_t>(sl) * ff_q8k, n_ff,
-                                           use_skip ? &zmasks[sl] : nullptr, nullptr);
+                const uint32_t dm_q8k = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
+                const uint32_t dm_q80 = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
+                const bool need_up_q8k = ggml_uses_q8_K(eff.w_up.type) ||
+                                         (eff.w_gate.ptr && ggml_uses_q8_K(eff.w_gate.type));
+                const bool need_up_q80 = ggml_uses_q8_0(eff.w_up.type) ||
+                                         (eff.w_gate.ptr && ggml_uses_q8_0(eff.w_gate.type));
+                if (dm_q8k && need_up_q8k) {
+                    for (uint32_t sl = 0; sl < W; ++sl) {
+                        kernels_.quantize_q8_K(pf_ffn_in_ + static_cast<size_t>(sl) * d_m,
+                                               pf_q8k_ + static_cast<size_t>(sl) * dm_q8k, d_m,
+                                               nullptr, nullptr);
+                    }
                 }
-                if (ff_q80 && need_dn_q80) {
-                    kernels_.quantize_q8_0(mid, pf_q80_ + static_cast<size_t>(sl) * ff_q80, n_ff,
-                                           (use_skip && !need_dn_q8k) ? &zmasks[sl] : nullptr);
+                if (dm_q80 && need_up_q80) {
+                    for (uint32_t sl = 0; sl < W; ++sl) {
+                        kernels_.quantize_q8_0(pf_ffn_in_ + static_cast<size_t>(sl) * d_m,
+                                               pf_q80_ + static_cast<size_t>(sl) * dm_q80, d_m, nullptr);
+                    }
                 }
+                const ActKind act = (eff.w_gate.ptr || hp_.act_kind == ActKind::GELU)
+                                        ? hp_.act_kind : ActKind::RELU2;
+                parallel_gemm_gate_up(eff.w_gate, eff.w_up, act, pf_ffn_in_, d_m, pf_q8k_, pf_q80_,
+                                      pf_ffn_gate_, pf_ffn_up_, n_ff, W);
+                const uint32_t ff_q8k = (n_ff % QK_K == 0) ? (n_ff / QK_K) : 0u;
+                const uint32_t ff_q80 = (n_ff % QK8_0 == 0) ? (n_ff / QK8_0) : 0u;
+                const bool need_dn_q8k = ggml_uses_q8_K(eff.w_down.type);
+                const bool need_dn_q80 = ggml_uses_q8_0(eff.w_down.type);
+                const bool use_skip = (ard_.mode() == MOKSHA_ARD_EXACT_ZERO) &&
+                                      (n_ff % QK_K == 0) && ((n_ff / 256) <= 64);
+                uint64_t zmasks[kMaxSpecBatch] = {};
+                for (uint32_t sl = 0; sl < W; ++sl) {
+                    const float* mid = pf_ffn_gate_ + static_cast<size_t>(sl) * n_ff;
+                    if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
+                        kernels_.quantize_q8_K(mid, pf_q8k_ + static_cast<size_t>(sl) * ff_q8k, n_ff,
+                                               use_skip ? &zmasks[sl] : nullptr, nullptr);
+                    }
+                    if (ff_q80 && need_dn_q80) {
+                        kernels_.quantize_q8_0(mid, pf_q80_ + static_cast<size_t>(sl) * ff_q80, n_ff,
+                                               (use_skip && !need_dn_q8k) ? &zmasks[sl] : nullptr);
+                    }
+                }
+                parallel_gemm(eff.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_, d_m, W,
+                              use_skip ? zmasks : nullptr);
+                if (leased) update_dense_secant(inst.layer_idx, loop_pass_, pf_ffn_in_, pf_ffn_out_);
+                for (uint32_t sl = 0; sl < W; ++sl) {
+                    float*       h = pf_h_ + static_cast<size_t>(sl) * d_m;
+                    const float* y = pf_ffn_out_ + static_cast<size_t>(sl) * d_m;
+                    for (uint32_t i = 0; i < d_m; ++i) h[i] += y[i];
+                }
+                if (leased) dense_store_.release_layer(inst.layer_idx);
+                break;
             }
-
-            parallel_gemm(eff.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_, d_m, W,
-                          use_skip ? zmasks : nullptr);
-            if (leased) update_dense_secant(inst.layer_idx, loop_pass_, pf_ffn_in_, pf_ffn_out_);
-
-            for (uint32_t sl = 0; sl < W; ++sl) {
-                float*       h  = pf_h_ + static_cast<size_t>(sl) * d_m;
-                const float* y  = pf_ffn_out_ + static_cast<size_t>(sl) * d_m;
-                for (uint32_t i = 0; i < d_m; ++i) h[i] += y[i];
-            }
-            if (leased) dense_store_.release_layer(inst.layer_idx);
             break;
         }
+
         case OpCode::FINAL_LOGITS: {
             // The single-sequence path mirrors the last residual into h_pre_norm_ here,
             // and the next step's attention and NextN drafting read it. Without this the
@@ -2792,14 +2951,18 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
             }
             break;
         }
+        case OpCode::LAYER_MOE_FFN:
+            // MoE FFN needs per-slot expert state and is refused rather than silently
+            // mis-executed.
+            return 0;
         default:
-            // MoE FFN, shared-expert and any opcode not handled here need per-slot
-            // expert state and are refused rather than silently mis-executed.
-            if (inst.op == OpCode::LAYER_MOE_FFN) return 0;
-            break;
+            // Shared-expert and any opcode not handled here are likewise unsupported in
+            // batch mode; refusing is the only safe answer.
+            return 0;
         }
     }
 
+    exact_batch_ = false;   // restore prefill/fused behaviour for any later pass
     for (uint32_t sl = 0; sl < W; ++sl) {
         if (!kv_.select_slot(sl, W)) return 0;
         kv_.set_slot_pos(sl, kv_.slot_pos(sl) + 1);

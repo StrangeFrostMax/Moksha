@@ -358,6 +358,12 @@ private:
     uint32_t          spec_last_batch_          = 1;
     uint32_t          spec_last_yield_          = 1;
     uint32_t          batch_width_              = 0;   // 0 = single-sequence mode
+    // When true, a multi-sequence batch reuses weight ROWS but executes the same
+    // gemv_rows kernel the single-sequence path uses, so batch results are
+    // bit-identical to running each sequence alone on EVERY backend. Set while
+    // batch_width_ > 1. See parallel_gemm() for why the fused batch kernel cannot
+    // make that promise.
+    bool              exact_batch_              = false;
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 
