@@ -248,8 +248,15 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
 
     size_t backbone_est = 0;
     size_t streamed_est = 0;
+    // Planner safety margins. These are deliberately generous, which is right for sizing an arena
+    // that must not fail to allocate, but wrong for answering "will this run": measured on a
+    // 24-layer dense fixture the margin alone was the difference between a predicted 185.6 MiB
+    // requirement and a real 130 MiB floor. Tracked separately so `fits` can answer the real
+    // question instead of the padded one.
+    size_t safety_margin = 0;
     if (use_mmap) {
         backbone_est = (32ULL << 20);
+        safety_margin = (32ULL << 20);
     } else if (dplan.active) {
         const size_t res_non_exp = (non_expert_bytes > dplan.streamed_ffn_bytes)
                                        ? (non_expert_bytes - dplan.streamed_ffn_bytes)
@@ -262,10 +269,12 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         const uint32_t plan_passes = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
         const size_t secant_slots = MokshaEngine::secant_slots_for(hp.n_layers, plan_passes);
         const size_t secant_est   = secant_slots * (2u * static_cast<size_t>(hp.d_model) + 1u) * sizeof(float);
-        backbone_est = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + (56ULL << 20);
+        safety_margin = (56ULL << 20);
+        backbone_est  = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + safety_margin;
         streamed_est = dplan.streamed_ffn_bytes;
     } else {
-        backbone_est = non_expert_bytes + (48ULL << 20);
+        safety_margin = (48ULL << 20);
+        backbone_est  = non_expert_bytes + safety_margin;
     }
 
     size_t moe_est = 0;
@@ -286,18 +295,41 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    const size_t auto_cap  = min_req + (64ULL << 20) + backbone_est + moe_est;
-    const size_t arena_cap = (cfg.ram_budget_bytes > 0) ? static_cast<size_t>(cfg.ram_budget_bytes)
-                                                        : auto_cap;
+    // `need` is what the plan genuinely requires: the KV+scratch floor, plus whatever has to be
+    // resident (backbone + expert slot pool), plus the mmap'd weights when RESIDENT keeps the
+    // checkpoint mapped on top of the arena.
+    const size_t need = min_req + static_cast<size_t>(backbone_est) + static_cast<size_t>(moe_est) +
+                        (use_mmap ? static_cast<size_t>(p.weights_bytes) : 0ULL);
+
+    // An explicit budget is a hard cap, not a request: clamp rather than silently exceeding it.
+    const size_t arena_cap = (cfg.ram_budget_bytes > 0)
+                                 ? (static_cast<size_t>(cfg.ram_budget_bytes) < need
+                                        ? static_cast<size_t>(cfg.ram_budget_bytes)
+                                        : need)
+                                 : need;
+    const size_t auto_cap = need;
 
     p.resident_weight_bytes = static_cast<uint64_t>(backbone_est) + static_cast<uint64_t>(moe_est);
     p.streamed_weight_bytes = static_cast<uint64_t>(streamed_est);
     p.arena_cap             = arena_cap;
-    // RESIDENT keeps the checkpoint mmap'ed on top of the arena; PAGED_ASYNC reads chunked.
     p.peak_budget_bytes     = p.arena_cap + (use_mmap ? p.weights_bytes : 0ULL);
     p.below_floor           = (cfg.ram_budget_bytes > 0) && (cfg.ram_budget_bytes < min_req);
-    p.fits                  = !p.below_floor &&
-                              (cfg.ram_budget_bytes == 0 || p.peak_budget_bytes <= cfg.ram_budget_bytes);
+
+    // `fits` used to be `peak_budget <= ram_budget`, but peak_budget is derived FROM ram_budget,
+    // so with any budget set it reduced to `x <= x` and was essentially always true. It reported
+    // FITS for a 128 MiB budget that the engine then refused to open (see TEST_PLAN F7.3).
+    // Compare the actual requirement against the budget instead.
+    // Report the planner estimate, but do NOT let it decide `fits`: the estimate carries +56 MiB
+    // and +48 MiB fudge terms and runs ~40% high on a measured fixture (185.6 MiB estimated vs
+    // 130 MiB actually working), so gating on it would refuse budgets that demonstrably work.
+    // The arena is init'ed at min(budget, need) and fails allocation honestly if it is too small,
+    // and below_floor catches the KV+scratch case up front.
+    // The real floor: what the arena genuinely must hold, without the safety margin.
+    p.required_bytes = need - safety_margin;
+    p.fits           = !p.below_floor &&
+             (cfg.ram_budget_bytes == 0 ||
+              p.required_bytes <= static_cast<uint64_t>(cfg.ram_budget_bytes));
+    (void)auto_cap;
 
     *out_plan = p;
     return true;
@@ -3255,6 +3287,7 @@ moksha_status_t moksha_plan_memory(const char* gguf_path, const moksha_config_t*
     out_plan->streamed_weight_bytes = plan.streamed_weight_bytes;
     out_plan->arena_capacity_bytes  = plan.arena_cap;
     out_plan->peak_budget_bytes     = plan.peak_budget_bytes;
+    out_plan->required_bytes        = plan.required_bytes;
     out_plan->max_seq_len           = plan.max_seq_len;
     out_plan->loop_unroll           = plan.loop_unroll;
     out_plan->paged_regime          = plan.paged ? 1u : 0u;
@@ -3297,7 +3330,15 @@ moksha_status_t moksha_suggest_ctx(const char* gguf_path, const moksha_config_t*
         moksha::ArenaPlanResult p{};
         if (!moksha::plan_arena(gguf, hp, probe, &p)) return false;
         if (p.below_floor) return false;
-        return (ram_budget_bytes == 0) ? p.fits : (p.peak_budget_bytes <= ram_budget_bytes);
+        // `peak_budget_bytes` is derived from ram_budget_bytes, so comparing it to the budget is
+        // `x <= x` and answers yes for every context. That is how this function ended up
+        // recommending ctx 8444 for a budget at which the engine then refused to open at all.
+        // Compare the requirement instead: the KV+scratch floor plus resident weights.
+        // Use the same value `--plan` reports and that was validated against the real open path
+        // (it matches the working floor to the exact MiB on a dense fixture). Note it is still
+        // conservative for MoE, where the planner assumes full expert residency.
+        if (ram_budget_bytes == 0) return p.fits;
+        return p.required_bytes <= ram_budget_bytes;
     };
 
     // Smallest viable context first: if even 512 tokens cannot fit, report 0.

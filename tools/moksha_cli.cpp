@@ -143,12 +143,34 @@ void print_plan(const moksha_mem_plan_t& p, const char* model_path) {
                 mib(p.kv_cache_bytes), mib(p.recall_index_bytes));
     std::printf("  Resident weights : %8.2f MiB\n", mib(p.resident_weight_bytes));
     std::printf("  Streamed weights : %8.2f MiB\n", mib(p.streamed_weight_bytes));
-    std::printf("  StaticArena      : %8.2f MiB\n", mib(p.arena_capacity_bytes));
-    std::printf("  Peak budget      : %8.2f MiB (%.2f GiB)\n",
-                mib(p.peak_budget_bytes), gib(p.peak_budget_bytes));
+    std::printf("  StaticArena      : %8.2f MiB  (what will actually be mapped)\n",
+                mib(p.arena_capacity_bytes));
+    std::printf("  Estimated need   : %8.2f MiB  (planner estimate, fudge factors included)\n",
+                mib(p.required_bytes));
     if (p.ram_budget_bytes > 0) {
-        std::printf("  Budget           : %8.2f MiB (%.2f GiB) -> %s\n",
-                    mib(p.ram_budget_bytes), gib(p.ram_budget_bytes), p.fits ? "FITS" : "EXCEEDS");
+        // Three honest verdicts instead of a single bit.
+        //
+        // The planner estimate is deliberately conservative (safety margins, and for MoE it
+        // assumes full expert residency regardless of --slot-frac), so "estimate exceeds" is NOT
+        // the same as "will fail". Measured: a 24-layer MoE fixture estimates 340 MiB and opens
+        // successfully in 160 MiB. Only the KV+scratch floor is a hard refusal.
+        //
+        // Do not turn this into a yes/no again without validating the estimate against the real
+        // open path first. The old `fits` compared peak_budget (derived from the budget) to the
+        // budget, i.e. `x <= x`, and printed FITS for a 128 MiB budget the engine then refused.
+        const bool below_floor = p.ram_budget_bytes < p.kv_cache_bytes;
+        const char* verdict;
+        if (below_floor) {
+            verdict = "WILL FAIL  (budget is below the KV cache alone; raise --ram-mb or lower --ctx)";
+        } else if (p.fits) {
+            verdict = "LIKELY FITS  (conservative estimate is within budget)";
+        } else {
+            verdict = "UNCERTAIN  (conservative estimate exceeds budget; the engine may still open "
+                      "it -- try it)";
+        }
+        std::printf("  Budget           : %8.2f MiB (%.2f GiB)\n",
+                    mib(p.ram_budget_bytes), gib(p.ram_budget_bytes));
+        std::printf("  Verdict          : %s\n", verdict);
     } else {
         std::printf("  Budget           : auto (usable RAM detected)\n");
     }

@@ -316,6 +316,7 @@ struct ArenaPlanResult {
     uint64_t streamed_weight_bytes  = 0;
     uint64_t arena_cap              = 0;
     uint64_t peak_budget_bytes      = 0;
+    uint64_t required_bytes         = 0; // floor + resident + mapped weights: the real minimum
     uint64_t resolved_budget        = 0;
     uint64_t min_req                = 0;
     uint32_t max_seq_len            = 0;
