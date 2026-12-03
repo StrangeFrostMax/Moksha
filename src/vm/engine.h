@@ -70,6 +70,33 @@ public:
 
     moksha_status_t prefill(const int32_t* tokens, uint32_t n_tokens, float* out_logits) noexcept;
     moksha_status_t decode_step(int32_t token_id, float* out_logits) noexcept;
+
+    // ========================================================================
+    // Multi-sequence decode batching -- the one structural win for dense streaming.
+    //
+    // A streamed FFN is read once per layer per BATCH, so B independent sequences
+    // riding in one pass divide the weight traffic by B. That is not speculation
+    // (which only pays when a draft is accepted); the yield is B by construction.
+    //
+    // Requires KV slot multiplexing, which costs context: each slot gets
+    // max_seq_len / B positions, because the sequences must stay disjoint inside one
+    // allocation. Disabled automatically on hybrid GDN models (a recurrent state
+    // summarises one sequence and cannot be multiplexed).
+    // ========================================================================
+    static constexpr uint32_t kMaxBatchSeqs = 4;
+
+    bool batch_supported() const noexcept;              // no GDN layers, KV multiplexable
+    bool batch_begin(uint32_t width) noexcept;          // width in [2, kMaxBatchSeqs]
+    void batch_end() noexcept;                          // restore single-sequence addressing
+    uint32_t batch_width() const noexcept { return batch_width_; }
+    // One batched step: each slot consumes its own token at its own position, and the
+    // logits land in out_logits[slot * n_vocab]. Returns the number of slots advanced.
+    uint32_t batch_decode_step(const int32_t* tokens_per_slot, float* out_logits) noexcept;
+    // Prefill one slot to a prompt before it joins a batch. Called with batch_begin()
+    // already in effect, so the kernel sees a normal single-sequence prefill.
+    moksha_status_t batch_prefill_slot(uint32_t slot, const int32_t* tokens, uint32_t n,
+                                       float* out_logits) noexcept;
+    uint32_t batch_slot_pos(uint32_t slot) const noexcept { return kv_.slot_pos(slot); }
     int32_t         decode_speculative(int32_t input_token, const moksha_sample_params_t* sp,
                                        int32_t* out_accepted_tokens, uint32_t max_out) noexcept;
     int32_t         sample(const float* logits, const moksha_sample_params_t* sp,
@@ -238,6 +265,11 @@ private:
     MoeWorkspace       moe_ws_{};
 
     KvCache           kv_;
+
+public:
+    /// Read-only view of the KV cache for tests (Gate G9 slot isolation/layout).
+    const KvCache& kv_debug() const noexcept { return kv_; }
+private:
     ArdController     ard_;
     std::vector<uint8_t> trace_buf_{};
     uint32_t          trace_n_ = 0, trace_tokens_ = 0, trace_layers_ = 0, trace_panels_ = 0;
@@ -325,6 +357,7 @@ private:
     // Batch actually dispatched last step (1 + drafts) and what it yielded.
     uint32_t          spec_last_batch_          = 1;
     uint32_t          spec_last_yield_          = 1;
+    uint32_t          batch_width_              = 0;   // 0 = single-sequence mode
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 

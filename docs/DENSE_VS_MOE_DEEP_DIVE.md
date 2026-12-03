@@ -231,7 +231,8 @@ keyed on `dense_store_.enabled() || moe paged`.
 
 | # | Change | Expected | Effort | Certainty | Status |
 |---|---|---|---|---|---|
-| 1 | Acceptance meter on streamed drafts | **1.2–1.7x** on dense decode | done | measured | **this PR** |
+| 1 | Acceptance meter on streamed drafts | **1.2–1.7x** on dense decode | done | measured | merged (#31) |
+| 1b | **Multi-sequence decode batching** (B sequences, one weight pass) | **1.64x @ B=2, 3.32x @ B=4** | done | **measured** | **this PR** |
 | 2 | Raise residency (pinning by *profiled* contribution instead of position) | up to ~1.4x on top of 2.7x | ~1 day | medium | next |
 | 3 | Fewer bits: prefer IQ3_XXS/IQ2 over Q4_K for 30–40 GB | **2x fewer bytes** than Q4_K | a re-download | high | guidance, not code |
 | 4 | Prompt/prefix KV cache in the server (kindi ships one) | large on agentic/multi-turn | 2–3 days | high | unbuilt |
@@ -240,7 +241,44 @@ keyed on `dense_store_.enabled() || moe paged`.
 | 7 | Last-token-only LM head under streaming | small (already shortlisted) | — | — | done |
 | ✗ | Panel cache, deeper prefetch, reordering bytes | 0 | — | measured | closed |
 
-Pareto cut: **#1–#4**. Everything below the line is noise next to residency and bits.
+Pareto cut: **#1, #1b, #2–#4**. Everything below the line is noise next to residency and bits.
+
+### 4.1 Measured: multi-sequence decode batching (the "largest win")
+
+Speculation has to *earn* its batch: it only pays when acceptance keeps
+`(accepted+1)/next_batch > 1`, which is why the depth had to be capped. Independent
+sequences do not have that problem. Every streamed FFN panel is read once per layer per
+step regardless of how many sequences are in the step, so B sequences divide weight
+traffic by B with **no acceptance term at all** — the yield is exactly B.
+
+`tools/moksha_batch_bench.cpp` (104 MiB dense Q4_K fixture, 24 tokens/sequence, 8-token
+prompt, paged async, same total work on both sides):
+
+| width | sequential | batched | speed | cold bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 5820.8 ms, 8.2 tok/s, 4177 MB | 3547.4 ms, 13.5 tok/s, 2172 MB | **1.64x** | **1.92x fewer** |
+| 4 | 12812.4 ms, 7.5 tok/s, 8353 MB | 3860.7 ms, 24.9 tok/s, 2339 MB | **3.32x** | **3.57x fewer** |
+
+The important number is the second row's *marginal* cost: going from B=2 to B=4 added
+347 ms for twice the output (13.7 → 24.9 tok/s). Batching is almost free once the weight
+pass is already paid for, which is exactly what the model predicts and why width, not
+acceptance, is the lever.
+
+Correctness bar, asserted by Gate G9: **max logit diff 0.00e+00** against the same two
+sequences run separately, for prefill and every decode step. The batch is not
+approximately the same; it is bit-identical, because attention and the LM head stay
+per-slot and only the streamed FFN is shared.
+
+Cost, stated plainly: the KV allocation is split into B windows, so each sequence gets
+`max_seq_len / B` positions. That is a real trade (a 4096-token model gives 2048 each at
+B=2), which is why `n_decode_slots` defaults to 1 and batching is opt-in. Unsupported
+configurations are refused, not degraded: Gated DeltaNet layers keep a per-sequence
+recurrent state that cannot be multiplexed, so `batch_begin` fails on those models.
+
+What this does *not* fix: a single interactive user still gets one sequence and gains
+nothing. The win is on throughput for concurrent requests (a server, a batch job, a
+sweep), and that is where a streaming engine was previously at its worst — its per-token
+cost is per-*sequence*, not per-*byte-of-output*.
 
 ---
 

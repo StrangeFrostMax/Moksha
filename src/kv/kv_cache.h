@@ -30,12 +30,14 @@ public:
     static constexpr uint32_t kExactSlotsPerLayer = kExactSinkSlots + kExactLocalRing;
 
     static size_t estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_len,
-                                       moksha_kv_mode_t mode) noexcept;
+                                       moksha_kv_mode_t mode,
+                                       uint32_t exact_seq_slots = 1) noexcept;
 
     KvCache() noexcept = default;
 
     bool init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
-              StaticArena& arena, uint32_t sparse_top_m = 0) noexcept;
+              StaticArena& arena, uint32_t sparse_top_m = 0,
+              uint32_t exact_seq_slots = 1) noexcept;
     void reset() noexcept;
     // Clamps to KvFetchIndex::kMaxRecallM (1024): a budget above the cap would otherwise be
     // silently truncated deep inside the recall index, so it is normalised once at open time.
@@ -69,7 +71,104 @@ public:
                             bool l2_norm_q, float* attn_out,
                             ThreadPool* pool = nullptr) noexcept;
 
-    void advance_pos(uint32_t delta = 1) noexcept { cur_pos_ += delta; }
+    // The active slot's cursor must move with cur_pos_, otherwise a prefill would
+    // advance the absolute position while leaving the slot cursor behind and the next
+    // batched step would attend at the wrong place.
+    void advance_pos(uint32_t delta = 1) noexcept {
+        cur_pos_ += delta;
+        if (slot_ < kMaxSeqSlots) slot_pos_[slot_] = cur_pos_;
+    }
+
+    // ========================================================================
+    // Multi-sequence multiplexing (slot addressing)
+    //
+    // Every KV access in this class is already a pure function of (layer, seq_pos)
+    // except cur_pos_, which is used in exactly three places below. A "slot" is a
+    // disjoint position window inside the existing allocation, so B independent
+    // sequences can share one weight pass through the streamed FFN -- which is the
+    // single thing that makes dense streaming faster, because the weight read is
+    // per-batch rather than per-token.
+    //
+    // Slot 0 owns the WHOLE original allocation, so single-sequence behaviour is
+    // bit-identical to before this existed (same addresses, same ring positions).
+    // Slot s > 0 owns one sub-window carved out of it, which means enabling
+    // multiplexing costs capacity for slot 0 -- that trade is explicit in
+    // slot_capacity() and is the reason this is opt-in rather than automatic.
+    // ========================================================================
+    static constexpr uint32_t kMaxSeqSlots = 8;
+
+    uint32_t n_seq_slots() const noexcept { return n_slots_; }
+
+    // Positions available to one slot at a given multiplex width. Width 1 returns
+    // max_seq_len unchanged.
+    uint32_t slot_capacity(uint32_t width) const noexcept {
+        if (width == 0) width = 1;
+        if (width > kMaxSeqSlots) width = kMaxSeqSlots;
+        return max_seq_len_ / width;
+    }
+
+    // Re-prefix the per-layer tables so slot `slot` addresses its own window, and
+    // point cur_pos_ at that slot's cursor. Note this rewrites ALL per-layer
+    // offsets, so every slot must be rewritten before it is used -- the engine
+    // does that in select_slot() immediately before touching attention.
+    bool select_slot(uint32_t slot, uint32_t width) noexcept {
+        if (width == 0) width = 1;
+        if (width > kMaxSeqSlots) width = kMaxSeqSlots;
+        if (slot >= width) return false;
+        // Width must divide the allocation evenly. 24 layers x 4096 positions with
+        // width 3 would leave position 4095 addressable by nobody and make the tail of
+        // the last layer's ring unreachable, so an uneven split is refused outright.
+        if (max_seq_len_ % width != 0) return false;
+        const uint32_t sub = max_seq_len_ / width;
+        if (sub == 0) return false;
+
+        n_slots_ = width;
+        slot_    = slot;
+        const uint32_t base = slot * sub;
+
+        // Each slot is a sub-window INSIDE every layer's original block, so the layer
+        // stride must stay the NATIVE cap. Accumulating the clamped cap instead makes
+        // each layer's base drift past the slot window and land in the next slot's
+        // memory -- which is exactly how two batched sequences end up reading each
+        // other's keys. Gate G9 diverged before this fix and is bit-exact after it.
+        size_t native_off = 0;
+        for (uint32_t l = 0; l < n_kv_layers_; ++l) {
+            const uint32_t ncap = layer_caps_native_[l];
+            if (ncap == 0) {                        // GDN layer: nothing to carve
+                layer_pos_offsets_[l] = native_off;
+                continue;
+            }
+            layer_caps_[l]        = (ncap >= max_seq_len_) ? sub : (ncap > sub ? sub : ncap);
+            layer_pos_offsets_[l] = native_off + base;
+            native_off           += ncap;           // native stride, never the clamped one
+        }
+        slot_window_end_ = base + sub;
+        cur_pos_         = slot_pos_[slot];
+        // GDN state is per-sequence and cannot be multiplexed: a Gated DeltaNet
+        // recurrent matrix is a running summary of ONE sequence. If any layer is
+        // GDN we therefore refuse the slot rather than silently mixing state.
+        return n_gdn_layers_ == 0;
+    }
+
+    // This slot's own position counter, without the slot base applied.
+    uint32_t slot_pos(uint32_t slot) const noexcept {
+        return (slot < kMaxSeqSlots) ? slot_pos_[slot] : 0;
+    }
+    void set_slot_pos(uint32_t slot, uint32_t pos) noexcept {
+        if (slot >= kMaxSeqSlots) return;
+        slot_pos_[slot] = pos;
+        if (slot == slot_) cur_pos_ = pos;
+    }
+
+    // Test/debug introspection (Gate G9 slot-isolation and layout checks).
+    uint32_t cap_debug(uint32_t l) const noexcept { return (l < n_kv_layers_) ? layer_caps_[l] : 0u; }
+    size_t   off_debug(uint32_t l) const noexcept { return (l < n_kv_layers_) ? layer_pos_offsets_[l] : 0u; }
+    uint32_t active_slot_debug() const noexcept { return slot_; }
+    uint32_t n_layers_debug() const noexcept { return n_kv_layers_; }
+    uint32_t native_cap_debug(uint32_t l) const noexcept {
+        return (l < n_kv_layers_) ? layer_caps_native_[l] : 0u;
+    }
+
 
 private:
     uint8_t* key_slot_ptr(uint32_t layer, uint32_t ring_pos, uint32_t kv_head) noexcept {
@@ -85,26 +184,49 @@ private:
         return v_pool_ + ((layer_pos_offsets_[layer] + ring_pos) * hp_.n_kv_heads + kv_head) * v_vec_bytes_;
     }
 
+    // Exact FP16 islands (attention sinks [0..3] + the 32-slot local ring) are the
+    // region attention reads MOST, so they must be per-sequence: a shared island would
+    // let two batched sequences read each other's recent tokens. The island index is
+    // therefore (sequence slot, attention layer, island slot), and the allocation is
+    // sized for exact_seq_slots_ of them (1 unless batching was requested at open).
+    // NOTE: the sequence must be passed in, not read from slot_. store_kv() runs under
+    // whatever slot is currently selected, but attention_decode() reads islands for the
+    // slot it was called with -- and when slot 1 was prefilled after slot 0 had already
+    // decoded, using the active slot_ on BOTH sides overwrote slot 0's islands with
+    // slot 1's data. Convention: the seq slot is always an explicit argument.
+    size_t exact_island_index(uint32_t seq, uint32_t attn_idx, uint32_t slot) const noexcept {
+        return (static_cast<size_t>(seq) * n_attn_layers_ + attn_idx) * kExactSlotsPerLayer + slot;
+    }
+    // Writable accessors act on the ACTIVE sequence slot (used by store_kv).
     uint16_t* exact_k_ptr(uint32_t attn_idx, uint32_t slot, uint32_t kv_head) noexcept {
         return exact_k_fp16_ +
-               ((static_cast<size_t>(attn_idx) * kExactSlotsPerLayer + slot) * hp_.n_kv_heads + kv_head) *
-                   hp_.head_dim;
-    }
-    const uint16_t* exact_k_ptr(uint32_t attn_idx, uint32_t slot, uint32_t kv_head) const noexcept {
-        return exact_k_fp16_ +
-               ((static_cast<size_t>(attn_idx) * kExactSlotsPerLayer + slot) * hp_.n_kv_heads + kv_head) *
-                   hp_.head_dim;
+               (exact_island_index(slot_, attn_idx, slot) * hp_.n_kv_heads + kv_head) * hp_.head_dim;
     }
     uint16_t* exact_v_ptr(uint32_t attn_idx, uint32_t slot, uint32_t kv_head) noexcept {
         const uint32_t vd = hp_.eff_v_head_dim();
         return exact_v_fp16_ +
-               ((static_cast<size_t>(attn_idx) * kExactSlotsPerLayer + slot) * hp_.n_kv_heads + kv_head) * vd;
+               (exact_island_index(slot_, attn_idx, slot) * hp_.n_kv_heads + kv_head) * vd;
     }
-    const uint16_t* exact_v_ptr(uint32_t attn_idx, uint32_t slot, uint32_t kv_head) const noexcept {
+    // Read-only accessors take the sequence explicitly (used by attention_decode, which
+    // is handed a seq_pos but must know WHOSE sequence it is).
+    const uint16_t* exact_k_ptr_seq(uint32_t seq, uint32_t attn_idx, uint32_t slot,
+                                    uint32_t kv_head) const noexcept {
+        return exact_k_fp16_ +
+               (exact_island_index(seq, attn_idx, slot) * hp_.n_kv_heads + kv_head) * hp_.head_dim;
+    }
+    const uint16_t* exact_v_ptr_seq(uint32_t seq, uint32_t attn_idx, uint32_t slot,
+                                    uint32_t kv_head) const noexcept {
         const uint32_t vd = hp_.eff_v_head_dim();
         return exact_v_fp16_ +
-               ((static_cast<size_t>(attn_idx) * kExactSlotsPerLayer + slot) * hp_.n_kv_heads + kv_head) * vd;
+               (exact_island_index(seq, attn_idx, slot) * hp_.n_kv_heads + kv_head) * vd;
     }
+    /// Which sequence slot does this engine-level seq_pos belong to, and where inside it?
+    /// Sequence slot that owns the sequence whose position is `seq_pos`. Positions are
+    /// per-sequence and every in-flight attention call belongs to the SELECTED slot, so
+    /// this is simply the active slot; it is kept as a named accessor because the island
+    /// readers need to say WHOSE islands they are touching.
+    uint32_t slot_base_of(uint32_t /*seq_pos*/) const noexcept { return 0u; }
+    uint32_t pos_slot_of(uint32_t /*seq_pos*/) const noexcept { return slot_; }
 
     ModelHParams     hp_{};
     moksha_kv_mode_t requested_mode_    = MOKSHA_KV_ROTO4;
@@ -116,13 +238,31 @@ private:
     uint32_t         n_gdn_layers_      = 0;
     uint32_t         max_seq_len_       = 0;
     uint32_t         cur_pos_           = 0;
+    // Multiplexing state. Defaults describe the single-sequence case exactly.
+    uint32_t         n_slots_            = 1;
+    uint32_t         exact_seq_slots_    = 1;   // islands reserved at init
+    uint32_t         slot_               = 0;
+    uint32_t         slot_window_end_    = 0;
+    uint32_t         slot_pos_[kMaxSeqSlots]{};   // per-slot cursor, base-relative
+    // Address base of the CURRENTLY SELECTED slot's window inside each layer's block.
+    //
+    // This is an ADDRESSING quantity and nothing else. Positions (cur_pos_, seq_pos,
+    // the position handed to RoPE) are per-sequence and must never have this added:
+    // doing so rotated slot 1's queries and keys by its window base (2048 radians worth
+    // of RoPE phase) while its KV sat at ring index 0, so its prefill was self-consistent
+    // but wrong -- slot-0 logits were bit-exact and slot-1 logits were off by ~0.9.
+    uint32_t         slot_base_() const noexcept {
+        if (n_slots_ <= 1) return 0;
+        return slot_ * (max_seq_len_ / n_slots_);
+    }
     uint32_t         sparse_top_m_      = 0;
     size_t           k_vec_bytes_       = 0;
     size_t           v_vec_bytes_       = 0;
     size_t           total_pos_slots_   = 0;
     size_t           kv_bytes_total_    = 0;
 
-    uint32_t*        layer_caps_        = nullptr; // 0 for GDN, swa_win for SWA, max_seq_len for Global/NextN
+    uint32_t*        layer_caps_        = nullptr; // intrinsic cap (not slot-rebased)
+    uint32_t*        layer_caps_native_ = nullptr; // immutable copy used by select_slot() // 0 for GDN, swa_win for SWA, max_seq_len for Global/NextN
     size_t*          layer_pos_offsets_ = nullptr; // Prefix sum of layer_caps_
     int32_t*         attn_layer_slot_   = nullptr; // Compacted index [0..n_attn_layers_-1] or -1
     int32_t*         gdn_layer_slot_    = nullptr; // Compacted index [0..n_gdn_layers_-1] or -1

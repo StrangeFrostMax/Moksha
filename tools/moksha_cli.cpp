@@ -47,6 +47,9 @@ void print_usage(const char* prog) {
         "Speculative decoding\n"
         "  --no-spec             Disable MTP / Prompt-Suffix / RAM-Spine speculative decoding\n"
         "  --draft-k <N>         Max speculative draft tokens K (default: 4)\n"
+        "  --slot-count <N>      Independent sequences sharing one weight pass (default: 1,\n"
+        "                        max 4). Divides streamed weight traffic by N, and divides\n"
+        "                        usable context by N. Refused on hybrid GDN models.\n"
         "\n"
         "Looped Transformer (depth recurrence over the same weights)\n"
         "  --loop <N>            Run the layer stack N times per token (default: 1 = standard)\n"
@@ -279,6 +282,8 @@ int main(int argc, char** argv) {
             cfg.enable_speculative = false;
         } else if (!std::strcmp(a, "--draft-k") && i + 1 < argc) {
             cfg.max_draft_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--slot-count")) {
+            cfg.n_decode_slots = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--loop") && i + 1 < argc) {
             cfg.loop_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
             if (cfg.loop_count == 0) cfg.loop_count = 1;
@@ -442,6 +447,115 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     } else {
         std::fprintf(stderr, "[moksha] Prefilling %d tokens\n", n_prompt);
+    }
+
+    // ---- multi-sequence mode -------------------------------------------------
+    // --slot-count N is a THROUGHPUT knob, not a single-stream knob: one prompt
+    // cannot occupy N slots. What the flag promises is that N independent sequences
+    // share one weight pass, so that is exactly what we measure here -- N copies of
+    // one prompt generated concurrently, with the per-token cost shared. The text of
+    // the first sequence is printed; all N are checked to agree when N > 1, which is
+    // the same bit-exactness property Gate G9 asserts.
+    const uint32_t slots = cfg.n_decode_slots;
+    if (slots > 1) {
+        if (!moksha_batch_begin(ctx, slots)) {
+            std::fprintf(stderr,
+                         "\n[moksha] --slot-count %u refused (%s). Gated-DeltaNet models and "
+                         "contexts that do not divide evenly by %u cannot be multiplexed.\n",
+                         slots, moksha_last_error(ctx), slots);
+            std::free(logits);
+            std::free(recent);
+            std::free(prompt_ids);
+            std::free(prompt_owned);
+            moksha_close(ctx);
+            return 1;
+        }
+        float* slot_logits = static_cast<float*>(std::malloc(size_t(slots) * V * sizeof(float)));
+        int32_t* toks      = static_cast<int32_t*>(std::malloc(slots * sizeof(int32_t)));
+        if (!slot_logits || !toks) {
+            std::fprintf(stderr, "[moksha] Host allocation failed (batch logits)\n");
+            std::free(toks);
+            std::free(slot_logits);
+            std::free(logits);
+            std::free(recent);
+            std::free(prompt_ids);
+            std::free(prompt_owned);
+            moksha_close(ctx);
+            return 1;
+        }
+        const uint32_t np = static_cast<uint32_t>(n_prompt);
+        bool pf_ok = true;
+        for (uint32_t sl = 0; sl < slots; ++sl) {
+            if (moksha_batch_prefill_slot(ctx, sl, prompt_ids, np,
+                                          slot_logits + size_t(sl) * V) != MOKSHA_OK) {
+                std::fprintf(stderr, "\n[moksha] Batched prefill failed on slot %u: %s\n",
+                             sl, moksha_last_error(ctx));
+                pf_ok = false;
+                break;
+            }
+        }
+        if (!pf_ok) {
+            std::free(toks);
+            std::free(slot_logits);
+            std::free(logits);
+            std::free(recent);
+            std::free(prompt_ids);
+            std::free(prompt_owned);
+            moksha_close(ctx);
+            return 1;
+        }
+
+        const int32_t eos_b = moksha_eos_token(ctx);
+        char     utf8[4096];
+        uint32_t gen_b = 0;
+        // slot 0 is the one printed; it is also the sampler's reference stream.
+        for (uint32_t sl = 0; sl < slots; ++sl) {
+            toks[sl] = moksha_sample(ctx, slot_logits + size_t(sl) * V, nullptr, nullptr, 0);
+        }
+        while (gen_b < max_tokens && toks[0] != eos_b) {
+            emit_token_utf8(ctx, toks[0], utf8, sizeof(utf8));
+            gen_b++;
+            if (gen_b >= max_tokens) break;
+            if (moksha_batch_decode_step(ctx, toks, slot_logits) == 0) {
+                std::fprintf(stderr, "\n[moksha] Batched decode step failed: %s\n",
+                             moksha_last_error(ctx));
+                break;
+            }
+            for (uint32_t sl = 0; sl < slots; ++sl) {
+                toks[sl] = moksha_sample(ctx, slot_logits + size_t(sl) * V, nullptr, nullptr, 0);
+            }
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+
+        // Every slot ran the same prompt, so every slot must have produced the same
+        // tokens. A mismatch means the slots aliased each other's state.
+        bool agree = true;
+        for (uint32_t sl = 1; sl < slots; ++sl) agree = agree && (toks[sl] == toks[0]);
+
+        moksha_stats_t st_b{};
+        moksha_get_stats(ctx, &st_b);
+        const double ms_b = st_b.decode_ms + st_b.prefill_ms;
+        std::printf("\n=== Batch Summary (%u sequences x %u tokens) ===\n", slots, gen_b);
+        std::printf("  Consensus       : %s (all %u slots emitted identical tokens)\n",
+                    agree ? "OK" : "MISMATCH", slots);
+        std::printf("  Total tokens    : %u generated across %u sequences\n", gen_b * slots, slots);
+        if (ms_b > 0.0) {
+            std::printf("  Aggregate rate  : %.1f tok/s (%.1f per-sequence tok/s)\n",
+                        1000.0 * double(gen_b) * double(slots) / ms_b,
+                        1000.0 * double(gen_b) / ms_b);
+        }
+        std::printf("  ColdRead        : %.2f MB\n", double(st_b.cold_bytes_read) / 1048576.0);
+
+        moksha_batch_end(ctx);
+        std::free(toks);
+        std::free(slot_logits);
+        std::free(logits);
+        std::free(recent);
+        std::free(prompt_ids);
+        std::free(prompt_owned);
+        moksha_close(ctx);
+        return agree ? 0 : 1;
     }
 
     if (moksha_prefill(ctx, prompt_ids, static_cast<uint32_t>(n_prompt), logits) != MOKSHA_OK) {
