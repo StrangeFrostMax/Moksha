@@ -21,9 +21,9 @@ Nothing in this file is a performance claim. See §7 for why.
 
 ## 1. Open failures
 
-**Currently open: F5** (sidecar payload checksum). **F1 is closed as "does not reproduce"** with
-its root cause explicitly unknown — read §1.F1 before treating the engine as proven safe on that
-path. F2, F3, F4 are fixed and gated.
+**Currently open: F6** (ARD docs). **F5 is fixed and gated.** **F1 is closed as "does not
+reproduce"** with its root cause explicitly unknown — read §1.F1 before treating the engine as
+proven safe on that path. F2, F3, F4, F5 are fixed and gated.
 
 ### F1 — DOES NOT REPRODUCE (was: SIGSEGV on a downloaded checkpoint)
 
@@ -137,34 +137,142 @@ sub-allocation overruns. Bounds are now asserted arithmetically.
 
 ---
 
-### F5 — OPEN: sidecar payload is not integrity-checked
+### F5 — FIXED: sidecar payload was not integrity-checked
 
 | | |
 | :--- | :--- |
-| **Status** | **Open. Documented, not fixed.** |
-| **Severity** | Medium — corrupt input yields wrong output with no error |
-| **Where** | `.moksha.bp` load path (dense *and* MoE use the same header/descriptor scheme) |
+| **Was** | Sidecar refused header tampering and truncation, but silently accepted a corrupted data region and decoded garbage with exit 0 |
+| **Now** | Sidecar format v3 carries a SHA-256 over the payload; corruption anywhere in the data region is refused at open, exit 1 |
+| **Gate** | **G7** in `test_gateG_dense_streaming`: 6 corrupted positions, teeth verified |
+| **Cost** | One sequential read of the sidecar at attach; measured +11 to +14 ms on a 2.7 MB sidecar |
 
-**What is protected.** The header is validated: `magic`, `version`, and `model_hash` /
-`quant_hash` must match the GGUF, and a truncated file is rejected (`I/O failure ... Invalid or
-mismatched Dense .moksha.bp sidecar`, exit 1). `Gate G2` covers the hash-mismatch case.
+**What was wrong.** Format v2 validated magic, version, `model_hash`, `quant_hash`, layer count,
+expert count and `slot_bytes`. Every one of those lives in the first 64 bytes. There was no
+commitment over the data region at all, so a file whose payload was corrupted, partially written,
+or overwritten decoded silently into wrong numbers and returned success. The header-only tamper
+gate (G2) passed because it only ever touched `model_hash`.
 
-**What is not.** The **payload is never checksummed**. Overwriting 64 KiB inside the data region
-of a valid sidecar is accepted silently and produces fluent nonsense:
+**The fix.** Format v3 adds two header fields:
+
+```c
+uint64_t payload_bytes;      // file_size - data_offset
+uint8_t  payload_sha256[32]; // SHA-256 over file[data_offset .. EOF)
+```
+
+The packer computes the digest while streaming the payload (it cannot go in the header until the
+end, so the header is written, then patched via `fseek`). `verify_sidecar_payload_sha256()`
+re-reads the region once at attach time and compares in constant time. `data_offset` is itself
+inside the header, and truncation can only shrink the payload, so the triple
+`(data_offset, payload_bytes, sha256)` cannot be moved without detection.
+
+Two adjacent holes were closed in the same area, both reachable from a corrupt file:
+
+- The MoE attach path never bounds-checked descriptors before using `abs_offset` and `slot_bytes`
+  as DMA targets. A descriptor past EOF meant a read into an arbitrary length.
+- The dense attach path loaded descriptors with an **unchecked** `pread`; on failure it carried on
+  with uninitialised `BitplaneEntryDesc` memory. Both now validate against `hdr.slot_bytes` and
+  the real file size, and the dense load failure is fatal.
+
+**Verified behaviour** (the original attack, on both a dense and a MoE fixture):
+
+| Attack | Before | After |
+| :--- | :--- | :--- |
+| header `magic`/`version` byte | refused | refused |
+| `model_hash` | refused | refused |
+| truncation -4 KiB | refused | refused |
+| payload, first 1 KiB | **accepted** | refused |
+| payload, single byte at mid-file | **accepted** | refused |
+| payload, last 4 bytes | **accepted** | refused |
+| payload, 64 KiB block | **accepted** | refused |
+| clean sidecar | accepted | accepted |
+
+**Teeth check.** Neutering the verifier (making it return `true` unconditionally) makes G7 fail
+immediately with `payload corruption at byte 4096 of 1773568 was accepted`. The gate is not
+decoration.
+
+**Measured cost** (2-core host, **2,707,456-byte** sidecar, 30-layer dense fixture, 32 tokens,
+5 runs each, full process wall clock):
+
+| | wall clock |
+| :--- | :--- |
+| with payload verification | 123, 132, 126, 123, 129 ms |
+| verification temporarily disabled, then restored | 118, 114, 112, 113, 112 ms |
+
+So **+11 to +14 ms for 2.7 MB**, which is the sequential read plus hashing, scaling linearly with
+sidecar size. Extrapolating, a 1 GiB sidecar would cost on the order of +4 s at page-cache speed.
+That extrapolation is arithmetic, not a measurement, and it is why a per-record digest is worth
+considering for large sidecars: it costs a hash per record at pack time and nothing at read time,
+and lets a cold start verify only the records it touches.
+
+**Honest scope.** This detects corruption and accident. It is **not** a MAC: anything that can
+rewrite the file can recompute the digest. Defending against a deliberate forger needs a key the
+format does not carry. Do not describe the sidecar as authenticated, only as integrity-checked
+against corruption.
+
+**Format compatibility.** v3 is a breaking change. v2 sidecars are **rejected**, not trusted,
+because a v2 file carries no commitment over its contents and there is nothing to validate it
+against. Re-run `moksha-pack` after pulling this change.
+
+
+### F6 — New: ARD is inert on dense, and `gate`/`ucb` change the output
+
+| | |
+| :--- | :--- |
+| **Severity** | Documentation defect, plus one real surprise |
+| **Verified** | Yes, on this branch, with fixtures from `moksha-genmodel` |
+| **Feature** | `--ard <off\|exact\|cert\|gate\|ucb>` |
+
+**(a) ARD does nothing on a dense model.** Measured on a 30-layer dense fixture, 32 tokens, three
+runs per cell:
+
+| regime | ARD mode | panels omitted | cold I/O | decode tok/s |
+| :--- | :--- | :--- | :--- | ---: |
+| resident | off | 0 / 0 | 0.00 MiB | 1013.5 |
+| resident | exact | 0 / 1290 | 0.00 MiB | 885.8 |
+| resident | cert | 0 / 1290 | 0.00 MiB | 929.9 |
+| resident | gate | 0 / 1290 | 0.00 MiB | 904.1 |
+| resident | ucb | 0 / 1290 | 0.00 MiB | 933.3 |
+| paged | off | 0 / 0 | 40.31 MiB | 317.4 |
+| paged | exact | 0 / 1290 | 40.31 MiB | 414.0 |
+| paged | cert | 0 / 1290 | 40.31 MiB | 421.4 |
+| paged | gate | 0 / 1290 | 40.31 MiB | 463.3 |
+| paged | ucb | 0 / 1290 | 40.31 MiB | 436.9 |
+
+**Zero panels omitted in every mode. Cold I/O is byte-identical.** ARD does not reduce streaming
+traffic on dense at all. The decode column moves between 317 and 463 tok/s with no ordering that
+matches the modes, so it is run-to-run noise, not a speedup; do not read a performance claim out of
+it. The only observable effect is that the superblock count becomes non-zero once a mode is
+selected (`0/0` versus `0/1290`).
+
+So: **ARD is not a low-RAM mechanism.** It does not shrink resident weights or cold I/O on dense.
+The thing that actually makes low-RAM work is the paged/streamed path plus the sidecar, and that
+is measured separately in §5.
+
+**(b) `gate` and `ucb` change the model output.** On a 4-layer MoE fixture, greedy, fixed seed:
 
 ```
-good sidecar   : "Hi guys!I'm so excited to be able to get the guys out of the guys."
-64 KiB of 0xFF : "Hi reviewsasmione).uedceremaioneioneioneioneioneioneioneioneione..."
-(exit 0, full telemetry printed, no warning)
+--ard off    hello theretok_353e…tok_353e…tok_371tok_503tok_353e…
+--ard exact  hello theretok_353e…tok_353e…tok_371tok_503tok_353e…   (identical to off)
+--ard cert   hello theretok_353e…tok_353e…tok_371tok_503tok_353e…   (identical to off)
+--ard gate   hello theretok_353…tok_347…tok_328…tok_328,…tok_328…   (differs)
+--ard ucb    hello theretok_353…tok_353…tok_353…tok_371tok_503…     (differs)
 ```
 
-**Why it matters.** Same failure shape as F2: wrong output, no signal. The header makes
-corruption *detectable in principle* but nothing detects it in practice.
+`ucb` omitted **60 of 60** superblocks (100%) on that model and produced different text as a
+result. That is arguably correct per `ARD_V0_2_SPEC.md` §10, which says statistical screens are
+"not a deterministic guarantee", and Track C is explicitly a predictor. But the README lists all
+three tracks in one bullet with one framing, and the route digest, which this document relies on
+elsewhere as an invariant, **changes** between `off` and `gate`/`ucb`.
 
-**Suggested fix.** Add an optional `uint64_t payload_crc` (or SHA-256) to the header, computed over
-the record region at pack time and verified at attach. Cost is one pass over the file at pack time
-and one at load — cheap next to the I/O this file exists to save. This is a **format version bump**
-(`version` is currently 2), so it needs a compatibility decision.
+**What needs fixing, and what does not.** Nobody should make `gate`/`ucb` bit-identical; that
+would delete the thing they exist for. What is wrong is a single lossless framing across three
+tracks that are not the same. Separately, a 100% omission rate on a 4-layer model looks like a
+calibration problem rather than a working predictor, and should be checked on a real checkpoint
+before anyone claims ARD is useful.
+
+**Docs correction needed:** README §8 (the ARD bullet) should split Track A (`EXACT_ZERO`, lossless,
+measured) from Tracks B and C (statistical, change output by design).
+
 
 ---
 
@@ -238,8 +346,8 @@ Baseline to compare your run against. **13/13 suites, total wall clock ≈ 8.7 s
 | `test_gateK_vulkan_expert_affinity` | K | 83 ms | K9 mirror bit-identical; **K10** geometry contract; device path never runs |
 
 Real-checkpoint results (`scripts/real_model_matrix.sh`, **21/21**): dense and MoE both
-byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes,
-4 ARD modes, `--kv-top-m`; expert policy **1080.2 → 793.3 MiB** cold I/O with an identical digest.
+byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes
+and `--kv-top-m`. **Not** across all ARD modes: `gate` and `ucb` change it, see §1.F6; expert policy **1080.2 → 793.3 MiB** cold I/O with an identical digest.
 
 ---
 
@@ -429,13 +537,28 @@ printf '\x01' | dd of=/tmp/hdr.bp bs=1 seek=16 conv=notrunc status=none
 head -c 5096 /tmp/m.bp > /tmp/trunc.bp
 ./build/bin/moksha $A --sidecar /tmp/trunc.bp # expect "I/O failure ... mismatched", exit 1
 
-# 3. PAYLOAD tamper is NOT refused -- this is open defect F5, not a bug in your setup.
+# 3. PAYLOAD tamper MUST be refused (this was F5; fixed in sidecar v3). Corrupt the data
+#    region, not the header. data_offset is 4096 for these fixtures, so seek=5000 is inside it.
 cp /tmp/m.bp /tmp/pay.bp
 head -c 65536 /dev/zero | tr '\0' '\377' | dd of=/tmp/pay.bp bs=1 seek=5000 conv=notrunc status=none
-./build/bin/moksha $A --sidecar /tmp/pay.bp   # expect exit 0 and WRONG output
+./build/bin/moksha $A --sidecar /tmp/pay.bp   # expect refusal, exit 1
+
+# 3b. A SINGLE flipped byte anywhere in the payload must also be refused.
+DO=$(od -A n -t u8 -j 56 -N 8 /tmp/m.bp | tr -d ' ')   # data_offset, read from the header
+cp /tmp/m.bp /tmp/one.bp
+printf '\377' | dd of=/tmp/one.bp bs=1 seek=$((DO+1)) conv=notrunc status=none
+./build/bin/moksha $A --sidecar /tmp/one.bp   # expect refusal, exit 1
+
+# 3c. A clean sidecar must still load: integrity checking must not reject valid files.
+./build/bin/moksha $A --sidecar /tmp/m.bp     # expect exit 0
 ```
-**Pass criteria:** items 1 and 2 refuse. Item 3 currently produces fluent garbage with exit 0;
-if it ever starts refusing, F5 has been fixed.
+**Pass criteria:** 1, 2, 3 and 3b all refuse with exit 1; 3c exits 0. Automated as **Gate G7**,
+which corrupts six positions (first byte, first+1, a third in, the exact middle, the last byte, and
+a 64 KiB block) and requires all six to be refused.
+
+**Note on `seek=3072`:** that offset is *before* `data_offset` (4096) and lands in alignment
+padding, which is deliberately outside the hashed region, so flipping it is correctly a no-op. It
+is not a useful tamper test.
 
 ```bash
 # 4. Confirm F2's regression test really guards the fix.
@@ -502,9 +625,8 @@ A backtrace from either checkpoint closes F1. Please attach it to an issue.
 
 | Priority | Item | Why |
 | ---: | :--- | :--- |
-| 1 | **D1–D5** — doc defects | Cheap, and they currently mislead readers |
-| 2 | **F5** — sidecar payload checksum | Silent corruption today, same shape as F2 |
-| 3 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
-| 4 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
-| 5 | **U8** — macOS CI job | Largest untested platform surface |
-| 6 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |
+| 1 | **D1–D5 + F6 doc half** — doc defects | Cheap, and they currently mislead readers. F6 adds a concrete case: ARD is documented as one lossless feature when Track A is lossless and B/C are statistical |
+| 2 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
+| 3 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
+| 4 | **U8** — macOS CI job | Largest untested platform surface |
+| 5 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |

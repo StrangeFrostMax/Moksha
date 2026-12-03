@@ -272,6 +272,109 @@ bool test_gateG2_dense_bitplane_sidecar(const std::string& dense_q4k_path) {
         }
     }
 
+    // 3b. F5 GATE -- PAYLOAD integrity, not just header integrity.
+    //
+    // The check above corrupts model_hash, i.e. a field in the first 16 bytes.
+    // Version 2 of the format had NO commitment over the data region, so every
+    // header-only tamper test passed while a corrupted payload decoded silently
+    // into garbage and exited 0. This gate flips payload bytes and requires
+    // refusal, which is the case that was actually broken.
+    {
+        FILE* src_f = std::fopen(bp_path.c_str(), "rb");
+        if (!src_f) return false;
+        std::fseek(src_f, 0, SEEK_END);
+        const long sz = std::ftell(src_f);
+        std::fseek(src_f, 0, SEEK_SET);
+        std::vector<uint8_t> raw(static_cast<size_t>(sz));
+        if (std::fread(raw.data(), 1, raw.size(), src_f) != raw.size()) {
+            std::fclose(src_f);
+            return false;
+        }
+        std::fclose(src_f);
+
+        const auto* fh = reinterpret_cast<const BitplaneFileHeader*>(raw.data());
+        if (fh->version != kBpVersion || fh->payload_bytes == 0 ||
+            fh->payload_bytes != raw.size() - fh->data_offset) {
+            std::fprintf(stderr,
+                         "  [FAIL] F5: header carries no payload commitment "
+                         "(version=%u payload_bytes=%llu data_offset=%llu size=%zu)\n",
+                         fh->version, static_cast<unsigned long long>(fh->payload_bytes),
+                         static_cast<unsigned long long>(fh->data_offset), raw.size());
+            std::remove(bp_path.c_str());
+            return false;
+        }
+
+        // Offsets inside the payload region: first byte, one past it, the exact
+        // middle, and the final byte. Also a full 64 KiB block, which is the
+        // overwrite that the old code demonstrably swallowed.
+        const size_t d0     = static_cast<size_t>(fh->data_offset);
+        const size_t mid    = d0 + (raw.size() - d0) / 2;
+        const size_t probes[5] = { d0, d0 + 1, mid, raw.size() - 1, d0 + (raw.size() - d0) / 3 };
+
+        int caught = 0;
+        for (int i = 0; i < 5; ++i) {
+            std::vector<uint8_t> bad = raw;
+            bad[probes[i]] ^= 0xFFu;
+            FILE* f = std::fopen(bp_bad_path.c_str(), "wb");
+            if (!f || std::fwrite(bad.data(), 1, bad.size(), f) != bad.size()) {
+                if (f) std::fclose(f);
+                return false;
+            }
+            std::fclose(f);
+
+            moksha_config_t cfg{};
+            moksha_default_config(&cfg);
+            cfg.io_regime             = MOKSHA_IO_PAGED_ASYNC;
+            cfg.expert_slot_fraction  = 0.25f;
+            cfg.bitplane_sidecar_path = bp_bad_path.c_str();
+            moksha_context_t* ctx = nullptr;
+            const moksha_status_t st = moksha_open(dense_q4k_path.c_str(), &cfg, &ctx);
+            if (st == MOKSHA_OK || ctx != nullptr) {
+                std::fprintf(stderr,
+                             "  [FAIL] F5: payload corruption at byte %zu of %zu was accepted "
+                             "(-- the data region is not integrity-checked)\n",
+                             probes[i], raw.size());
+                if (ctx) moksha_close(ctx);
+                std::remove(bp_bad_path.c_str());
+                std::remove(bp_path.c_str());
+                return false;
+            }
+            ++caught;
+        }
+
+        // 64 KiB block overwrite, the original F5 reproduction.
+        {
+            std::vector<uint8_t> bad = raw;
+            const size_t start = d0 + (raw.size() - d0) / 4;
+            for (size_t i = start; i < start + 65536 && i < bad.size(); ++i) bad[i] = 0xFFu;
+            FILE* f = std::fopen(bp_bad_path.c_str(), "wb");
+            if (!f || std::fwrite(bad.data(), 1, bad.size(), f) != bad.size()) {
+                if (f) std::fclose(f);
+                return false;
+            }
+            std::fclose(f);
+
+            moksha_config_t cfg{};
+            moksha_default_config(&cfg);
+            cfg.io_regime             = MOKSHA_IO_PAGED_ASYNC;
+            cfg.expert_slot_fraction  = 0.25f;
+            cfg.bitplane_sidecar_path = bp_bad_path.c_str();
+            moksha_context_t* ctx = nullptr;
+            const moksha_status_t st = moksha_open(dense_q4k_path.c_str(), &cfg, &ctx);
+            std::remove(bp_bad_path.c_str());
+            if (st == MOKSHA_OK || ctx != nullptr) {
+                std::fprintf(stderr, "  [FAIL] F5: 64 KiB payload overwrite was accepted\n");
+                if (ctx) moksha_close(ctx);
+                std::remove(bp_path.c_str());
+                return false;
+            }
+            ++caught;
+        }
+
+        std::printf("  [G7] payload integrity: %d/6 corrupted sidecars refused, 1 clean accepted\n",
+                    caught);
+    }
+
     // 4. Exact Full-Precision Sidecar Parity (bitplane_tail_threshold = 0.0f) + Plane-0 Mode (threshold = 1.0f)
     const int32_t prompt[5] = {1, 8, 14, 22, 31};
     const moksha_sample_params_t sp = make_greedy_sp(7);

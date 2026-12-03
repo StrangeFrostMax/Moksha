@@ -116,6 +116,9 @@ Moksha/
 
 ### Phase 5 — UMA Zero-Copy Vulkan 1.3 Backend, Adaptive Prefix-Bitplane Streaming & CI Matrix
 - Implement `src/kernels/vulkan/` dynamic loader (`dlopen`/`LoadLibrary`, zero build-time Vulkan SDK requirement) + pre-assembled SPIR-V 1.3 subgroup compute GEMM (`vk_spirv_gemm.h`) + `VK_EXT_external_memory_host` zero-copy binding over `StaticArena` + empirical `COPE` CPU-vs-iGPU crossover calibration.
+- _(v3, F5 fix)_ `.moksha.bp` carries a SHA-256 over its payload region and is verified at attach;
+  a corrupted data region is refused instead of decoding silently into garbage. v2 files are
+  rejected, not trusted, since they carry no commitment over their contents.
 - Implement `tools/moksha_pack.cpp` `.moksha.bp` 2-bit MSB + 2-bit LSB sidecar transcoder (supporting both 3-matrix SwiGLU and 2-matrix gate-less `ReLU²` MoEs) + adaptive cold-tail Plane-0 streaming and on-demand Plane-1 LSB upgrade (`bitplane_tail_threshold`).
 - Implement sub-linear 64-bit POPCNT `KVFetch` sparse long-context recall (`kv_sparse_top_m`), multi-platform GitHub Actions CI matrix (`.github/workflows/ci.yml`), and `scripts/run_real_gguf_gates.sh`.
 
@@ -197,7 +200,7 @@ the CI matrix. Current state: **13/13 suites passing** across 5 platforms.
 | E | `test_gateE_prism_qwen35` | PrismML bands, Hadamard v2, Qwen 3.5 MoE, MTP, 260-panel ARD |
 | KV | `test_kv_mrr` | FWHT orthogonality, needle MRR across 5 KV modes, Dense Ping-Pong 0-byte parity |
 | F | `test_gateF_hardening` | GGUF/extent hardening, ChaCha20-Poly1305 AEAD tamper refusal, odd-dim KV |
-| G | `test_gateG_dense_streaming` | Dense Ping-Pong 0-ULP parity, RAM-Spine `INV-2`, SWA/GDN rollback, BF16, **G6 raw-copy sidecar** |
+| G | `test_gateG_dense_streaming` | Dense Ping-Pong 0-ULP parity, RAM-Spine `INV-2`, SWA/GDN rollback, BF16, **G6 raw-copy sidecar**, **G7 sidecar payload integrity** |
 | H | `test_gateH_elastic_context` | KV linearity to 1M, looped transformer, **secant bounds (H7d)**, **spec losslessness at depth (H7f)** |
 | I | `test_gateI_openai_server` | JSON parser, chat templates, HTTP routes, SSE framing, per-request KV isolation |
 | J | `test_gateJ_adaptive_policy` | SHA-256 vectors, expert policy, dual-band planner, 0-byte policy parity, 70% cold-read win |

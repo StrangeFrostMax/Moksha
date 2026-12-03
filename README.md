@@ -105,7 +105,15 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
    - Direct in-register AVX2 (`_mm256_permutevar8x32_ps` + `vpshufb`) and ARM64 NEON (`vqtbl1q_s8`) rotated-domain Q·K dot and V-madd Flash-Decode microkernels (zero scalar decode scratch on `roto4`/`turbo4`).
    - SWA circular ring with `+16` speculative slack (`Gate G4`), multi-threaded AVX2/NEON **Gated DeltaNet (`GDN`)** recurrence with exact speculative checkpoint/rollback, and sub-linear 64-bit POPCNT `KVFetch` (`--kv-top-m`).
 8. **Activation Relevance Directory `ARD v0.2` (`src/ard/`):**
-   - **`320`-Panel Bitset (`ArdPanelMask`, up to `81,920` FFN dims)**, zero-read cold startup on streamed layers, 1-pass Frobenius panel norms, parallel active-panel `w_down` GEMVs, and Tracks **A** (`EXACT_ZERO`, lossless `0.0f` diff), **B** (`CERT_FROBENIUS` / `STATELESS_GATE`), and **C** (`STATEFUL_UCB` + Horvitz-Thompson audit).
+   - **`320`-Panel Bitset (`ArdPanelMask`, up to `81,920` FFN dims)**, zero-read cold startup on streamed layers, 1-pass Frobenius panel norms, parallel active-panel `w_down` GEMVs.
+   - Three tracks with **different guarantees**, and they must not be described as one feature:
+     **A** (`EXACT_ZERO`) is lossless (`0.0f` diff) and is what the gates measure; **B**
+     (`CERT_FROBENIUS` / `STATELESS_GATE`) and **C** (`STATEFUL_UCB` + Horvitz-Thompson audit) are
+     statistical screens and **change the output by design** (`ARD_V0_2_SPEC.md` §10).
+     Measured: `off`/`exact`/`cert` produce identical greedy text; `gate`/`ucb` do not, and the
+     route digest changes with them. On dense models ARD omits **zero** panels and cold I/O is
+     unchanged, so ARD is **not** a low-RAM or I/O-reduction mechanism. See
+     `docs/TEST_PLAN_AND_STATUS.md` §1.F6.
 9. **Zero-I/O `RAM-Spine` Self-Speculative Drafter, Batched Verify & Drafter Refresh v3.1 (`src/vm/`):**
    - **4-Tier Drafter Hierarchy:** (1a) `NextN` full decoder block -> (1b) shared `MTP` head -> (2) zero-weight Prompt/Context Suffix N-Gram lookup -> (3) **`RAM-Spine` Zero-I/O Self-Speculative Drafter (`INV-2`: strictly `0 B` cold storage read during drafting)** combining resident Attention, pinned Anchor FFNs, online **Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)`** on streamed Dense layers, `try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and a **Lazy 64-Row `Q8_0` `LM_head` Cluster Shortlist** (`n_vocab >= 4096`).
    - **Single-Pass Batched $(K+1)$ Verification:** Unpacks each active MoE expert and each streamed Dense FFN layer **at most once** across all verify tokens (`parallel_gemm_gate_up` + `parallel_gemm` + `output_lm_head` GEMM) with Leviathan et al. lossless rejection sampling.

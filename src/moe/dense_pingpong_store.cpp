@@ -209,11 +209,12 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
             if (!pal::file_open(sidecar_path, false, false, &vfh)) return false;
             BitplaneFileHeader vhdr{};
             const bool ok = pal::file_pread_sync(&vfh, &vhdr, sizeof(vhdr), 0, false) &&
-                            std::memcmp(vhdr.magic, "MOKSHABP", 8) == 0 && vhdr.version == 2 &&
+                            std::memcmp(vhdr.magic, "MOKSHABP", 8) == 0 && vhdr.version == kBpVersion &&
                             (vhdr.flags & kBpFlagDenseFfn) != 0 &&
                             vhdr.model_hash == gguf.model_hash() &&
                             vhdr.quant_hash == gguf.quant_hash() &&
-                            vhdr.n_layers == n_layers_ && vhdr.n_experts == 1u;
+                            vhdr.n_layers == n_layers_ && vhdr.n_experts == 1u &&
+                            verify_sidecar_payload_sha256(vfh, vhdr, nullptr);
             pal::file_close(&vfh);
             if (!ok) return false;
         }
@@ -237,10 +238,11 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         }
         BitplaneFileHeader hdr{};
         if (!pal::file_pread_sync(&bp_file_, &hdr, sizeof(hdr), 0, false) ||
-            std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 2 ||
+            std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != kBpVersion ||
             (hdr.flags & kBpFlagDenseFfn) == 0 ||
             hdr.model_hash != gguf.model_hash() || hdr.quant_hash != gguf.quant_hash() ||
-            hdr.n_layers != n_layers_ || hdr.n_experts != 1u || hdr.slot_bytes == 0) {
+            hdr.n_layers != n_layers_ || hdr.n_experts != 1u || hdr.slot_bytes == 0 ||
+            !verify_sidecar_payload_sha256(bp_file_, hdr, nullptr)) {
             pal::file_close(&bp_file_);
             return false;
         }
@@ -256,6 +258,20 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
             pal::vm_free(bp_descs, bp_desc_alloc);
             pal::file_close(&bp_file_);
             return false;
+        }
+        // A descriptor's slot_bytes must fit the slot the DMA path allocates from
+        // hdr.slot_bytes, and its record must lie inside the file. Without this,
+        // a corrupt descriptor turns into an arbitrary-length read destination.
+        for (uint32_t l = 0; l < n_layers_; ++l) {
+            const BitplaneEntryDesc& de = bp_descs[l];
+            if (de.slot_bytes == 0) continue;
+            if (de.slot_bytes > hdr.slot_bytes || de.plane0_bytes > de.slot_bytes ||
+                de.abs_offset > bp_file_.file_size ||
+                de.slot_bytes > bp_file_.file_size - de.abs_offset) {
+                pal::vm_free(bp_descs, bp_desc_alloc);
+                pal::file_close(&bp_file_);
+                return false;
+            }
         }
         bp_active_ = true;
     }
