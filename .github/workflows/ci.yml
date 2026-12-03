@@ -272,6 +272,51 @@ jobs:
           done
           echo "::notice title=F1 probe: dense panel locality::${locreport}"
 
+          # ---------------------------------------------------------------------
+          # Speculation accounting under weight streaming.
+          #
+          # One verification step reads the whole streamed FFN once, regardless of how
+          # many draft tokens ride along, so a batch of B costs one token's DRAM and
+          # yields (accepted+1) tokens. The decode rate is therefore hard-capped at
+          # (accepted+1)/B versus no-speculation: at zero acceptance, speculation is a
+          # pure 1/B slowdown. These runs report the ratio on real weights so the
+          # acceptance meter (spec_meter_allow_) can be checked where it matters.
+          #
+          # Expected: ratio >= ~0.95 everywhere. Below 1.0 means the engine is paying
+          # for drafts it cannot use, which is what the meter exists to prevent.
+          # ---------------------------------------------------------------------
+          speccmp=""
+          for M in m/*.gguf; do
+            b="$(basename "$M" .gguf)"
+            for pr_kind in diverse repetitive; do
+              if [ "$pr_kind" = "repetitive" ]; then
+                PR="def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\n\ndef fibonacci(n):\n    if n <= 1:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n\ndef factorial(n):\n"
+              else
+                PR="Explain in one paragraph why the sky appears blue."
+              fi
+              s_tps=""; n_tps=""
+              for mode in "./build/bin/moksha@spec" "./build/bin/moksha --no-spec@nospec"; do
+                BINPATH="${mode%@*}"; TAG="${mode##*@}"
+                # shellcheck disable=SC2086
+                out=$(timeout 900 $BINPATH --model "$M" --prompt "$PR" --max-tokens 48 \
+                      --temp 0.0 --seed 42 --kv roto4 --regime paged --slot-frac 0.50 2>&1)
+                tps=$(echo "$out" | grep "Decode" | grep -oE '\([0-9.]+ tok/s\)' | grep -oE '[0-9.]+' | head -1)
+                if [ "$TAG" = "spec" ]; then s_tps="${tps:-0}"; else n_tps="${tps:-1}"; fi
+                echo "[streamspec] ${b} ${pr_kind} ${TAG}: ${tps:-?} tok/s"
+              done
+              ratio=$(awk -v a="${s_tps:-0}" -v b="${n_tps:-1}" 'BEGIN{if(b>0)printf "%.2f",a/b; else print "n/a"}')
+              speccmp="${speccmp}${b} ${pr_kind}: spec ${s_tps} vs nospec ${n_tps} = ${ratio}x<br/>"
+              echo "[streamspec] ${b} ${pr_kind} RATIO ${ratio}x"
+            done
+          done
+          echo "::notice title=F1 probe: speculation under streaming (spec/no-spec)::${speccmp}"
+          {
+            echo ""
+            echo "### Speculation under weight streaming (real checkpoints, paged, 48 tok)"
+            echo ""
+            printf '%b\n' "$speccmp" | tr '<' '[' | tr '>' ']'
+          } >> "$GITHUB_STEP_SUMMARY"
+
           echo "[probe] total failing commands: ${fails}"
           if [[ ${probed} -eq 0 ]]; then
             echo "::error title=F1 probe produced NO DATA::probe() ran zero times despite ${n_models} checkpoint(s)."

@@ -2912,8 +2912,20 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     }
 
     int32_t draft[kMaxSpecBatch];
-    const uint32_t n_draft = (cfg_.enable_speculative && k_cap > 0)
-                                 ? draft_tokens(input_token, k_cap, draft)
+    // The meter only has an opinion while weights are being streamed. On a resident
+    // model there is no per-step DRAM floor to amortise, so it stays out of the way and
+    // behaviour is byte-identical to before.
+    const bool     streaming = dense_store_.enabled() ||
+                               (hp_.is_moe() && !physical_store_.is_zero_copy_resident());
+    const bool     meter_allows = !streaming || spec_meter_allow_ != 0;
+    // While the meter is still gathering evidence, probe with the cheapest possible
+    // batch (B=2, one draft). A full batch during warmup would risk the entire 1/B
+    // loss before there is any evidence to justify it; at B=2 the worst case is the
+    // 2x that a single wasted step can cost, and the evidence still arrives.
+    uint32_t       k_probe = k_cap;
+    if (streaming && spec_meter_steps_ < kSpecMeterWarmup && k_probe > 1u) k_probe = 1u;
+    const uint32_t n_draft = (cfg_.enable_speculative && k_probe > 0 && meter_allows)
+                                 ? draft_tokens(input_token, k_probe, draft)
                                  : 0u;
 
     stats_.spec_verify_steps++;
@@ -3131,6 +3143,39 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     // observed evidence (arXiv:2411.04975 adaptive speculation). Without this the
     // throttle in draft_tokens() can only ever stay at 1.
     spec_ngram_last_accepted_ = accepted_draft;
+
+    // ----- acceptance meter -------------------------------------------------
+    // Track the EWMA of tokens accepted per verification step, then ask the only
+    // question that matters when every step costs one full pass over the streamed
+    // weights: does a batch of B pay for itself?
+    //
+    //   cost   ~= 1 weight pass, independent of B (all B tokens share the load)
+    //   yield  =  accepted + 1 tokens per step
+    //   rate   =  yield / cost  vs  1 / 1  for no-speculation
+    //
+    // So drafting is worth it exactly when (accepted + 1) / B > 1, i.e. when the
+    // observed acceptance clears the batch it is paying for. We predict the yield of
+    // the next batch from the EWMA and turn drafting off when that prediction cannot
+    // beat B = 1. The warmup window exists because a meter that reacts to its first
+    // rejected draft would never gather the evidence to turn itself back on.
+    if (streaming) {
+        if (spec_meter_steps_ < 0xFFFFu) ++spec_meter_steps_;
+        const uint32_t acc_q8 = accepted_draft > 32u ? 32u * 256u : accepted_draft * 256u;
+        spec_meter_accepted_q8_ -= spec_meter_accepted_q8_ / kSpecMeterWindow;
+        spec_meter_accepted_q8_ += acc_q8 / kSpecMeterWindow;
+
+        if (spec_meter_steps_ >= kSpecMeterWarmup) {
+            // Predicted yield of the next full batch, in 8.8 fixed point.
+            const uint32_t pred_accepted_q8 = spec_meter_accepted_q8_;
+            const uint32_t next_batch       = n_draft + 1u;  // what we would dispatch
+            const uint32_t next_yield_q8    = pred_accepted_q8 + 256u;
+            spec_meter_allow_ = (next_yield_q8 * 1u >= next_batch * 256u) ? 1u : 0u;
+        } else {
+            spec_meter_allow_ = 1u;  // still gathering evidence
+        }
+        spec_last_batch_ = n_draft + 1u;
+        spec_last_yield_ = accepted_draft + 1u;
+    }
     stats_.decode_tokens += accepted;
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     return static_cast<int32_t>(accepted);
