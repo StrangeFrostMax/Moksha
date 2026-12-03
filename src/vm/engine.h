@@ -1,6 +1,8 @@
 #ifndef MOKSHA_VM_ENGINE_H
 #define MOKSHA_VM_ENGINE_H
 
+#include <vector>
+#include <cstdint>
 #include "include/moksha.h"
 #include "src/ard/ard_directory.h"
 #include "src/core/arena.h"
@@ -93,6 +95,37 @@ public:
     int32_t             eos_token() const noexcept { return tokenizer_.eos_id(); }
     const Tokenizer&    tokenizer() const noexcept { return tokenizer_; }
     const ModelHParams& hparams() const noexcept { return hp_; }
+
+    // ----- PANEL TOUCH TRACE (measurement only) --------------------------------
+    // A sidecar cache is only worth building if panel touches repeat across tokens.
+    // Rather than guess, the engine records which 256-row FFN panels it actually ran
+    // and tools/moksha_locality_probe.cpp replays that trace offline against cache
+    // policies. Recording costs three stores per layer when disabled.
+    // Layout: 1 byte per (token, layer, panel), value 1 = panel computed, 0 = skipped.
+    void trace_begin(uint32_t tokens, uint32_t layers, uint32_t panels) noexcept {
+        trace_n_ = 0;
+        trace_tokens_ = tokens;
+        trace_layers_ = layers;
+        trace_panels_ = panels;
+        trace_buf_.assign(static_cast<size_t>(tokens) * layers * panels, 0);
+        trace_on_ = true;
+    }
+    void trace_end() noexcept { trace_on_ = false; }
+    uint32_t trace_tokens() const noexcept { return trace_n_ < trace_tokens_ ? trace_n_ : trace_tokens_; }
+    // Returns nullptr when tracing was never started or the token index is out of range.
+    const uint8_t* trace_row(uint32_t token) const noexcept {
+        if (!trace_on_ && trace_buf_.empty()) return nullptr;
+        if (token >= trace_n_) return nullptr;
+        return trace_buf_.data() + static_cast<size_t>(token) * trace_layers_ * trace_panels_;
+    }
+    void trace_record(uint32_t layer, uint32_t panel, bool computed) noexcept {
+        if (!trace_on_ || layer >= trace_layers_ || panel >= trace_panels_) return;
+        trace_buf_[static_cast<size_t>(trace_n_) * trace_layers_ * trace_panels_ +
+                   static_cast<size_t>(layer) * trace_panels_ + panel] = computed ? 1u : 0u;
+    }
+    void trace_token_done() noexcept {
+        if (trace_on_ && trace_n_ < trace_tokens_) ++trace_n_;
+    }
     const char*         last_error() const noexcept { return last_err_; }
 
 private:
@@ -206,6 +239,9 @@ private:
 
     KvCache           kv_;
     ArdController     ard_;
+    std::vector<uint8_t> trace_buf_{};
+    uint32_t          trace_n_ = 0, trace_tokens_ = 0, trace_layers_ = 0, trace_panels_ = 0;
+    bool              trace_on_ = false;
     DrafterCapture    drafter_cap_;
     moksha_stats_t    stats_{};
 

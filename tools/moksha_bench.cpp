@@ -205,6 +205,7 @@ int run_eval_matrix() {
                         double(st.arena_bytes_used) / (1024.0 * 1024.0),
                         double(st.cold_bytes_read) / (1024.0 * 1024.0),
                         hm, err_same_kv, cos_fp16, tps);
+
         }
     }
 
@@ -715,6 +716,10 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(st.physical_slot_hits),
                     static_cast<unsigned long long>(st.physical_slot_misses),
                     double(st.cold_bytes_read) / 1024.0);
+        const double dt = double(st.decode_tokens ? st.decode_tokens : 1);
+        std::printf("      -> stall %.1f ms/tok | compute %.1f ms/tok | decode total %.1f ms\n",
+                    double(st.io_stall_ms) / dt,
+                    (st.decode_ms - st.io_stall_ms) / dt, st.decode_ms);
         moksha_close(ctx);
     }
 

@@ -236,6 +236,35 @@ jobs:
             printf '%b\n' "$specreport" | tr '<' '[' | tr '>' ']'
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # ---------------------------------------------------------------------
+          # Dense locality measurement.
+          #
+          # Whether a panel-granular weight cache could help a dense model is a
+          # question about the model, not about the code, so it is measured on the
+          # real checkpoints rather than argued about. The probe reports what
+          # fraction of 256-row FFN panels each token actually computes; on SwiGLU
+          # it should be 100%, which is why the cache direction was closed.
+          # A number below 100% here would REOPEN it, so this runs every time.
+          # ---------------------------------------------------------------------
+          locreport=""
+          for M in m/*.gguf; do
+            b="$(basename "$M" .gguf)"
+            out="$(mktemp)"
+            timeout 900 ./build/bin/moksha-locality-probe "$M" 6 16 >"$out" 2>&1
+            rc=$?
+            touched="$(grep -oE 'touches=[0-9]+ \([0-9.]+% of all panels\)' "$out" | head -1)"
+            if [[ $rc -ne 0 ]]; then
+              fails=$((fails+1))
+              note "locality probe: ${b} rc=${rc}" "$out"
+              locreport="${locreport}${b}: rc=${rc}<br/>"
+            else
+              locreport="${locreport}${b}: ${touched:-no-touch-line}<br/>"
+            fi
+            echo "[locality] ${b}: ${touched:-no-touch-line}"
+            rm -f "$out"
+          done
+          echo "::notice title=F1 probe: dense panel locality::${locreport}"
+
           echo "[probe] total failing commands: ${fails}"
           if [[ ${probed} -eq 0 ]]; then
             echo "::error title=F1 probe produced NO DATA::probe() ran zero times despite ${n_models} checkpoint(s)."

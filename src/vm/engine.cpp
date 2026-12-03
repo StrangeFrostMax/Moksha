@@ -262,7 +262,7 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
                                        ? (non_expert_bytes - dplan.streamed_ffn_bytes)
                                        : 0u;
         const size_t bp_extra    = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0])
-                                       ? (2 * dplan.slot_stride_bytes)
+                                       ? (DensePingPongStore::slot_count_from_env() * dplan.slot_stride_bytes)
                                        : 0u;
         // u + v are [slots * d_model] f32; xnorm is [slots] f32. Sized over the full
         // (pass, layer) key space, matching the live allocation in open().
@@ -270,7 +270,10 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         const size_t secant_slots = MokshaEngine::secant_slots_for(hp.n_layers, plan_passes);
         const size_t secant_est   = secant_slots * (2u * static_cast<size_t>(hp.d_model) + 1u) * sizeof(float);
         safety_margin = (56ULL << 20);
-        backbone_est  = res_non_exp + 2 * dplan.slot_stride_bytes + bp_extra + secant_est + safety_margin;
+        // The ring is sized at init from MOKSHA_PREFETCH_SLOTS; the planner must reserve
+        // for the same count or open() OOMs on a deeper ring.
+        const size_t ring_slots = DensePingPongStore::slot_count_from_env();
+        backbone_est  = res_non_exp + ring_slots * dplan.slot_stride_bytes + bp_extra + secant_est + safety_margin;
         streamed_est = dplan.streamed_ffn_bytes;
     } else {
         safety_margin = (48ULL << 20);
@@ -1419,6 +1422,22 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_p
                                                &stats_.ard_panels_total, &stats_.ard_panels_omitted);
     }
 
+    if (trace_on_) {
+        for (uint32_t p = 0; p < n_panels; ++p) {
+            bool computed = false;
+            if (eff_ard == MOKSHA_ARD_EXACT_ZERO && (n_ff % QK_K == 0) && ard_capable) {
+                const float* sub = ffn_gate_ + static_cast<size_t>(p) * 256;
+                computed = false;
+                for (uint32_t j = 0; j < 256; ++j) {
+                    if (sub[j] != 0.0f) { computed = true; break; }
+                }
+            } else {
+                computed = active_mask.test(p);
+            }
+            trace_record(layer, p, computed);
+        }
+    }
+
     const bool use_skip256 = (eff_ard != MOKSHA_ARD_OFF) && (n_ff % QK_K == 0) &&
                              (n_panels <= kMaxArdPanels) && !lb.w_down.hadamard_fwd;
     uint64_t zero_words[4] = {};
@@ -2317,6 +2336,7 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
 
     stats_.decode_tokens += 1;
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
+    trace_token_done();
     return MOKSHA_OK;
 }
 

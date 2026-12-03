@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 namespace moksha {
 
@@ -360,7 +361,8 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    uint8_t* raw_pool = static_cast<uint8_t*>(arena.alloc(2 * slot_stride_, kPageAlign));
+    n_slots_ = slot_count_from_env();
+    uint8_t* raw_pool = static_cast<uint8_t*>(arena.alloc(n_slots_ * slot_stride_, kPageAlign));
     if (!raw_pool) {
         if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
         return false;
@@ -369,7 +371,7 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
     uint8_t* bp_raw_pool = nullptr;
     if (bp_active_ && max_bp_unpack_bytes > 0) {
         bp_raw_stride_ = align_up_4k(max_bp_unpack_bytes);
-        bp_raw_pool    = static_cast<uint8_t*>(arena.alloc(2 * bp_raw_stride_, kPageAlign));
+        bp_raw_pool    = static_cast<uint8_t*>(arena.alloc(n_slots_ * bp_raw_stride_, kPageAlign));
         if (!bp_raw_pool) {
             pal::file_close(&bp_file_);
             bp_active_ = false;
@@ -377,7 +379,7 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < kMaxSlots; ++s) {
         slots_[s]            = PingPongSlot{};
         slots_[s].base       = raw_pool + static_cast<size_t>(s) * slot_stride_;
         slots_[s].bp_raw     = bp_raw_pool ? (bp_raw_pool + static_cast<size_t>(s) * bp_raw_stride_) : nullptr;
@@ -385,7 +387,8 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
     }
 
     const uint32_t eff_io = (io_threads > 0) ? io_threads : 2u;
-    io_q_ = pal::io_queue_create(bp_active_ ? &bp_file_ : &gguf.file(), 16, eff_io);
+    const uint32_t qdepth = (n_slots_ * 4u > 16u) ? n_slots_ * 4u : 16u;
+    io_q_ = pal::io_queue_create(bp_active_ ? &bp_file_ : &gguf.file(), qdepth, eff_io);
     if (!io_q_) {
         if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
         return false;
@@ -396,6 +399,19 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
     prefetch_first_streamed_layer();
     return true;
 }
+
+uint32_t DensePingPongStore::slot_count_from_env() noexcept {
+    const char* v = std::getenv("MOKSHA_PREFETCH_SLOTS");
+    uint32_t n = default_slot_count();
+    if (v && v[0]) {
+        const long parsed = std::strtol(v, nullptr, 10);
+        if (parsed >= 2) n = static_cast<uint32_t>(parsed);
+    }
+    if (n < 2) n = 2;
+    if (n > kMaxSlots) n = kMaxSlots;
+    return n;
+}
+
 
 void DensePingPongStore::shutdown() noexcept {
     if (io_q_) {
@@ -415,9 +431,10 @@ void DensePingPongStore::shutdown() noexcept {
     slot_stride_    = 0;
     bp_raw_stride_  = 0;
     plane0_reads_   = 0;
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < kMaxSlots; ++s) {
         slots_[s] = PingPongSlot{};
     }
+    n_slots_ = default_slot_count();
 }
 
 void DensePingPongStore::unpack_slot_if_needed(uint32_t s) noexcept {
@@ -462,8 +479,12 @@ void DensePingPongStore::drain_completions(bool wait_at_least_one) noexcept {
         io_error_ = true;
     }
     for (uint32_t i = 0; i < got; ++i) {
-        const uint32_t s     = static_cast<uint32_t>(tags[i] & 1ULL);
+        // Tag layout is (epoch << 8) | slot. Decoding the slot with `& 1` only worked
+        // for a 2-slot ring; with a deeper ring the completion was credited to the wrong
+        // slot, whose pending_reqs never reached zero and acquire_layer() spun forever.
+        const uint32_t s     = static_cast<uint32_t>(tags[i] & 0xFFULL);
         const uint32_t epoch = static_cast<uint32_t>(tags[i] >> 8);
+        if (s >= n_slots_) continue;
         if (slots_[s].epoch == epoch && slots_[s].pending_reqs > 0) {
             slots_[s].pending_reqs--;
             if (slots_[s].pending_reqs == 0) {
@@ -505,7 +526,7 @@ void DensePingPongStore::dispatch_ord(uint32_t ord, bool is_prefetch) noexcept {
     if (!active_ || ord >= n_streamed_ || !io_q_) return;
     drain_completions(false);
 
-    const uint32_t s = ord & 1u;
+    const uint32_t s = ord % n_slots_;
     PingPongSlot& sl = slots_[s];
 
     if (sl.loaded_ord == static_cast<int32_t>(ord) && (sl.ready || sl.pending_reqs > 0)) {
@@ -593,7 +614,7 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
     if (ord_i < 0) return false;
 
     const uint32_t      ord = static_cast<uint32_t>(ord_i);
-    const uint32_t      s   = ord & 1u;
+    const uint32_t      s   = ord % n_slots_;
     PingPongSlot&       sl  = slots_[s];
     const LayerDmaDesc& d   = descs_[layer];
 
@@ -640,9 +661,13 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
         unpack_slot_if_needed(s);
     }
 
-    // Immediately kick off async DMA for the NEXT streamed Dense FFN layer into the opposite slot!
-    if (ord + 1 < n_streamed_) {
-        dispatch_ord(ord + 1, true);
+    // Keep the whole ring in flight: issue DMA for every layer that has a free slot ahead
+    // of us, up to n_slots_-1 layers of lookahead. With n_slots_ == 2 this is exactly the
+    // old behaviour (one layer ahead); deeper rings widen the I/O window so the queue is
+    // never empty while we compute.
+    for (uint32_t ahead = 1; ahead < n_slots_; ++ahead) {
+        if (ord + ahead >= n_streamed_) break;
+        dispatch_ord(ord + ahead, true);
     }
 
     const size_t pad0 = bp_active_ ? 0u : d.comp[0].lead_pad;
@@ -667,7 +692,7 @@ void DensePingPongStore::release_layer(uint32_t layer) noexcept {
     if (!active_ || layer >= n_layers_) return;
     const int32_t ord_i = layer_to_ord_[layer];
     if (ord_i < 0) return;
-    slots_[static_cast<uint32_t>(ord_i) & 1u].leased = false;
+    slots_[static_cast<uint32_t>(ord_i) % n_slots_].leased = false;
 }
 
 uint64_t DensePingPongStore::trim_memory() noexcept {
@@ -677,7 +702,7 @@ uint64_t DensePingPongStore::trim_memory() noexcept {
     }
     drain_completions(false);
     uint64_t freed = 0;
-    for (int s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < n_slots_; ++s) {
         if (!slots_[s].leased && slots_[s].pending_reqs == 0 && slots_[s].base) {
             freed += pal::vm_discard(slots_[s].base, slot_stride_);
             slots_[s].loaded_ord = -1;

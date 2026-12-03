@@ -128,6 +128,14 @@ if(MSVC)
     target_compile_options(moksha-bench PRIVATE /EHsc)
 endif()
 
+# Dense locality probe: measures whether panel-granular FFN reuse exists at all.
+# Builds on every platform so the CI matrix proves it, not just the Linux build.
+add_executable(moksha-locality-probe tools/moksha_locality_probe.cpp)
+target_link_libraries(moksha-locality-probe PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-locality-probe PRIVATE /EHsc)
+endif()
+
 add_executable(moksha-pack tools/moksha_pack.cpp)
 target_link_libraries(moksha-pack PRIVATE moksha_lib)
 if(MSVC)
