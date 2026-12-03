@@ -267,25 +267,6 @@ private:
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 
-    // ── Suffix index (arXiv:2411.04975, as implemented by vLLM's `suffix` method) ──
-    //
-    // A per-token hash chain over tok_hist_. For every position p we store the previous
-    // position p' < p whose 2-token context (tok_hist_[p'-1], tok_hist_[p']) equals
-    // (tok_hist_[p-1], tok_hist_[p]). Looking up a 2-token suffix therefore yields every
-    // occurrence in one walk, and comparing the next token at each occurrence gives the
-    // frequency counts the paper and vLLM both use.
-    //
-    // This replaces a linear history rescan, which was O(L^2) per decode step and
-    // measurably slower than the naive rule it was meant to improve (see PR #28).
-    static constexpr uint32_t kSuffixBucketCap = 1024;  // must be a power of two
-    int32_t*          suf_head_    = nullptr;           // [kSuffixBucketCap] bucket heads, -1 = empty
-    int32_t*          suf_prev_    = nullptr;           // [tok_hist_cap_] previous position with same 2-token ctx
-    uint32_t          suf_indexed_ = 0;                 // positions [0, suf_indexed_) are in the index
-
-    void suffix_index_clear() noexcept;
-    void suffix_index_append(uint32_t pos) noexcept;
-    uint32_t suffix_bucket(uint32_t pos) const noexcept;
-
     uint16_t*         route_trace_  = nullptr;
     size_t            route_len_    = 0;
     size_t            route_cap_    = 0;
