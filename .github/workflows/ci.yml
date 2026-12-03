@@ -84,7 +84,7 @@ jobs:
     # Post-merge canary only. It downloads ~570 MB of real checkpoints, which is
     # not worth spending on every PR push. Runs on main so a regression shows up
     # after merge rather than never.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -190,6 +190,50 @@ jobs:
               printf '%b' "${report}" | sed 's/^/ - /'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # ---------------------------------------------------------------------
+          # Speculation measurement (SuffixDecoding, arXiv:2411.04975).
+          #
+          # The engine ships a prompt-suffix n-gram drafter, but on synthetic
+          # random-weight fixtures it accepts 0 of 0 drafts, which proves nothing:
+          # a model emitting noise never repeats, so prompt-lookup has nothing to
+          # match. These fixtures are real checkpoints, so acceptance is meaningful.
+          #
+          # Report the acceptance rate next to the decode rate. If accepted stays 0
+          # on real weights, speculation is dead weight and is paying verify cost
+          # for nothing.
+          # ---------------------------------------------------------------------
+          specreport=""
+          for M in m/*.gguf; do
+            b="$(basename "$M" .gguf)"
+            for pr_kind in diverse repetitive; do
+              if [ "$pr_kind" = "repetitive" ]; then
+                PR="def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\n\ndef fibonacci(n):\n    if n <= 1:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n\ndef factorial(n):\n"
+              else
+                PR="Explain in one paragraph why the sky appears blue."
+              fi
+              for mode in "./build/bin/moksha@spec" "./build/bin/moksha --no-spec@nospec"; do
+                BINPATH="${mode%@*}"; TAG="${mode##*@}"
+                out="$(mktemp)"
+                # shellcheck disable=SC2086
+                timeout 900 $BINPATH --model "$M" --prompt "$PR" --max-tokens 48 \
+                    --temp 0.0 --seed 42 --kv roto4 2>&1 | tee "$out" >/dev/null
+                dec="$(grep -oE 'Decode +: [0-9]+ tok in [0-9.]+ ms \([0-9.]+ tok/s\)' "$out" | grep -oE '[0-9.]+ tok/s' | head -1)"
+                acc="$(grep -oE '[0-9]+ verify steps \| [0-9]+ accepted' "$out" | head -1)"
+                cold="$(grep -oE 'Cold I/O [0-9.]+ MiB' "$out" | head -1)"
+                specreport="${specreport}${b} ${pr_kind} ${TAG}: ${dec:-no-decode} | ${acc:-no-spec-line} | ${cold:-no-cold}<br/>"
+                echo "[spec] ${b} ${pr_kind} ${TAG}: ${dec:-?} | ${acc:-?} | ${cold:-?}"
+                rm -f "$out"
+              done
+            done
+          done
+          echo "::notice title=F1 probe: speculation on real weights::${specreport}"
+          {
+            echo ""
+            echo "### Speculation acceptance (real checkpoints)"
+            echo ""
+            printf '%b\n' "$specreport" | tr '<' '[' | tr '>' ']'
+          } >> "$GITHUB_STEP_SUMMARY"
+
           echo "[probe] total failing commands: ${fails}"
           if [[ ${probed} -eq 0 ]]; then
             echo "::error title=F1 probe produced NO DATA::probe() ran zero times despite ${n_models} checkpoint(s)."
