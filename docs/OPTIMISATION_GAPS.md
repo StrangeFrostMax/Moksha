@@ -1,0 +1,171 @@
+# Optimisation gap register — what is actually left unbuilt
+
+Status: **audited from source, not from docs.** Every row says how it was verified.
+Fixture: `moksha-genmodel dense-large` (24 layers, d=1024, 16/8 heads, 165 MiB),
+2 logical cores AVX2. Ratios transfer; absolute tok/s do not.
+
+This complements `docs/USER_GUIDE.md` §22, which maps *research papers* to subsystems.
+This document maps *measured bottlenecks* to missing code, and it corrects three entries
+in §22 that are stale.
+
+---
+
+## 0. The headline
+
+**Both shipped performance levers are unreachable from the HTTP server.**
+
+| Lever | Measured | CLI | `moksha-serve` |
+|---|---|---|---|
+| Batched multi-sequence decode | **3.30× speed, 3.57× bytes** at B=4 | `--slot-count` works | **no flag, unused** |
+| Speculative decoding | `[measured]` 0 on fixture (no MTP head), 0.70×–1.11× on real checkpoints | `decode_speculative` used | **never called** |
+
+Verified at `src/server/openai_server.cpp:412`: the server calls
+`moksha_decode_step(ctx, cur, logits)`. That function
+(`src/vm/engine.cpp:3910`) does **one** token per call and never touches `draft_tokens`
+— it only advances NextN MTP state so the *drafter* would be ready if anything asked.
+Nothing does. `decode_speculative` is declared in `include/moksha.h:257`, implemented,
+and used only by `tools/moksha_cli.cpp`.
+
+So a user who runs the OpenAI-compatible server gets the slowest of the three
+configurations this engine can produce: no batching, no speculation, and (line 356)
+`moksha_reset_kv(ctx)` before every prefill, so **no cross-request prefix reuse either**.
+`docs/SERVER.md` is honest about this ("single-request-at-a-time"), but it is not a
+limitation of the engine — it is missing wiring.
+
+**This is the largest unbuilt optimisation in the repo, and it is not a research problem.**
+
+---
+
+## 1. Verified inventory
+
+Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
+**MISSING** = no code · **DARK** = code exists but nothing calls it.
+
+### 1.1 Decode-path levers
+
+| # | Optimisation | State | Evidence | What is missing |
+|---|---|---|---|---|
+| D1 | Batched decode (dense) | **SHIPPED** | 3.30× / 3.57× at B=4; Gate G9 `0.00e+00` | — |
+| D2 | Batched decode (**MoE**) | **MISSING** | `engine.cpp` `case OpCode::LAYER_MOE_FFN: return 0;` | Per-slot expert state + union-of-routes per layer. Explicitly refused, not silently wrong. |
+| D3 | Batched decode (**GDN/hybrid**) | **MISSING** | `batch_supported()` returns false if any `layer_is_gdn` | Recurrent state is per-sequence; needs B recurrent states, not B KV slots |
+| D4 | Speculative decode in CLI | **SHIPPED** | `decode_speculative`; 0.70×–1.11× on real checkpoints | — |
+| D5 | **Speculation in the server** | **DARK** | server calls `decode_step` only | One call site |
+| D6 | **Cross-sequence surrogate drafting (CSDV)** | **MISSING** | no call site combines draft + batch | The §7 mechanism from `docs/ULTRA_LOW_MEMORY_ANALYSIS.md`. Gate C1 is unrun. |
+| D7 | Weight-free secant drafter | **SHIPPED (narrow)** | `eval_dense_secant` at `engine.cpp:3011`, `kSecantRank=4` | Fires only on *streamed interior* layers; **acceptance never measured on a trained model** |
+| D8 | MTP / n-gram drafters | **SHIPPED** | `draft_tokens` steps 1a/1b/2 | — |
+| D9 | **Drafter trained on compressed states (SpecZip)** | **MISSING** | — | Needs a training loop. Not an engine change. |
+
+### 1.2 Weight-byte levers
+
+| # | Optimisation | State | Evidence | What is missing |
+|---|---|---|---|---|
+| W1 | 1–2 bit ternary kernels | **SHIPPED** | `TQ1_0 TQ2_0 Q1_0 Q2_0 PQ1_0 PQ2_0 PTQ1_0` all in `GgmlType`, `ggml_row_bytes`, engine, and `test_gateA_kernels` | **Nothing.** This is the Kindi-class 1-bit path and it is fully plumbed. |
+| W2 | **A quantiser that emits those types** | **MISSING** | `moksha-pack --help`: only `Q4_0/Q4_K` Plane-0/Plane-1 bitplanes | `moksha-pack` is lossless re-layout, not a quantiser. Users must arrive with a pre-quantised GGUF. |
+| W3 | GSQ (learned grid, projects back to K-Quant) | **MISSING** | — | Offline training loop. Contradicts the zero-training-runtime constraint. |
+| W4 | OPTIMA one-shot pruning | **MISSING** | — | Offline; different artefact |
+| W5 | ARD exact-zero FFN skip | **SHIPPED but void** | `[measured]` **0 / 7128** superblocks omitted | Nothing to fix — the sparsity is not in trained dense FFNs. Documented as a negative result. |
+| W6 | ARD lossy skip (cert) | **SHIPPED** | monotone: 0 / 0 / 2.3% / 6.5% / 16.7% at eps 0.015/0.5/1.0/2.0/5.0 | Usable only where a quality change is acceptable |
+| W7 | Sidecar bitplane streaming | **SHIPPED** | `--sidecar`, `--bp-tail-thresh`, Plane-0/1 | — |
+
+### 1.3 KV / context levers
+
+| # | Optimisation | State | Evidence | Missing |
+|---|---|---|---|---|
+| K1 | Compressed KV, default on | **SHIPPED** | `roto4` 198.01→61.69 MiB (**3.21×**); `roto3` 49.69 | — |
+| K2 | Sparse KV recall (`--kv-top-m`) | **SHIPPED** | `kv_cache.cpp:517` bounded recall index | — |
+| K3 | Dual-band planner | **SHIPPED** | reports near/far mass split, sizes K2 from data | Learned bands need training |
+| K4 | **SealKV per-channel offset** | **MISSING** | KV codec has per-block scale/RMS only, no subtractable channel offset | The paper's +32 pts claim; cheapest remaining win |
+| K5 | **Prefix/prompt cache in server** | **MISSING** | `openai_server.cpp:356` resets KV per request; no `--slot-count` in `moksha-serve` | KV would need per-slot addressing wired into the server |
+| K6 | AlignKV block-granular eviction | **MISSING** | no block scorer | Only matters once eviction ships |
+| K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
+| K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
+| K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
+
+### 1.4 MoE levers
+
+| # | Optimisation | State | Evidence | Missing |
+|---|---|---|---|---|
+| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED** | 30% fewer cold reads, **50.3→35.3 MiB** at 20% residency, logits bit-identical | — |
+| M2 | Admission control | **SHIPPED** | cold miss streamed transiently instead of evicting | — |
+| M3 | Temporal lease | **SHIPPED** | `--expert-policy lease`, Gate J lease-reuse | — |
+| M4 | `--expert-pins K` | **SHIPPED** | `cfg.expert_policy_pins` | — |
+| M5 | **Belady / next-use eviction** | **MISSING** | `reuse_dist` is a **past** EMA (`expert_policy.cpp:134`), not a forward lookahead | A forward predictor + 16-token horizon. Paper: **2.1× fewer copies, lossless** |
+| M6 | Cache-*aware* replacement (CECAR margin-bound) | **MISSING** | USER_GUIDE §22: "cache-aware replacement beyond heat-ranked LFU-with-aging is still absent" | Margin-bounded logit perturbation inside the top-k set |
+| M7 | Ostinato static cross-layer pool | **MISSING** | per-layer policy only | Cross-layer pool |
+| M8 | HeteroMoE live CPU/GPU partition | **MISSING** | — | Needs the GPU path (V1) |
+| M9 | **Vulkan expert affinity (GPU half)** | **DARK** | `device_ready()` false; `MOKSHA_TODO_VULKAN_EXPERT` ×16; 20 open checkboxes | §3.2 descriptor, §3.3 dispatch, §3.4 validation, §3.5 CLI. Mirror half **is** wired. |
+
+### 1.5 Server / API
+
+| # | Item | State | Evidence |
+|---|---|---|---|
+| S1 | `--slot-count` in `moksha-serve` | **MISSING** | not in `moksha-serve --help` |
+| S2 | Speculation in server | **DARK** | D5 |
+| S3 | Prompt cache / KV reuse | **MISSING** | K5 |
+| S4 | Concurrent requests | **MISSING** | single-threaded accept loop; serialized by design |
+| S5 | `/v1/responses` | **MISSING** | `route_not_implemented` (501) |
+| S6 | `/v1/embeddings` | **MISSING** | `route_not_implemented` |
+| S7 | Model downloader / tokenizer fetch | **MISSING** | by design |
+
+---
+
+## 2. Ranked by what it costs, not by how interesting it is
+
+| Rank | Gap | Why it is here | Effort | Payoff |
+|---|---|---|---|---|
+| **1** | **D5 + S1 + K5: wire batching, speculation and prefix reuse into `moksha-serve`** | The two shipped levers (3.30× and up to ~2×) are CLI-only. Every server user is running at `B=1`, no draft, cold KV on every turn. | 1–2 weeks | **3.3× × (1 + acceptance)** on the surface that matters |
+| **2** | **D2: batched decode for MoE** | `return 0` on `LAYER_MOE_FFN`. MoE is the architecture everyone wants at low memory, and it is the one that cannot batch. | 3–4 weeks | 2–4×, same mechanism already proven for dense |
+| **3** | **K4: SealKV per-channel offset** | Cheapest real byte win; improves the codec we already ship; no format break | days | paper claims up to +32 pts; ≥1.0× bytes |
+| **4** | **W2: a quantiser that emits the 1-bit types we already support** | W1 is fully built and tested for 1.5 bits/weight. Nothing can produce such a file except an external tool. This is the gap between "engine supports ternary" and "user can run ternary". | 2–3 weeks | 2–3× bytes vs Q4 |
+| **5** | **M5: Belady next-use eviction** | Only MoE; 2.1× at zero quality loss; `reuse_dist` is already the right signal, just pointing backwards | 1–2 weeks | 2.1× fewer copies |
+| **6** | **D6 + D7: measure, then build CSDV** | The only *novel* item. Gate C1 (≥1.0 extra accepted token at rank ≤16, trained model) is unrun and decides whether it exists at all | 1 week to test, 4–6 to build | 1.6–4×; zero-risk to abandon |
+| **7** | **K7/K8: GDN state compression** | Hybrid models only; Ruiz scaling needs no retraining | 1–2 weeks | 48.0→12.4 MiB |
+| **8** | D3: batched decode for GDN | Requires B recurrent states | 3–4 weeks | unlocks hybrids at B>1 |
+| **9** | M9: Vulkan expert dispatch | 20 checkboxes, unvalidated on any device, needs hardware | weeks + HW | unknown until measured |
+| **10** | S4/S5/S6 | Product surface, not speed | — | — |
+
+---
+
+## 3. The three stale entries in `USER_GUIDE.md` §22
+
+The table below §22 says these are unimplemented. They are not — or the entry is
+duplicated. Correct them whenever §22 is next touched:
+
+1. **"PickPack — … its own packing … is still not implemented"** — correct, but the row
+   is listed twice for GSQ/DASH/SVD/PRISM/OPTIMA/GSQ with slight rewordings, so the
+   table reads as if there are more open items than there are. `grep -c` confirms
+   **each of GSQ and PRISM appears exactly twice**.
+2. **CCAMoE / CECAR / MoE-Context / expert eviction / Ostinato / RIVET** are collapsed
+   into one row about *admission control*. That conflates six papers; M5 (Belady) and
+   M6 (cache-aware replacement) are genuinely absent and deserve their own rows.
+3. **"Temporal expert caching — implemented for autoregressive MoE, not diffusion"** is
+   accurate, and worth keeping exactly as written.
+
+---
+
+## 4. What is *not* a gap, despite looking like one
+
+Recording these because each one costs a week if someone re-derives it:
+
+* **Looped transformer** — `--loop/--loop-layers/--loop-renorm/--loop-mid/--loop-last`
+  are all implemented. `[measured]` ×1/×2/×4 → 27.1/13.4/6.9 tok/s, 24/48/96 passes.
+  It is *slower* per token by construction; the reason to use it is quality at fixed
+  parameters, which is a model-side decision.
+* **Ternary / 1-bit weights** — fully plumbed and tested (W1). Not a gap.
+* **Exact-zero ARD** — implemented and *correct*; it finds nothing because trained dense
+  FFNs have no exact-zero panels at 256-dim granularity. The finding is the answer, not
+  the code.
+* **`--kv-top-m`** — wired and used by the recall index. Not dead.
+* **`--expert-pins`** — wired; the field is `expert_policy_pins`, which is why a
+  grep for the flag name returns zero and makes it look dead. It is not.
+
+---
+
+## 5. One-line answer
+
+Missing, in order of what it costs you today: **the server does not batch, does not
+speculate, and does not reuse prefixes** — all three already exist in the engine;
+**MoE cannot batch at all**; **nothing can emit the 1-bit weights the engine already
+supports**; and **eviction is heat-ranked backwards-looking, not next-use**. Everything
+else is either a research bet with an unrun gate (CSDV, Belady, SealKV) or blocked on
+hardware (Vulkan).
