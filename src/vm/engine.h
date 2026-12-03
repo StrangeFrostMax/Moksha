@@ -264,7 +264,6 @@ private:
     // on diverse text: a 1-token match is weak evidence and usually drafts 4 tokens
     // that all get rejected, and each rejection costs a full batched verify pass.
     uint32_t          spec_ngram_last_accepted_ = 0;
-    uint32_t          spec_ramspine_last_accepted_ = 0;
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 
