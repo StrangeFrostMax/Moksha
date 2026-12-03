@@ -233,6 +233,11 @@ uint32_t         moksha_vocab_size(const moksha_context_t* ctx);
 int32_t          moksha_bos_token(const moksha_context_t* ctx);
 int32_t          moksha_eos_token(const moksha_context_t* ctx);
 uint32_t         moksha_max_context(const moksha_context_t* ctx);   // Configured max_seq_len
+// 1 when the loaded model carries a real drafter (NextN block or linear MTP head).
+// 0 means decode_speculative() has nothing to draft from except the n-gram lookup,
+// so enabling speculation buys no acceptance and costs verify overhead. Servers that
+// must not tax drafter-less models should gate on this.
+int              moksha_has_drafter(const moksha_context_t* ctx);
 uint32_t         moksha_effective_layers(const moksha_context_t* ctx); // loop_count x layer stack
 uint32_t         moksha_kv_bytes(const moksha_context_t* ctx);      // Live KV cache footprint
 

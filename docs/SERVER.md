@@ -83,8 +83,24 @@ embedding head, so a fake 200 would be a lie a client could not detect.
 ### Engine (identical semantics to the `moksha` CLI)
 
 `--ctx`, `--ram-mb`, `--ram-gb`, `--kv`, `--kv-top-m`, `--regime`, `--slot-frac`, `--threads`,
-`--io-threads`, `--sidecar`, `--bp-tail-thresh`, `--ard`, `--no-spec`, `--draft-k`, `--loop`,
-`--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last`, `--vulkan-uma`.
+`--io-threads`, `--sidecar`, `--bp-tail-thresh`, `--ard`, `--spec`, `--no-spec`, `--draft-k`,
+`--loop`, `--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last`, `--vulkan-uma`.
+
+### Speculative decoding (server)
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--spec <mode>` | `auto` | `auto` = draft only if the model carries an MTP/NextN drafter (see `moksha_has_drafter()`); `on` = always draft; `off` = one token per step |
+| `--no-spec` | — | Same as `--spec off` |
+| `--draft-k <N>` | `4` | Maximum speculative draft length K |
+
+`auto` is the default because `decode_speculative()` is a **measured ~6% loss** on a model
+with nothing to draft from: it still runs the verify machinery and accepts nothing. On a
+drafter-carrying checkpoint it is a win. Greedy output is unchanged either way — verified
+token-identical across `--spec auto|on|off` on the dense fixture.
+
+The server's startup banner reports the resolved decision, e.g.
+`speculative decoding: off (auto: no drafter in this model)`.
 
 See [`USER_GUIDE.md`](USER_GUIDE.md) §11 for their meaning. Everything that controls how the
 weights are held in RAM (paged streaming, `.moksha.bp` sidecars, KV compression, looped execution)

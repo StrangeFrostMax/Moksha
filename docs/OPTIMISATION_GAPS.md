@@ -17,7 +17,7 @@ in §22 that are stale.
 | Lever | Measured | CLI | `moksha-serve` |
 |---|---|---|---|
 | Batched multi-sequence decode | **3.30× speed, 3.57× bytes** at B=4 | `--slot-count` works | **no flag, unused** |
-| Speculative decoding | `[measured]` 0 on fixture (no MTP head), 0.70×–1.11× on real checkpoints | `decode_speculative` used | **never called** |
+| Speculative decoding | `[measured]` 0 on fixture (no MTP head), 0.70×–1.11× on real checkpoints | `decode_speculative` used | **wired in this branch** (`--spec`) |
 
 Verified at `src/server/openai_server.cpp:412`: the server calls
 `moksha_decode_step(ctx, cur, logits)`. That function
@@ -26,7 +26,12 @@ Verified at `src/server/openai_server.cpp:412`: the server calls
 Nothing does. `decode_speculative` is declared in `include/moksha.h:257`, implemented,
 and used only by `tools/moksha_cli.cpp`.
 
-So a user who runs the OpenAI-compatible server gets the slowest of the three
+> **Status update:** speculation is now wired (`--spec auto|on|off`, auto-gated on
+> `moksha_has_drafter()`), and the A/B against `--no-spec` is token-identical. Batching
+> and prefix reuse are still missing, so the paragraph below still describes the default
+> for those two. See §2 rank 1.
+
+So a user who runs the OpenAI-compatible server **was** getting the slowest of the three
 configurations this engine can produce: no batching, no speculation, and (line 356)
 `moksha_reset_kv(ctx)` before every prefill, so **no cross-request prefix reuse either**.
 `docs/SERVER.md` is honest about this ("single-request-at-a-time"), but it is not a
@@ -49,7 +54,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | D2 | Batched decode (**MoE**) | **MISSING** | `engine.cpp` `case OpCode::LAYER_MOE_FFN: return 0;` | Per-slot expert state + union-of-routes per layer. Explicitly refused, not silently wrong. |
 | D3 | Batched decode (**GDN/hybrid**) | **MISSING** | `batch_supported()` returns false if any `layer_is_gdn` | Recurrent state is per-sequence; needs B recurrent states, not B KV slots |
 | D4 | Speculative decode in CLI | **SHIPPED** | `decode_speculative`; 0.70×–1.11× on real checkpoints | — |
-| D5 | **Speculation in the server** | **DARK** | server calls `decode_step` only | One call site |
+| D5 | Speculation in the server | **SHIPPED** (this branch) | `--spec auto|on|off`, `moksha_has_drafter()`; A/B on the fixture is token-identical | — |
 | D6 | **Cross-sequence surrogate drafting (CSDV)** | **MISSING** | no call site combines draft + batch | The §7 mechanism from `docs/ULTRA_LOW_MEMORY_ANALYSIS.md`. Gate C1 is unrun. |
 | D7 | Weight-free secant drafter | **SHIPPED (narrow)** | `eval_dense_secant` at `engine.cpp:3011`, `kSecantRank=4` | Fires only on *streamed interior* layers; **acceptance never measured on a trained model** |
 | D8 | MTP / n-gram drafters | **SHIPPED** | `draft_tokens` steps 1a/1b/2 | — |
@@ -60,7 +65,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | # | Optimisation | State | Evidence | What is missing |
 |---|---|---|---|---|
 | W1 | 1–2 bit ternary kernels | **SHIPPED** | `TQ1_0 TQ2_0 Q1_0 Q2_0 PQ1_0 PQ2_0 PTQ1_0` all in `GgmlType`, `ggml_row_bytes`, engine, and `test_gateA_kernels` | **Nothing.** This is the Kindi-class 1-bit path and it is fully plumbed. |
-| W2 | **A quantiser that emits those types** | **MISSING** | `moksha-pack --help`: only `Q4_0/Q4_K` Plane-0/Plane-1 bitplanes | `moksha-pack` is lossless re-layout, not a quantiser. Users must arrive with a pre-quantised GGUF. |
+| W2 | ~~A quantiser that emits those types~~ | **CORRECTED — SHIPPED** | `quantize_f32_to_ggml_row` in `src/kernels/quant_act.cpp` has a full `PTQ1_0` encoder (base-3 trits, one FP16 scale per 128) plus cases for every other type; exercised by `test_gateA_kernels` | **Nothing.** The earlier "MISSING" entry in this table was wrong: it inferred from `moksha-pack --help` (which only advertises Q4 bitplanes) that no encoder existed. Encoders always existed; `moksha-pack` is simply a re-layout tool and never exposed them. |
 | W3 | GSQ (learned grid, projects back to K-Quant) | **MISSING** | — | Offline training loop. Contradicts the zero-training-runtime constraint. |
 | W4 | OPTIMA one-shot pruning | **MISSING** | — | Offline; different artefact |
 | W5 | ARD exact-zero FFN skip | **SHIPPED but void** | `[measured]` **0 / 7128** superblocks omitted | Nothing to fix — the sparsity is not in trained dense FFNs. Documented as a negative result. |
@@ -100,7 +105,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | # | Item | State | Evidence |
 |---|---|---|---|
 | S1 | `--slot-count` in `moksha-serve` | **MISSING** | not in `moksha-serve --help` |
-| S2 | Speculation in server | **DARK** | D5 |
+| S2 | Speculation in server | **SHIPPED** | D5; `--spec` |
 | S3 | Prompt cache / KV reuse | **MISSING** | K5 |
 | S4 | Concurrent requests | **MISSING** | single-threaded accept loop; serialized by design |
 | S5 | `/v1/responses` | **MISSING** | `route_not_implemented` (501) |
@@ -113,10 +118,10 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 
 | Rank | Gap | Why it is here | Effort | Payoff |
 |---|---|---|---|---|
-| **1** | **D5 + S1 + K5: wire batching, speculation and prefix reuse into `moksha-serve`** | The two shipped levers (3.30× and up to ~2×) are CLI-only. Every server user is running at `B=1`, no draft, cold KV on every turn. | 1–2 weeks | **3.3× × (1 + acceptance)** on the surface that matters |
+| **1** | **S1 + K5: wire batching and prefix reuse into `moksha-serve`** (D5 done) | Speculation is now wired (`--spec`). Batching still has no server flag and KV is still reset per request, so a server user is at `B=1` with cold KV every turn. | ~1 week | **3.3×** on the surface that matters |
 | **2** | **D2: batched decode for MoE** | `return 0` on `LAYER_MOE_FFN`. MoE is the architecture everyone wants at low memory, and it is the one that cannot batch. | 3–4 weeks | 2–4×, same mechanism already proven for dense |
 | **3** | **K4: SealKV per-channel offset** | Cheapest real byte win; improves the codec we already ship; no format break | days | paper claims up to +32 pts; ≥1.0× bytes |
-| **4** | **W2: a quantiser that emits the 1-bit types we already support** | W1 is fully built and tested for 1.5 bits/weight. Nothing can produce such a file except an external tool. This is the gap between "engine supports ternary" and "user can run ternary". | 2–3 weeks | 2–3× bytes vs Q4 |
+| **4** | **W2 (corrected): calibration pass, not a quantiser** | Encoders for every type already exist. What is missing is the gradient-free scale/shift fitting that makes a 2-bit round-trip usable — measured 33% weight RMSE for naive Q2_K vs 8% for Q4_K. No backprop, no Python. | 2–3 weeks | turns 2–3× byte savings from unusable into usable |
 | **5** | **M5: Belady next-use eviction** | Only MoE; 2.1× at zero quality loss; `reuse_dist` is already the right signal, just pointing backwards | 1–2 weeks | 2.1× fewer copies |
 | **6** | **D6 + D7: measure, then build CSDV** | The only *novel* item. Gate C1 (≥1.0 extra accepted token at rank ≤16, trained model) is unrun and decides whether it exists at all | 1 week to test, 4–6 to build | 1.6–4×; zero-risk to abandon |
 | **7** | **K7/K8: GDN state compression** | Hybrid models only; Ruiz scaling needs no retraining | 1–2 weeks | 48.0→12.4 MiB |
@@ -158,6 +163,39 @@ Recording these because each one costs a week if someone re-derives it:
 * **`--kv-top-m`** — wired and used by the recall index. Not dead.
 * **`--expert-pins`** — wired; the field is `expert_policy_pins`, which is why a
   grep for the flag name returns zero and makes it look dead. It is not.
+
+---
+
+## 4b. What post-training quantisation can actually reach (measured)
+
+`quantize_f32_to_ggml_row` can emit every low-bit type, so the question is no longer
+"can we make one" but "is it good enough". Measured round-trip on synthetic weights with
+a trained-FFN scale (N(0, 0.02) plus 64 outliers at 0.25), K=256, 2048 rows, processed
+through `dequant_row` — i.e. encode then decode through the real kernels:
+
+| Type | bits/weight | rel. weight RMSE | note |
+|---|---|---|---|
+| Q4_K | 4.50 | **7.95%** | current default; the quality reference |
+| Q2_K | 2.62 | 33.1% | degraded but plausible |
+| PQ2_0 | 2.12 | 71.6% | unusable without model-specific tuning |
+| **PTQ1_0** | **1.75** | **76.4%** | **ternary; unusable without model-specific tuning** |
+| Q1_0 | 1.12 | 60.9% | unusable |
+
+**Reading this correctly.** Weight-space RMSE is a *proxy*: errors partially cancel across
+a matmul's width, so a 33% weight RMSE does not mean 33% output error, and the absolute
+numbers should not be read as perplexity. What the ordering does establish is that
+**naive round-to-nearest ternary on arbitrary weights destroys them** (76%), which is
+exactly why the models that ship at 1.75 b/w — Prism's Bonsai family — are *native*
+ternary checkpoints, not Q4 models re-rounded.
+
+So the answer to "does the sidecar need training?" is: **it needs calibration, not
+training.** Gradient-free, backprop-free per-tensor/per-channel scale and shift fitting
+over a few hundred calibration samples (GPTQ/AWQ-style, minutes on CPU, zero Python) is
+what converts a 33%-error Q2 into a usable 2-bit model. That is a different thing from
+GSQ's Gumbel-Softmax learned grid, which does need a real optimiser. The former is
+reachable under the no-training constraint; the latter is not.
+
+This is why W3/GSQ stays out of scope while a calibration pass does not.
 
 ---
 

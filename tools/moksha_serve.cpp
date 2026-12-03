@@ -34,7 +34,15 @@ void print_usage(const char* prog) {
         "  --api-key <key>        Require `Authorization: Bearer <key>` (default: open)\n"
         "  --system <text>        Force this system prompt on every chat request\n"
         "  --model-id <id>        Model id reported by /v1/models (default: basename of --model)\n"
+
         "  --verbose              Log every request to stderr\n"
+        "\n"
+        "Speculative decoding (server)\n"
+        "  --spec <mode>          auto | on | off (default: auto = on only if the model\n"
+        "                         carries an MTP/NextN drafter; auto avoids a measured ~6%%\n"
+        "                         tax on models with nothing to draft from)\n"
+        "  --no-spec              Same as --spec off\n"
+        "  --draft-k <N>          Max speculative draft tokens K (default: 4)\n"
         "\n"
         "Engine (identical semantics to the `moksha` CLI)\n"
         "  --ctx <N>              Maximum context length (default: 4096)\n"
@@ -176,7 +184,17 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(v, "gate"))  cfg.ard_mode = MOKSHA_ARD_STATELESS_GATE;
             else if (!std::strcmp(v, "ucb"))   cfg.ard_mode = MOKSHA_ARD_STATEFUL_UCB;
             else                               cfg.ard_mode = MOKSHA_ARD_EXACT_ZERO;
+        } else if (!std::strcmp(a, "--spec")) {
+            if (!next(&v)) return 1;
+            if (!std::strcmp(v, "auto"))      opts.spec_mode = moksha::server::ServerOptions::SpecMode::Auto;
+            else if (!std::strcmp(v, "on"))   opts.spec_mode = moksha::server::ServerOptions::SpecMode::On;
+            else if (!std::strcmp(v, "off"))  opts.spec_mode = moksha::server::ServerOptions::SpecMode::Off;
+            else {
+                std::fprintf(stderr, "[moksha-serve] --spec must be auto|on|off\n");
+                return 1;
+            }
         } else if (!std::strcmp(a, "--no-spec")) {
+            opts.spec_mode   = moksha::server::ServerOptions::SpecMode::Off;
             cfg.enable_speculative = false;
         } else if (!std::strcmp(a, "--draft-k")) {
             if (!next(&v)) return 1;
@@ -214,6 +232,13 @@ int main(int argc, char** argv) {
     // The server owns one KV cache and resets it per request, so telemetry / drafter
     // logging are deliberately not enabled here (they are CLI concerns).
     cfg.telemetry_jsonl_path = nullptr;
+
+    // Speculation is a server concern too: it is the difference between one token per
+    // weight pass and up to K+1. --no-spec turns the engine's drafter off entirely.
+    // --no-spec / --draft-k already existed and drive cfg directly. The server resolves
+    // spec_enabled in start() from --spec, which defaults to auto.
+    cfg.enable_speculative = (opts.spec_mode != moksha::server::ServerOptions::SpecMode::Off);
+    opts.spec_draft_k = cfg.max_draft_tokens;
 
     moksha_context_t* ctx = nullptr;
     const moksha_status_t st = moksha_open(model_path, &cfg, &ctx);
