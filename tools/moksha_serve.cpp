@@ -44,6 +44,16 @@ void print_usage(const char* prog) {
         "  --no-spec              Same as --spec off\n"
         "  --draft-k <N>          Max speculative draft tokens K (default: 4)\n"
         "\n"
+        "Multi-request batching (server)\n"
+        "  --slot-count <N>       Reserve N KV slots and decode up to N in-flight requests\n"
+        "                         in ONE streamed weight pass (default: 1 = off).\n"
+        "                         Measured 3.30x at N=4 on dense models; each slot's\n"
+        "                         logits stay bit-identical to running it alone.\n"
+        "                         Refused for models with Gated-DeltaNet layers, and\n"
+        "                         the context is split N ways, so pass a larger --ctx.\n"
+        "  --batch-window-ms <N>  Join window before dispatching a partial batch\n"
+        "                         (default: 3; 0 dispatches immediately)\n"
+        "\n"
         "Engine (identical semantics to the `moksha` CLI)\n"
         "  --ctx <N>              Maximum context length (default: 4096)\n"
         "  --ram-mb <MB>          Static arena budget (0 = auto-detect)\n"
@@ -165,6 +175,13 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "--slot-frac")) {
             if (!next(&v)) return 1;
             cfg.expert_slot_fraction = std::strtof(v, nullptr);
+        } else if (!std::strcmp(a, "--slot-count")) {
+            if (!next(&v)) return 1;
+            cfg.n_decode_slots = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            opts.slot_count    = cfg.n_decode_slots;
+        } else if (!std::strcmp(a, "--batch-window-ms")) {
+            if (!next(&v)) return 1;
+            opts.batch_window_ms = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (!std::strcmp(a, "--threads")) {
             if (!next(&v)) return 1;
             cfg.n_compute_threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));

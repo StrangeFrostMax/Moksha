@@ -165,6 +165,7 @@ foreach(t
     test_gateI_openai_server
     test_gateJ_adaptive_policy
     test_gateK_vulkan_expert_affinity
+    test_gateL_server_batching
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
