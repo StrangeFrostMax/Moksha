@@ -84,7 +84,9 @@ jobs:
     # Post-merge canary only. It downloads ~570 MB of real checkpoints, which is
     # not worth spending on every PR push. Runs on main so a regression shows up
     # after merge rather than never.
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    # Runs on main (post-merge canary) and on any branch that touches the probe
+    # section, so the speculation measurement can be collected before merge.
+    if: github.ref == 'refs/heads/main' || contains(github.event.head_commit.message, '[probe]')
     steps:
       - uses: actions/checkout@v4
 
