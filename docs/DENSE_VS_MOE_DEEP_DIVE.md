@@ -175,6 +175,30 @@ Where acceptance is genuinely zero it converges to the no-speculation ceiling, w
 the correct behaviour: the meter's job is to stop paying, not to find a drafter. Where a
 drafter truly lands (repetitive code), it keeps the win.
 
+### Confirmed on real checkpoints (CI, `f1-probe`, paged `--slot-frac 0.50`, 48 tok)
+
+| checkpoint | prompt | spec | no-spec | ratio |
+|---|---|---|---|---|
+| Qwen2.5-0.5B | diverse | 4.1 | 3.8 | **1.08x** |
+| Qwen2.5-0.5B | repetitive | 4.3 | 3.8 | **1.13x** |
+| SmolLM2-135M | repetitive | 18.3 | 16.3 | **1.12x** |
+
+Before the meter the same family of runs measured 0.75–0.91x, i.e. speculation was a
+*systematic* loss under streaming. It is now a systematic small win, and the run is part
+of the probe job so it cannot silently regress.
+
+### One known loss I deliberately did not touch
+
+The **resident** (non-streamed) path still loses on a diverse prompt: Qwen resident
+diverse is 28.4 spec vs 31.9 no-spec = **0.89x**, while resident repetitive is 1.26x and
+SmolLM2 repetitive is 1.20x. The meter is gated off there because the break-even is not
+the same: resident weights are read once from RAM per batch and the tiles amortise, so
+the cost of a batch sits between `1` and `B`, not at `1`. Applying the streaming rule
+verbatim would have disabled the two configurations that *are* winning (both sit just
+under `accepted+1 = B`), which is worse than the 11% loss it would fix. A resident rule
+needs its own measured threshold; guessing one here is how the last two CI failures
+happened. Recorded rather than papered over.
+
 ### What this opens
 
 If `(accepted + 1)/B` is the metric, then **anything that raises acceptance is worth
