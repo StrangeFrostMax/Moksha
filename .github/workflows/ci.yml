@@ -59,6 +59,119 @@ jobs:
       - name: Run Real-GGUF Regression Harness Self-Test
         run: ./scripts/run_real_gguf_gates.sh --selftest
 
+  # ---------------------------------------------------------------------------
+  # TEMPORARY DIAGNOSTIC -- remove once docs/TEST_PLAN_AND_STATUS.md 1.F1 is closed.
+  #
+  # F1 is an unresolved SIGSEGV (exit 139) that a previous job hit inside
+  # scripts/run_real_gguf_gates.sh after downloading real checkpoints. It has
+  # never reproduced locally: 12 real checkpoints, ASan, synthetic models built
+  # to the exact real geometry, 120 randomized flag combinations, and forced
+  # allocation failure all pass cleanly.
+  #
+  # The blocker is observability. Raw job logs are served from a storage host
+  # unreachable from the development environment, but check-run ANNOTATIONS are
+  # served from api.github.com and are readable. So this job runs each command of
+  # the original crashing sequence individually and emits one annotation per
+  # failure carrying the exit code and that command's output tail.
+  #
+  # It always exits 0 on purpose: the annotations are the product, not the
+  # pass/fail bit. Flip to `exit 1` if and when the cause is known.
+  # ---------------------------------------------------------------------------
+  f1-probe:
+    name: F1 Probe (per-command diagnostics, temporary)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make clean && make -j$(nproc)
+
+      - name: Runner resources
+        run: |
+          free -m || true
+          nproc || true
+          ulimit -a || true
+          df -h . || true
+
+      - name: Download checkpoints
+        run: |
+          set -uo pipefail
+          mkdir -p m
+          dl() {
+            echo "[probe] fetching $2"
+            if curl -fL --retry 3 --retry-delay 2 --retry-all-errors \
+                        --connect-timeout 30 --max-time 2400 -o "$2.part" "$1"; then
+              mv "$2.part" "$2"
+              echo "[probe] $2 = $(stat -c%s "$2") bytes"
+            else
+              echo "::warning title=download failed::$2"
+              rm -f "$2.part"
+            fi
+          }
+          dl "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf" m/smol.gguf
+          dl "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf" m/qwen.gguf
+          ls -la m || true
+
+      - name: Per-command probe
+        run: |
+          set -uo pipefail
+          BIN=./build/bin/moksha
+          BENCH=./build/bin/moksha-bench
+          fails=0
+          report=""
+
+          note() {
+            local title="$1" body="$2"
+            body="$(sed -e 's/%/%25/g' -e 's/\r//g' "$body" 2>/dev/null | head -c 1200 \
+                    | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=${title}::${body}"
+          }
+
+          probe() {
+            local label="$1"; shift
+            local out; out="$(mktemp)"
+            echo "=== ${label} ==="
+            timeout 900 "$@" >"$out" 2>&1
+            local rc=$?
+            echo "[probe] ${label} -> rc=${rc}"
+            if [[ $rc -ne 0 ]]; then
+              fails=$((fails+1))
+              echo "----- captured output (${label}) -----"
+              tail -n 25 "$out" || true
+              echo "-------------------------------------"
+              note "F1 probe: ${label} rc=${rc}" "$out"
+              report="${report}${label}: rc=${rc}\n"
+            fi
+            rm -f "$out"
+            return 0
+          }
+
+          shopt -s nullglob
+          for M in m/*.gguf; do
+            b="$(basename "$M")"
+            probe "${b} plan"        "$BIN" --model "$M" --plan
+            probe "${b} resident"    "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime resident --kv roto4
+            probe "${b} paged"       "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime paged --slot-frac 0.50 --kv roto4
+            probe "${b} replay"      "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime resident --kv roto4 --telemetry /tmp/t1.jsonl
+            probe "${b} turbo3-topm" "$BIN" --model "$M" --prompt "Long-context sub-linear KVFetch POPCNT recall smoke check:" --max-tokens 16 --temp 0.0 --seed 42 --kv turbo3 --kv-top-m 16
+            probe "${b} bench"       "$BENCH" --model "$M" --pp 16 --tg 16
+          done
+
+          {
+            echo "## F1 probe summary"
+            echo ""
+            if [[ ${fails} -eq 0 ]]; then
+              echo "All probed commands exited 0. **F1 did not reproduce on this runner.**"
+            else
+              echo "${fails} command(s) failed. See this run's annotations:"
+              echo ""
+              printf '%b' "${report}" | sed 's/^/ - /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "[probe] total failing commands: ${fails}"
+          exit 0
+
   linux-x86-64-avx-vnni-cmake:
     name: Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI Dispatch)
     runs-on: ubuntu-24.04
