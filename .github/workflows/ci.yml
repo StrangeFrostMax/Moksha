@@ -151,6 +151,13 @@ jobs:
 
           n_models=$(ls m/*.gguf 2>/dev/null | wc -l)
           echo "[probe] checkpoints present: ${n_models}"
+          # Emit positive evidence through the annotations channel (readable even
+          # when raw logs are not): exact byte sizes prove the files are real.
+          proof=""
+          for M in m/*.gguf; do
+            proof="${proof}$(basename "$M")=$(stat -c%s "$M")B "
+          done
+          echo "::notice title=F1 probe evidence::checkpoints: ${proof:-NONE}"
           if [[ ${n_models} -eq 0 ]]; then
             echo "::error title=F1 probe produced NO DATA::No checkpoints were downloaded, so zero commands ran. This is a probe failure, not a pass. The previous version of this job reported success in this situation (57 s total runtime gave it away)."
             echo "## F1 probe: NO DATA -- downloads failed, nothing was tested" >> "$GITHUB_STEP_SUMMARY"
@@ -185,6 +192,9 @@ jobs:
             exit 1
           fi
           echo "[probe] commands executed: ${probed}"
+          pts=""
+          for M in m/*.gguf; do pts="${pts}$(basename "$M")=$(stat -c%s "$M")B "; done
+          echo "::notice title=F1 probe result::${probed} commands across ${n_models} real checkpoint(s) [${pts}] -- failures: ${fails}. 0 failures means F1 did not reproduce."
           exit 0
 
   linux-x86-64-avx-vnni-cmake:
