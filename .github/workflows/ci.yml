@@ -86,7 +86,14 @@ jobs:
     # after merge rather than never.
     # Runs on main (post-merge canary) and on any branch that touches the probe
     # section, so the speculation measurement can be collected before merge.
-    if: github.ref == 'refs/heads/main' || contains(github.event.head_commit.message, '[probe]')
+    # head_commit is not populated for pull_request events (it only exists for push),
+    # so a '[probe]' commit message silently never matched here -- which is why this
+    # job kept reporting "skipping" on branches that were explicitly asking for it.
+    # Accept the marker in the commit message OR the PR title.
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      contains(github.event.head_commit.message, '[probe]') ||
+      contains(github.event.pull_request.title, '[probe]')
     steps:
       - uses: actions/checkout@v4
 
