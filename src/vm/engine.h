@@ -299,7 +299,32 @@ private:
     // match quality is what makes prompt-lookup decoding slower than no speculation
     // on diverse text: a 1-token match is weak evidence and usually drafts 4 tokens
     // that all get rejected, and each rejection costs a full batched verify pass.
+    // Acceptance meter (arXiv:2411.04975 adaptive verification, adapted to a
+    // bandwidth-bound regime).
+    //
+    // Under cold streaming one verification step reads the ENTIRE FFN for every memory
+    // page it touches, and each extra draft token adds no bytes. So batch B costs one
+    // token's worth of DRAM and yields accepted+1 tokens: the achievable decode rate is
+    // hard-capped at (accepted+1)/B relative to no-speculation. When nothing is ever
+    // accepted that cap is 1/B, i.e. speculation is a pure 1/B slowdown, and it pays
+    // only once acceptance has been observed to justify it.
+    //
+    // Measured before this existed (dense_large, paged, 24 tok): 6.9 / 6.8 / 6.4 tok/s
+    // with speculation vs 10.2 / 9.2 / 12.8 with --no-spec, because the engine drafted
+    // a full batch every step while accepting 1, 0 and 0 tokens.
+    //
+    // The meter is bit-identical at rest: until it has watched at least
+    // kSpecMeterWarmup verifications under streaming it allows drafts, so behaviour on
+    // resident (non-streamed) models is untouched and unchanged.
+    static constexpr uint32_t kSpecMeterWarmup   = 6;   // verifications before acting
+    static constexpr uint32_t kSpecMeterWindow   = 32;  // EWMA weight denominator
     uint32_t          spec_ngram_last_accepted_ = 0;
+    uint32_t          spec_meter_steps_         = 0;  // verifications observed
+    uint32_t          spec_meter_accepted_q8_   = 0;  // EWMA of accepted tokens, 8.8 fixed
+    uint32_t          spec_meter_allow_         = 1;  // 0 => draft nothing this step
+    // Batch actually dispatched last step (1 + drafts) and what it yielded.
+    uint32_t          spec_last_batch_          = 1;
+    uint32_t          spec_last_yield_          = 1;
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 
