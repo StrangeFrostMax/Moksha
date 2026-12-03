@@ -113,7 +113,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
      Measured: `off`/`exact`/`cert` produce identical greedy text; `gate`/`ucb` do not, and the
      route digest changes with them. On dense models ARD omits **zero** panels and cold I/O is
      unchanged, so ARD is **not** a low-RAM or I/O-reduction mechanism. See
-     `docs/TEST_PLAN_AND_STATUS.md`, [`docs/LARGE_MODEL_FEASIBILITY.md`](docs/LARGE_MODEL_FEASIBILITY.md)` §1.F6.
+     `docs/TEST_PLAN_AND_STATUS.md` §1.F6.
 9. **Zero-I/O `RAM-Spine` Self-Speculative Drafter, Batched Verify & Drafter Refresh v3.1 (`src/vm/`):**
    - **4-Tier Drafter Hierarchy:** (1a) `NextN` full decoder block -> (1b) shared `MTP` head -> (2) zero-weight Prompt/Context Suffix N-Gram lookup -> (3) **`RAM-Spine` Zero-I/O Self-Speculative Drafter (`INV-2`: strictly `0 B` cold storage read during drafting)** combining resident Attention, pinned Anchor FFNs, online **Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)`** on streamed Dense layers, `try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and a **Lazy 64-Row `Q8_0` `LM_head` Cluster Shortlist** (`n_vocab >= 4096`).
    - **Single-Pass Batched $(K+1)$ Verification:** Unpacks each active MoE expert and each streamed Dense FFN layer **at most once** across all verify tokens (`parallel_gemm_gate_up` + `parallel_gemm` + `output_lm_head` GEMM) with Leviathan et al. lossless rejection sampling.
@@ -344,4 +344,5 @@ effective passes per token.
 6. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
 7. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
 8. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
-9. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
+9. **[`docs/LARGE_MODEL_FEASIBILITY.md`](docs/LARGE_MODEL_FEASIBILITY.md)** — **Can a 100 GB dense or 400 GB MoE run on a 16 GB laptop?** Measured bandwidth, the arithmetic that answers it, and what actually binds (spoiler: bytes read per token, not RAM).
+10. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
