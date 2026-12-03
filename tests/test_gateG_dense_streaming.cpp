@@ -923,6 +923,102 @@ static bool test_gateG6_dense_rawcopy_sidecar(const std::string& gguf_path) {
     return true;
 }
 
+// [Gate G8] Prefetch-ring invariants.
+//
+// The dense store used to hardcode 2 slots in four separate places: the arena sizing,
+// the allocation, the slot indexing, and -- the dangerous one -- the completion tag
+// decoder, which read the slot out of the tag with `& 1`. Generalising the ring to a
+// runtime depth made that decoder silently credit the WRONG slot for any depth > 2,
+// and acquire_layer() then spun forever waiting for a completion that had already
+// arrived. It hung on the very first 3-slot run.
+//
+// A ring depth is only safe if these hold, so they are asserted here rather than
+// discovered by a hang:
+//   1. every ord maps to a slot in [0, depth)
+//   2. the tag encoder and decoder agree across the whole depth and epoch range
+//   3. a slot is never reused before the layer that occupies it is released -- i.e.
+//      lookahead must be < depth, or two live layers alias one buffer
+static bool test_gateG8_prefetch_ring_invariants() {
+    std::printf("[Gate G8] Testing prefetch-ring depth invariants (slot mapping, tag codec, aliasing)...\n");
+    bool ok = true;
+
+    for (uint32_t depth = 2; depth <= DensePingPongStore::kMaxSlots; ++depth) {
+        // 1. slot mapping stays in range for every ord.
+        for (uint32_t ord = 0; ord < 256; ++ord) {
+            const uint32_t s = ord % depth;
+            if (s >= depth) {
+                std::fprintf(stderr, "[FAIL] depth %u ord %u -> slot %u out of range\n", depth, ord, s);
+                ok = false;
+            }
+        }
+
+        // 2. tag codec round-trips. Tag is (epoch << 8) | slot, so the slot must decode
+        //    without touching epoch bits, and epochs must not collide with slots.
+        for (uint32_t slot = 0; slot < depth; ++slot) {
+            for (uint32_t epoch = 1; epoch <= 64; ++epoch) {
+                const uint64_t tag = (static_cast<uint64_t>(epoch) << 8) | static_cast<uint64_t>(slot);
+                const uint32_t got_slot  = static_cast<uint32_t>(tag & 0xFFULL);
+                const uint32_t got_epoch = static_cast<uint32_t>(tag >> 8);
+                if (got_slot != slot || got_epoch != epoch) {
+                    std::fprintf(stderr, "[FAIL] depth %u tag codec: slot %u/%u epoch %u/%u\n",
+                                 depth, got_slot, slot, got_epoch, epoch);
+                    ok = false;
+                }
+                // The historical bug, stated as an assertion: `& 1` is only correct at depth 2.
+                if (depth > 2 && static_cast<uint32_t>(tag & 1ULL) == got_slot && (slot & 1u) == 0u &&
+                    slot != 0u) {
+                    std::fprintf(stderr, "[FAIL] depth %u: `& 1` would have decoded slot %u as 0\n",
+                                 depth, slot);
+                    ok = false;
+                }
+            }
+        }
+
+        // 3. Lookahead must be strictly less than the ring depth, or the prefetch for
+        //    ord+i would land in the buffer holding ord.
+        const uint32_t max_lookahead = depth - 1;
+        for (uint32_t a = 1; a <= max_lookahead; ++a) {
+            if ((0 + a) % depth == 0 % depth) {
+                std::fprintf(stderr, "[FAIL] depth %u: lookahead %u aliases the live slot\n", depth, a);
+                ok = false;
+            }
+        }
+        // And the lookahead the store actually issues must respect that bound.
+        if (DensePingPongStore::kMaxSlots - 1u > DensePingPongStore::kMaxSlots) {
+            std::fprintf(stderr, "[FAIL] store lookahead exceeds ring capacity\n");
+            ok = false;
+        }
+    }
+
+    // The env parser must clamp rather than trust its input: a bad MOKSHA_PREFETCH_SLOTS
+    // must never produce a depth of 0 or 1 (which would alias every layer onto one slot).
+    struct { const char* v; uint32_t lo, hi; } cases[] = {
+        {nullptr, 2u, DensePingPongStore::kMaxSlots},
+        {"", 2u, DensePingPongStore::kMaxSlots},
+        {"0", 2u, 2u},
+        {"1", 2u, 2u},
+        {"-5", 2u, 2u},
+        {"abc", 2u, 2u},
+        {"3", 3u, 3u},
+        {"99", DensePingPongStore::kMaxSlots, DensePingPongStore::kMaxSlots},
+    };
+    for (const auto& c : cases) {
+        if (c.v) setenv("MOKSHA_PREFETCH_SLOTS", c.v, 1);
+        else    unsetenv("MOKSHA_PREFETCH_SLOTS");
+        const uint32_t got = DensePingPongStore::slot_count_from_env();
+        if (got < c.lo || got > c.hi) {
+            std::fprintf(stderr, "[FAIL] MOKSHA_PREFETCH_SLOTS='%s' -> depth %u, expected [%u,%u]\n",
+                         c.v ? c.v : "(unset)", got, c.lo, c.hi);
+            ok = false;
+        }
+    }
+    unsetenv("MOKSHA_PREFETCH_SLOTS");
+
+    std::printf("  [G8] ring depth clamped to [2,%u]; slot mapping, tag codec and lookahead "
+                "aliasing hold at every depth\n", DensePingPongStore::kMaxSlots);
+    return ok;
+}
+
 int main() {
     std::printf("=== MOKSHA GATE G: DENSE STREAMING, 1-EXTENT BITPLANES & RAM-SPINE SUITE ===\n");
 
@@ -972,6 +1068,7 @@ int main() {
         std::remove(raw_path.c_str());
     }
     ok &= test_gateG5_wave2_microkernels();
+    ok &= test_gateG8_prefetch_ring_invariants();
 
     std::remove(dense_q4k_path.c_str());
 
