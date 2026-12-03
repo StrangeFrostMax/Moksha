@@ -583,6 +583,12 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     tok_hist_     = arena_.alloc_array<int32_t>(tok_hist_cap_);
     nextn_kv_pos_ = 0;
 
+    // Suffix index: one int32 per history position plus the bucket heads. At ctx 8192
+    // that is 32 KiB + 4 KiB, negligible next to KV.
+    suf_head_    = arena_.alloc_array<int32_t>(kSuffixBucketCap);
+    suf_prev_    = arena_.alloc_array<int32_t>(tok_hist_cap_);
+    suf_indexed_ = 0;
+
     route_cap_    = hp_.is_moe() ? (static_cast<size_t>(max_seq) * hp_.n_layers * hp_.n_experts_used) : 64;
     route_trace_  = arena_.alloc_array<uint16_t>(route_cap_);
 
@@ -621,7 +627,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
 
     if (arena_.had_oom() || !h_cur_ || !h_pre_norm_ || !had_buf_ || !logits_buf_ ||
         !act_q8k_ || !act_q80_ || !sample_cands_ || !pf_h_ || !pf_q_ || !pf_ffn_gate_ ||
-        !pf_q8k_ || !pf_q80_ || !spec_h_norm_ || !spec_logits_ || !tok_hist_ || !route_trace_) {
+        !pf_q8k_ || !pf_q80_ || !spec_h_norm_ || !spec_logits_ || !tok_hist_ || !route_trace_ ||
+        !suf_head_ || !suf_prev_) {
         std::snprintf(last_err_, sizeof(last_err_), "StaticArena exhausted during engine open");
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
@@ -666,8 +673,13 @@ void MokshaEngine::close() noexcept {
     shutdown_vulkan_uma(&vk_ctx_);
     gguf_.close();
     arena_.release();
+    // The arena is gone at this point, so every pointer into it must be dropped
+    // rather than cleared through. suffix_index_clear() writes via suf_head_.
+    tok_hist_     = nullptr;
     tok_hist_len_ = 0;
-    tok_hist_len_ = 0;
+    suf_head_     = nullptr;
+    suf_prev_     = nullptr;
+    suf_indexed_  = 0;
     nextn_kv_pos_ = 0;
     route_len_    = 0;
     gen_steps_    = 0;
@@ -2735,6 +2747,36 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
     return drafted;
 }
 
+// ── Suffix index (arXiv:2411.04975 / vLLM `suffix`) ─────────────────────────
+//
+// Bucket key is a hash of the 2-token context ending at a position. Positions are
+// chained in decreasing order, so walking suf_head_[b] visits occurrences newest
+// first, which is what makes tie-breaking prefer the most recent occurrence without
+// an extra pass.
+void MokshaEngine::suffix_index_clear() noexcept {
+    if (!suf_head_ || !suf_prev_) return;
+    for (uint32_t i = 0; i < kSuffixBucketCap; ++i) suf_head_[i] = -1;
+    suf_indexed_ = 0;
+}
+
+uint32_t MokshaEngine::suffix_bucket(uint32_t pos) const noexcept {
+    // 2-token context ending at `pos` (pos >= 1).
+    const uint32_t a = static_cast<uint32_t>(tok_hist_[pos - 1]);
+    const uint32_t b = static_cast<uint32_t>(tok_hist_[pos]);
+    uint32_t h = a * 2654435761u ^ (b + 0x9e3779b9u + (a << 6) + (a >> 2));
+    h ^= h >> 15;
+    h *= 0x2545f491u;
+    h ^= h >> 13;
+    return h & (kSuffixBucketCap - 1u);
+}
+
+void MokshaEngine::suffix_index_append(uint32_t pos) noexcept {
+    if (!suf_head_ || !suf_prev_ || pos == 0 || pos >= tok_hist_cap_) return;
+    const uint32_t b = suffix_bucket(pos);
+    suf_prev_[pos]   = suf_head_[b];
+    suf_head_[b]     = static_cast<int32_t>(pos);
+}
+
 uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept {
     if (max_k == 0 || !out_draft) return 0;
     if (max_k > kMaxSpecBatch - 1) max_k = kMaxSpecBatch - 1;
@@ -2779,64 +2821,95 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
         return drafted;
     }
 
-    // 2. Prompt/Trajectory Suffix N-Gram Lookup, with adaptive draft depth.
+    // 2. Suffix decoding (arXiv:2411.04975, matching vLLM's `suffix` method).
     //
-    // Change from naive prompt-lookup decoding, per arXiv:2411.04975: the draft depth
-    // is scaled by the strength of the evidence. Naive PLD drafts max_k tokens on any
-    // match, including a 1-token match (the weakest evidence and the most common
-    // case), and every rejected draft costs a batched verify. Depth is therefore
-    // capped by match length n AND throttled by the acceptance observed last step.
+    // Difference from plain prompt-lookup decoding is exactly what vLLM documents:
+    //   (1) match on the longest suffix available, not a fixed n-gram window;
+    //   (2) rank candidate continuations by frequency, not recency.
     //
-    // Deliberately NOT frequency-scored: an earlier version of this patch preferred
-    // the continuation that followed most often, which is what the paper does with a
-    // suffix tree. Doing it with a linear history scan here is O(L^2) per step, and
-    // measured slower than the naive O(L) most-recent-occurrence rule. The paper gets
-    // frequency ranking cheaply from a tree; without one, it is not free.
+    // Both are cheap here because occurrences come from a hash chain over the history
+    // (`suf_prev_`), so a lookup walks only the positions sharing this 2-token context
+    // instead of rescanning the whole history per step. That rescan is what made an
+    // earlier linear-scan version of this slower than the naive rule it replaced.
     //
-    // Measured on real checkpoints before this change: 0.70x on a diverse prompt and
-    // 1.11x on a repetitive one, versus --no-spec.
-    if (tok_hist_len_ >= 2) {
-        const uint32_t per_n_cap[4] = {0u, 1u, 2u, 4u};  // n = 0,1,2,3
-        const uint32_t throttle = (spec_ngram_last_accepted_ == 0)
-                                      ? 1u
-                                      : (spec_ngram_last_accepted_ + 1u);
+    // Depth is adaptive (also per the paper): a longer verified match justifies a
+    // deeper draft, and the previous step's acceptance throttles it, because on a
+    // disk-streamed model every rejected draft slot is wasted bytes read.
+    if (tok_hist_len_ >= 2 && suf_head_) {
+        // Bring the index up to date. Append is O(1) and happens once per new token.
+        while (suf_indexed_ + 1u < tok_hist_len_) {
+            suffix_index_append(suf_indexed_ + 1u);
+            suf_indexed_ += 1u;
+        }
 
-        for (uint32_t n = 3; n >= 1; --n) {
-            if (tok_hist_len_ < n) continue;
-            int32_t suffix[3];
-            if (n == 1) {
-                suffix[0] = cur_token;
-            } else if (n == 2) {
-                suffix[0] = tok_hist_[tok_hist_len_ - 1];
-                suffix[1] = cur_token;
-            } else {
-                suffix[0] = tok_hist_[tok_hist_len_ - 2];
-                suffix[1] = tok_hist_[tok_hist_len_ - 1];
-                suffix[2] = cur_token;
+        const uint32_t last = tok_hist_len_ - 1u;
+        const uint32_t b    = suffix_bucket(last);
+
+        // Longest suffix match: walk occurrences of the 2-token context ending at
+        // `last`, extend each backwards, keep the longest (newest wins ties).
+        int32_t  best_pos   = -1;
+        uint32_t best_depth = 0;
+        const uint32_t max_depth = (tok_hist_len_ < 8u) ? tok_hist_len_ : 8u;
+        for (int32_t p = suf_head_[b]; p >= 1 && best_depth < max_depth;
+             p = suf_prev_[static_cast<uint32_t>(p)]) {
+            // Both contexts end at `p` and `last`; extend while they agree going back.
+            uint32_t d = 2;  // the 2-token context itself already matches
+            while (d < max_depth && static_cast<uint32_t>(p) >= d &&
+                   last >= d &&
+                   tok_hist_[static_cast<uint32_t>(p) - d] == tok_hist_[last - d]) {
+                ++d;
+            }
+            if (d > best_depth) { best_depth = d; best_pos = p; }
+        }
+
+        if (best_pos >= 0) {
+            // Frequency-counted continuation: among all occurrences of this 2-token
+            // context, which next token follows most often? Bucketed by observed
+            // count, small and fixed-size, so no allocation on the hot path.
+            int32_t  cand_tok[8];
+            uint32_t cand_cnt[8];
+            uint32_t n_cand = 0;
+            for (int32_t p = suf_head_[b]; p >= 0;
+                 p = suf_prev_[static_cast<uint32_t>(p)]) {
+                const uint32_t np = static_cast<uint32_t>(p) + 1u;
+                if (np >= tok_hist_len_) continue;
+                const int32_t nxt = tok_hist_[np];
+                uint32_t k = 0;
+                for (; k < n_cand; ++k) {
+                    if (cand_tok[k] == nxt) { ++cand_cnt[k]; break; }
+                }
+                if (k == n_cand && n_cand < 8u) {
+                    cand_tok[n_cand] = nxt;
+                    cand_cnt[n_cand] = 1u;
+                    ++n_cand;
+                }
+            }
+            uint32_t best_c = 0, best_ci = 0;
+            for (uint32_t i = 0; i < n_cand; ++i) {
+                if (cand_cnt[i] > best_c) { best_c = cand_cnt[i]; best_ci = i; }
             }
 
-            uint32_t want = per_n_cap[n];
-            if (want > max_k) want = max_k;
+            // Adaptive depth: scale with the strength of the match and with what was
+            // accepted last step. A 2-token match (the minimum) drafts 1.
+            uint32_t want = (best_depth >= 4u) ? 4u : ((best_depth >= 3u) ? 2u : 1u);
+            const uint32_t throttle = (spec_ngram_last_accepted_ == 0)
+                                          ? 1u
+                                          : (spec_ngram_last_accepted_ + 1u);
             if (want > throttle) want = throttle;
-            if (want == 0) continue;
+            if (want > max_k) want = max_k;
 
-            for (int32_t pos = static_cast<int32_t>(tok_hist_len_) - static_cast<int32_t>(n) - 1;
-                 pos >= 0; --pos) {
-                bool match = true;
-                for (uint32_t j = 0; j < n; ++j) {
-                    if (tok_hist_[pos + static_cast<int32_t>(j)] != suffix[j]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (!match) continue;
-                uint32_t drafted = 0;
-                uint32_t src     = static_cast<uint32_t>(pos) + n;
-                while (drafted < want && src < tok_hist_len_) {
-                    out_draft[drafted++] = tok_hist_[src++];
-                }
-                if (drafted > 0) return drafted;
+            uint32_t drafted = 0;
+            if (n_cand > 0) {
+                out_draft[drafted++] = cand_tok[best_ci];
+            } else {
+                out_draft[drafted++] = tok_hist_[static_cast<uint32_t>(best_pos) + 1u];
             }
+            // Continue by copying the span that followed the longest match.
+            uint32_t src = static_cast<uint32_t>(best_pos) + 2u;
+            while (drafted < want && src < tok_hist_len_) {
+                out_draft[drafted++] = tok_hist_[src++];
+            }
+            if (drafted > 0) return drafted;
         }
     }
 
