@@ -119,6 +119,7 @@ jobs:
           BIN=./build/bin/moksha
           BENCH=./build/bin/moksha-bench
           fails=0
+          probed=0
           report=""
 
           note() {
@@ -134,6 +135,7 @@ jobs:
             echo "=== ${label} ==="
             timeout 900 "$@" >"$out" 2>&1
             local rc=$?
+            probed=$((probed+1))
             echo "[probe] ${label} -> rc=${rc}"
             if [[ $rc -ne 0 ]]; then
               fails=$((fails+1))
@@ -146,6 +148,14 @@ jobs:
             rm -f "$out"
             return 0
           }
+
+          n_models=$(ls m/*.gguf 2>/dev/null | wc -l)
+          echo "[probe] checkpoints present: ${n_models}"
+          if [[ ${n_models} -eq 0 ]]; then
+            echo "::error title=F1 probe produced NO DATA::No checkpoints were downloaded, so zero commands ran. This is a probe failure, not a pass. The previous version of this job reported success in this situation (57 s total runtime gave it away)."
+            echo "## F1 probe: NO DATA -- downloads failed, nothing was tested" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
           shopt -s nullglob
           for M in m/*.gguf; do
@@ -170,6 +180,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "[probe] total failing commands: ${fails}"
+          if [[ ${probed} -eq 0 ]]; then
+            echo "::error title=F1 probe produced NO DATA::probe() ran zero times despite ${n_models} checkpoint(s)."
+            exit 1
+          fi
+          echo "[probe] commands executed: ${probed}"
           exit 0
 
   linux-x86-64-avx-vnni-cmake:
@@ -186,7 +201,17 @@ jobs:
 
       - name: Execute CTest Gate Matrix & Verify Zero EVEX Drift
         run: |
-          ctest --test-dir build-cmake --output-on-failure
+          # --output-on-failure is useless when the raw job log is unreadable, so
+          # also emit one annotation naming each failing test.
+          ctest --test-dir build-cmake --output-on-failure || {
+            rc=$?
+            for t in build-cmake/Testing/Temporary/LastTest.log; do
+              [[ -f "$t" ]] || continue
+              fails="$(awk '/The following tests FAILED/{f=1;next} f&&/^[[:space:]]*[0-9]+ - /{gsub(/^[[:space:]]+/,"");printf "%s ",$0}' "$t")"
+              echo "::error title=CTest failures::${fails:-see log} (ctest rc=${rc})"
+            done
+            exit $rc
+          }
           ZMM_CNT=$(objdump -d build-cmake/libmoksha_lib.a build-cmake/bin/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd' || true)
           test "${ZMM_CNT}" -eq 0
 
