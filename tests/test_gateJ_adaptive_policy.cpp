@@ -555,10 +555,34 @@ int main() {
 
         uint64_t cold_base = 0, miss_base = 0, cold_rank = 0, miss_rank = 0;
         uint64_t cold_adm = 0, miss_adm = 0, cold_pins = 0, miss_pins = 0;
+        moksha_stats_t st_adm{};
         uint64_t cold_lr = 0, miss_lr = 0;
         CHECK(measure(0, 0, 0.20f, &cold_base, &miss_base), "baseline wide run failed");
         CHECK(measure(0x2u, 0, 0.20f, &cold_rank, &miss_rank), "activation-ranked run failed");
-        CHECK(measure(0x4u, 0, 0.20f, &cold_adm, &miss_adm), "admission-only run failed");
+        {
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+            cfg.expert_slot_fraction = 0.20f;
+            cfg.n_logical_experts    = 6;
+            cfg.expert_policy_mask   = 0x4u;
+            moksha_context_t* ctx    = nullptr;
+            CHECK(moksha_open(wide.c_str(), &cfg, &ctx) == MOKSHA_OK, "admission-only open failed");
+            std::vector<float> lg(w.n_vocab);
+            (void)moksha_prefill(ctx, wide_prompt.data(), 48, lg.data());
+            moksha_sample_params_t sp;
+            moksha_default_sample_params(&sp);
+            sp.temperature = 0.0f;
+            int32_t cur    = moksha_sample(ctx, lg.data(), &sp, nullptr, 0);
+            for (int step = 0; step < 40; ++step) {
+                (void)moksha_decode_step(ctx, cur, lg.data());
+                cur = moksha_sample(ctx, lg.data(), &sp, nullptr, 0);
+            }
+            moksha_get_stats(ctx, &st_adm);
+            cold_adm = st_adm.cold_bytes_read;
+            miss_adm = st_adm.physical_slot_misses;
+            moksha_close(ctx);
+        }
         CHECK(measure(0x3u, 0, 0.20f, &cold_lr, &miss_lr), "lease+rank run failed");
         CHECK(measure(0x3u, 2, 0.20f, &cold_pins, &miss_pins), "lease+rank+pins run failed");
         CHECK(miss_base > 0 && cold_base > 0, "wide run produced no slot pressure");
@@ -605,6 +629,30 @@ int main() {
         // kept, so a large host still cannot hide behind the slot allowance.
         const uint64_t kSlotBytes       = cold_base / (miss_base ? miss_base : 1u);
         const uint64_t kAdmissionSlack  = 2u * kSlotBytes;
+        // ...and the veto counter itself is the honest instrument, because a bypass
+        // streams the expert transiently instead of evicting a hotter resident: it adds
+        // AT MOST one slot read per veto, and zero evictions. Bounding the delta by
+        // (vetoes + 1) does not depend on the router output at all, so unlike the
+        // percentage bound above it cannot flake when one expert flips between NEON and
+        // AVX2 -- that is the only thing that made this gate fail on ARM64 while the
+        // same commit passed on x86-64.
+        //
+        // What this bound does NOT claim is that it detects a churn loop: it does not.
+        // Measured here, vetoes cost 0 bytes (3 vetoes on x86-64), and an injected
+        // "bypass on every other hit" variant made cold traffic go DOWN by 1769472 B,
+        // because bypassing avoids an eviction entirely. The veto is cheap by
+        // construction; the per-veto bound just stops it from being unboundedly cheap
+        // to get wrong.
+        const uint64_t bypasses =
+            static_cast<uint64_t>(st_adm.policy_admission_bypass);
+        std::printf("  [J7b] admission vetoes=%llu, cold delta=%lld B, miss delta=%lld, "
+                    "one slot=%llu B\n",
+                    static_cast<unsigned long long>(bypasses),
+                    (long long)cold_adm - (long long)cold_base,
+                    (long long)miss_adm - (long long)miss_base,
+                    (unsigned long long)kSlotBytes);
+        CHECK(cold_adm <= cold_base + (bypasses + 1u) * kSlotBytes,
+              "admission veto re-read more than one slot per veto (eviction churn)");
         CHECK(cold_adm <= cold_base + kAdmissionSlack && cold_adm <= cold_base + cold_base / 100u,
               "admission veto raised cold traffic beyond one arch-dependent slot re-read "
               "(bypass must never churn)");

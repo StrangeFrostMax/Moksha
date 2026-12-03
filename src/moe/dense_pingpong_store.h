@@ -23,6 +23,13 @@ namespace moksha {
 class DensePingPongStore {
 public:
     static constexpr uint32_t kMaxLayers = 256;
+    // Prefetch ring depth. 2 = classic ping-pong (one layer ahead). Deeper rings issue
+    // more concurrent DMA so the device queue never runs dry between layers, which is
+    // what turns per-layer stalls into a stream. Measured: see docs/DENSE_SIDECAR_RESEARCH.md.
+    static constexpr uint32_t kMaxSlots = 6;
+    static constexpr uint32_t default_slot_count() noexcept { return 2u; }
+    static uint32_t slot_count_from_env() noexcept;  // MOKSHA_PREFETCH_SLOTS, clamped [2, kMaxSlots]
+    uint32_t slot_count() const noexcept { return n_slots_; }  // ring depth actually allocated
 
     struct Plan {
         bool     active                = false;
@@ -32,7 +39,7 @@ public:
         size_t   total_dense_ffn_bytes = 0;
         size_t   pinned_ffn_bytes      = 0;
         size_t   streamed_ffn_bytes    = 0;
-        size_t   slot_stride_bytes     = 0; // Per Ping-Pong slot (x2 total in arena)
+        size_t   slot_stride_bytes     = 0; // Per Ping-Pong slot (n_slots total in arena)
         bool     is_dense_ffn[kMaxLayers]{};
         bool     is_pinned[kMaxLayers]{};
     };
@@ -149,7 +156,8 @@ private:
     const GgufReader*  gguf_           = nullptr;
     pal::FileHandle    bp_file_{};
     pal::AsyncIoQueue* io_q_           = nullptr;
-    PingPongSlot       slots_[2]{};
+    PingPongSlot       slots_[kMaxSlots]{};
+    uint32_t           n_slots_        = 2;
 
     bool               is_dense_[kMaxLayers]{};
     bool               is_pinned_[kMaxLayers]{};
