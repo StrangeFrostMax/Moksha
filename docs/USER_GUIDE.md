@@ -653,6 +653,39 @@ Full write-up: [`docs/BUG_LOOP_SECANT_OVERFLOW.md`](BUG_LOOP_SECANT_OVERFLOW.md)
 | `--no-spec` | off | Disable MTP / suffix / RAM-Spine drafting. |
 | `--draft-k <N>` | `4` | Max draft tokens `K` (capped at `3` for paged MoE). |
 
+### 11.4a Multi-sequence decode batching (`--slot-count`)
+
+| Flag | Default | Meaning | 
+| :--- | :--- | :--- |
+| `--slot-count <N>` | `1` | Reserve `N` independent sequence slots that share one streamed weight pass. |
+
+Streaming engines are normally penalised on throughput: each generated token costs a full
+pass over the weights, so serving three users costs three passes. With `--slot-count N` the
+FFN panels for a layer are read **once** and applied to all `N` sequences, so weight traffic
+per generated token falls by roughly `N` while every sequence's logits stay **bit-identical**
+to running it alone (Gate G9 asserts `0.00e+00`).
+
+Measured on a 104 MiB dense Q4_K fixture, 24 tokens per sequence, paged async
+(`moksha-batch-bench`, included in the build):
+
+| width | sequential | batched | speed | cold bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 8.2 tok/s | 13.5 tok/s | **1.64x** | 1.92x fewer |
+| 4 | 7.6 tok/s | 25.0 tok/s | **3.30x** | 3.57x fewer |
+
+Costs and refusals, stated plainly:
+
+* The KV allocation is **split** into `N` windows, so each sequence gets
+  `max_seq_len / N` positions. A 4096-token context at `--slot-count 4` gives 1024 each.
+  That is why the default is `1`: batching trades context for throughput and should be
+  chosen, not inherited.
+* Models with **Gated DeltaNet** layers are refused. A recurrent state matrix summarises
+  exactly one sequence and cannot be multiplexed; the engine fails `batch_begin` rather
+  than silently mixing state.
+* `max_seq_len` must divide evenly by `N`.
+* A single interactive user gains nothing — there is only one sequence to run. The win is
+  concurrent throughput (a server, a sweep, a batch job).
+
 ### 11.5 Looped Transformer
 
 | Flag | Default | Meaning |

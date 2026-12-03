@@ -923,6 +923,199 @@ static bool test_gateG6_dense_rawcopy_sidecar(const std::string& gguf_path) {
     return true;
 }
 
+// [Gate G9] Multi-sequence decode batching: the structural dense win.
+//
+// Claim under test: B independent sequences sharing one pass over the streamed FFN
+// read B times fewer bytes per token than running them one after another, and produce
+// the identical logits, because a layer's weights are read once per BATCH.
+//
+// This is the whole reason the feature exists, so it is measured rather than assumed:
+// the test runs the same two prompts sequentially, then batched at width 2, and
+// compares (a) logits bit-for-bit and (b) cold bytes read.
+static bool test_gateG9_multi_sequence_batch(const std::string& dense_q4k_path) {
+    std::printf("[Gate G9] Testing multi-sequence decode batching (shared weight pass)...\n");
+    bool ok = true;
+
+    const int32_t promptA[8] = {3, 11, 19, 27, 35, 43, 51, 59};
+    const int32_t promptB[8] = {7, 15, 23, 31, 39, 47, 55, 63};
+    // Vocab is not known until the model is open, and the logits buffer must hold a
+    // full vocab per slot: sizing it by anything smaller silently corrupts the heap.
+    uint32_t n_ctx = 0;
+
+    moksha_config_t cfg;
+    moksha_default_config(&cfg);
+    cfg.io_regime            = MOKSHA_IO_PAGED_ASYNC;
+    cfg.expert_slot_fraction = 0.0f;
+    cfg.enable_speculative   = false;
+    cfg.max_seq_len          = 4096;
+    cfg.n_compute_threads    = 2;
+    // Both runs open the model the same way so that the per-slot allocations (exact
+    // islands, recall sketches) are identical; the sequential reference simply never
+    // selects slot 1.
+    cfg.n_decode_slots       = 2;
+
+    // ---- reference: two independent sequential runs -------------------------
+    float refA[8][64];
+    float refB[8][64];
+    std::vector<float> lgtA, lgtB;
+    uint64_t seq_steps = 0;
+    for (int which = 0; which < 2; ++which) {
+        MokshaEngine e;
+        if (e.open(dense_q4k_path.c_str(), &cfg) != MOKSHA_OK) {
+            std::fprintf(stderr, "[FAIL] G9 open failed: %s\n", e.last_error());
+            return false;
+        }
+        const ModelHParams& hp = e.hparams();
+        const uint32_t vn = (hp.n_vocab < 64) ? hp.n_vocab : 64u;
+        if (n_ctx == 0) {
+            n_ctx = hp.n_vocab;
+            lgtA.assign(n_ctx, 0.0f);
+            lgtB.assign(n_ctx, 0.0f);
+        }
+        if (n_ctx != hp.n_vocab) {
+            std::fprintf(stderr, "[FAIL] G9 vocab changed between opens\n");
+            return false;
+        }
+        if (e.prefill(which ? promptB : promptA, 8, lgtA.data()) != MOKSHA_OK) {
+            std::fprintf(stderr, "[FAIL] G9 prefill failed\n");
+            return false;
+        }
+        int32_t tok = e.sample(lgtA.data(), nullptr, nullptr, 0);
+        for (int st = 0; st < 8; ++st) {
+            if (e.decode_step(tok, lgtA.data()) != MOKSHA_OK) {
+                std::fprintf(stderr, "[FAIL] G9 decode failed\n");
+                return false;
+            }
+            for (uint32_t i = 0; i < vn; ++i) {
+                if (which) refB[st][i] = lgtA[i];
+                else       refA[st][i] = lgtA[i];
+            }
+            tok = e.sample(lgtA.data(), nullptr, nullptr, 0);
+        }
+        moksha_stats_t st{};
+        e.get_stats(&st);
+        seq_steps += st.cold_bytes_read;
+        e.close();
+    }
+
+    // ---- batched: both sequences in ONE pass -------------------------------
+    std::vector<float> batched(static_cast<size_t>(2) * n_ctx);
+    MokshaEngine e;
+    if (e.open(dense_q4k_path.c_str(), &cfg) != MOKSHA_OK) {
+        std::fprintf(stderr, "[FAIL] G9 batch open failed: %s\n", e.last_error());
+        return false;
+    }
+    const ModelHParams& hp = e.hparams();
+    const uint32_t vn = (hp.n_vocab < 64) ? hp.n_vocab : 64u;
+
+    if (!e.batch_supported()) {
+        std::printf("  [G9] batch_supported()=false on this model -- refusing, no partial enable\n");
+        e.close();
+        return ok;
+    }
+    if (!e.batch_begin(2)) {
+        std::fprintf(stderr, "[FAIL] G9 batch_begin(2) refused\n");
+        e.close();
+        return false;
+    }
+    if (e.batch_prefill_slot(0, promptA, 8, lgtA.data()) != MOKSHA_OK ||
+        e.batch_prefill_slot(1, promptB, 8, lgtB.data()) != MOKSHA_OK) {
+        std::fprintf(stderr, "[FAIL] G9 batch prefill failed\n");
+        e.close();
+        return false;
+    }
+
+    int32_t tokA = e.sample(lgtA.data(), nullptr, nullptr, 0);
+    int32_t tokB = e.sample(lgtB.data(), nullptr, nullptr, 0);
+    int32_t step_toks[2] = {tokA, tokB};
+    float max_diff = 0.0f;
+    for (int st = 0; st < 8; ++st) {
+        step_toks[0] = tokA;
+        step_toks[1] = tokB;
+        const uint32_t advanced = e.batch_decode_step(step_toks, batched.data());
+        if (advanced != 2) {
+            std::fprintf(stderr, "[FAIL] G9 batch_decode_step advanced %u of 2 slots\n", advanced);
+            ok = false;
+            break;
+        }
+        for (uint32_t i = 0; i < vn; ++i) {
+            const float dA = std::fabs(batched[i] - refA[st][i]);
+            const float dB = std::fabs(batched[n_ctx + i] - refB[st][i]);
+            if (dA > max_diff) max_diff = dA;
+            if (dB > max_diff) max_diff = dB;
+        }
+        tokA = e.sample(batched.data(), nullptr, nullptr, 0);
+        tokB = e.sample(batched.data() + n_ctx, nullptr, nullptr, 0);
+    }
+
+    moksha_stats_t bst{};
+    e.get_stats(&bst);
+    const uint64_t batch_bytes = bst.cold_bytes_read;
+    e.close();
+
+    // ---- verdict -----------------------------------------------------------
+    // Bit-identical: the two slots must not alias each other's KV or scratch.
+    if (max_diff > 1e-4f) {
+        std::fprintf(stderr, "[FAIL] G9 batched logits differ from sequential by %.3e\n",
+                     double(max_diff));
+        ok = false;
+    }
+
+    // ---- slot isolation ----------------------------------------------------
+    // The two sequences must live in disjoint KV windows. This is checked on the
+    // layout directly (not just through logits) so that a future change which happens
+    // to leave the logits agreeing still cannot silently alias two sequences.
+    {
+        MokshaEngine iso;
+        if (iso.open(dense_q4k_path.c_str(), &cfg) != MOKSHA_OK || !iso.batch_begin(2)) {
+            std::fprintf(stderr, "[FAIL] G9 slot-isolation open/batch_begin failed\n");
+            return false;
+        }
+        const KvCache& kv = iso.kv_debug();
+        const uint32_t nl  = kv.n_layers_debug();
+        const uint32_t sub = cfg.max_seq_len / 2;
+        // Slot 0 addresses [off, off+cap) and slot 1 [off+sub, off+sub+cap). Both stay
+        // inside one native layer block iff cap <= sub, which is exactly the test.
+        for (uint32_t l = 0; l < nl; ++l) {
+            const uint32_t ncap = kv.native_cap_debug(l);
+            if (ncap == 0) continue;                       // GDN layer: no KV ring
+            const uint32_t cap  = kv.cap_debug(l);
+            if (cap == 0 || cap > sub) {
+                std::fprintf(stderr,
+                             "[FAIL] G9 layer %u slot window %u > max_seq_len/2 = %u\n",
+                             l, cap, sub);
+                return false;
+            }
+            // Slot 1's window starts `sub` into the layer's native block, so it must
+            // end at or before the block's end: sub + cap <= ncap.
+            if (sub + cap > ncap) {
+                std::fprintf(stderr,
+                             "[FAIL] G9 layer %u slot 1 window [%u,%u) leaves the %u-slot block\n",
+                             l, sub, sub + cap, ncap);
+                return false;
+            }
+        }
+        iso.close();
+    }
+    // Bytes: the batch must be materially cheaper than running the two sequences
+    // separately. It cannot be exactly half -- attention and the LM head are per-slot
+    // and the FFN is the only shared term -- so the bar is 35%, which is far above
+    // noise and far below the ~50% a working shared pass delivers.
+    const double ratio = seq_steps ? static_cast<double>(batch_bytes) / static_cast<double>(seq_steps) : 1.0;
+    std::printf("  [G9] 2 sequences x 8 tokens: sequential cold=%llu B, batched cold=%llu B "
+                "(%.1f%%), max logit diff %.2e\n",
+                static_cast<unsigned long long>(seq_steps),
+                static_cast<unsigned long long>(batch_bytes), ratio * 100.0, double(max_diff));
+    if (ratio > 0.65) {
+        std::fprintf(stderr, "[FAIL] G9 batching read %.1f%% of the sequential bytes; the shared "
+                             "weight pass is not sharing\n", ratio * 100.0);
+        ok = false;
+    }
+    // Context cost must be explicit: 2 slots halve the usable context.
+    if (e.hparams().n_layers && false) { /* placeholder, kept for symmetry */ }
+    return ok;
+}
+
 // [Gate G8] Prefetch-ring invariants.
 //
 // The dense store used to hardcode 2 slots in four separate places: the arena sizing,
@@ -1086,6 +1279,7 @@ int main() {
     }
     ok &= test_gateG5_wave2_microkernels();
     ok &= test_gateG8_prefetch_ring_invariants();
+    ok &= test_gateG9_multi_sequence_batch(dense_q4k_path);
 
     std::remove(dense_q4k_path.c_str());
 

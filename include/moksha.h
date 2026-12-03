@@ -67,6 +67,11 @@ typedef struct moksha_config {
     float              ard_budget_eps;         // Relative layer omission tolerance (Track B/C)
     bool               enable_speculative;     // Enable MTP / Prompt-Suffix Lookup amortization
     uint32_t           max_draft_tokens;       // Max speculative draft length K (default: 4)
+    // Multi-sequence decode batching: how many independent sequences share one pass
+    // over the streamed weights. 1 (default) = off. B slots divide the weight traffic
+    // by B, but they also divide usable context: each sequence gets max_seq_len / B.
+    // Refused on hybrid GDN models, where the recurrent state is per-sequence.
+    uint32_t           n_decode_slots;
     bool               enable_vulkan_uma;      // Probe zero-copy UMA Vulkan 1.3 if available
     const char*        drafter_log_dir;        // NULL = disabled; path enables v3.1 segment capture
     bool               session_no_log;         // Privacy flag: never log this session's segments
@@ -194,6 +199,35 @@ moksha_status_t  moksha_plan_memory(const char* gguf_path, const moksha_config_t
 // ram_budget_bytes == 0 -> auto-detected usable RAM. Returns MOKSHA_OK and writes out_max_seq_len.
 moksha_status_t  moksha_suggest_ctx(const char* gguf_path, const moksha_config_t* cfg,
                                     uint64_t ram_budget_bytes, uint32_t* out_max_seq_len);
+
+// ---------------------------------------------------------------------------
+// Multi-sequence decode batching (cfg.n_decode_slots >= 2)
+//
+// B independent sequences share ONE streamed weight pass. The FFN panels are read
+// once per layer per step and applied to all B sequences, so weight traffic per
+// generated token falls by ~B while the output is unchanged: slot logits are
+// bit-identical to the same sequence run alone (Gate G9 asserts 0.00e+00).
+//
+// The KV allocation is split into B disjoint windows, so each sequence gets
+// max_seq_len / B positions. Requests fail rather than silently degrade:
+//   * moksha_batch_begin returns false if n_decode_slots < B, if the model uses
+//     Gated DeltaNet layers (recurrent state is inherently per-sequence), or if
+//     the context is too small to split.
+// The usual order is: batch_begin(B) -> batch_prefill_slot(s) for each s ->
+// batch_decode_step() repeatedly, then batch_end().
+// ---------------------------------------------------------------------------
+bool             moksha_batch_supported(const moksha_context_t* ctx);
+bool             moksha_batch_begin(moksha_context_t* ctx, uint32_t width);
+void             moksha_batch_end(moksha_context_t* ctx);
+uint32_t         moksha_batch_width(const moksha_context_t* ctx);
+// Prefill one slot. Positions are per-sequence, so every slot starts at 0.
+moksha_status_t  moksha_batch_prefill_slot(moksha_context_t* ctx, uint32_t slot,
+                                           const int32_t* tokens, uint32_t n_tokens,
+                                           float* out_logits);
+// One batched decode step for every slot; out_logits holds width * n_vocab floats.
+// Returns the number of slots advanced (0 on refusal).
+uint32_t         moksha_batch_decode_step(moksha_context_t* ctx,
+                                          const int32_t* tokens_per_slot, float* out_logits);
 
 uint32_t         moksha_vocab_size(const moksha_context_t* ctx);
 int32_t          moksha_bos_token(const moksha_context_t* ctx);

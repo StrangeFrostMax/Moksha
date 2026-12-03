@@ -140,8 +140,10 @@ void KvFetchIndex::record_key_sketch(uint32_t layer, uint32_t kv_head, uint32_t 
     if (!sketches_ || layer >= n_layers_ || kv_head >= n_kv_heads_) return;
     const uint32_t cap = layer_caps_[layer];
     if (cap == 0) return;
+    // `pos` is a per-sequence position and `cap` is that slot's window, so a sequence
+    // never indexes outside the directory no matter how many slots share the model.
     const uint32_t rpos = pos % cap;
-    const size_t base   = (layer_offsets_[layer] + static_cast<size_t>(rpos)) * n_kv_heads_ + kv_head;
+    const size_t   base = (layer_offsets_[layer] + static_cast<size_t>(rpos)) * n_kv_heads_ + kv_head;
     sketches_[base]     = pack_sign_sketch64(k_rot, head_dim);
 }
 

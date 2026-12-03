@@ -139,7 +139,8 @@ uint32_t compute_layer_kv_cap(const ModelHParams& hp, uint32_t l, uint32_t max_s
 } // namespace
 
 size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_len,
-                                     moksha_kv_mode_t mode) noexcept {
+                                     moksha_kv_mode_t mode,
+                                     uint32_t exact_seq_slots) noexcept {
     const uint32_t eff_seq   = max_seq_len ? max_seq_len : 4096u;
     const uint32_t kd        = hp.head_dim;
     const uint32_t vd        = hp.eff_v_head_dim();
@@ -161,7 +162,11 @@ size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_le
 
     size_t bytes = pos_slots * hp.n_kv_heads * (kb + vb + sizeof(uint64_t));
     if ((km != MOKSHA_KV_FP16 || vm != MOKSHA_KV_FP16) && n_attn > 0) {
-        bytes += static_cast<size_t>(n_attn) * kExactSlotsPerLayer * hp.n_kv_heads *
+        // Islands are per-sequence-slot: the planner must reserve one set per batched
+        // sequence or open() overruns the arena it sized.
+        const uint32_t nseq = (exact_seq_slots < 1) ? 1u
+                              : (exact_seq_slots > kMaxSeqSlots ? kMaxSeqSlots : exact_seq_slots);
+        bytes += static_cast<size_t>(nseq) * n_attn * kExactSlotsPerLayer * hp.n_kv_heads *
                  (static_cast<size_t>(kd) + vd) * sizeof(uint16_t);
     }
     if (n_gdn > 0) {
@@ -187,7 +192,7 @@ size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_le
 }
 
 bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_t mode,
-                   StaticArena& arena, uint32_t sparse_top_m) noexcept {
+                   StaticArena& arena, uint32_t sparse_top_m, uint32_t exact_seq_slots) noexcept {
     hp_           = hp;
     max_seq_len_  = max_seq_len ? max_seq_len : 4096u;
     set_sparse_top_m(sparse_top_m);
@@ -207,15 +212,22 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     n_gdn_layers_ = 0;
 
     layer_caps_        = arena.alloc_array<uint32_t>(n_kv_layers_);
+    // Immutable copy: select_slot() re-derives the per-slot caps from this, so the
+    // native layer stride survives any number of re-prefixings.
+    layer_caps_native_ = arena.alloc_array<uint32_t>(n_kv_layers_);
     layer_pos_offsets_ = arena.alloc_array<size_t>(n_kv_layers_);
     attn_layer_slot_   = arena.alloc_array<int32_t>(n_kv_layers_);
     gdn_layer_slot_    = arena.alloc_array<int32_t>(n_kv_layers_);
-    if (!layer_caps_ || !layer_pos_offsets_ || !attn_layer_slot_ || !gdn_layer_slot_) return false;
+    if (!layer_caps_ || !layer_caps_native_ || !layer_pos_offsets_ || !attn_layer_slot_ ||
+        !gdn_layer_slot_) {
+        return false;
+    }
 
     size_t pos_cur = 0;
     for (uint32_t l = 0; l < n_kv_layers_; ++l) {
         const uint32_t cap     = compute_layer_kv_cap(hp, l, max_seq_len_);
         layer_caps_[l]         = cap;
+        layer_caps_native_[l]  = cap;
         layer_pos_offsets_[l]  = pos_cur;
         pos_cur               += cap;
         attn_layer_slot_[l]    = (cap > 0) ? static_cast<int32_t>(n_attn_layers_++) : -1;
@@ -235,9 +247,13 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
         kv_bytes_total_ += k_pool_bytes + v_pool_bytes;
     }
 
+    exact_seq_slots_ = (exact_seq_slots < 1) ? 1u
+                       : (exact_seq_slots > kMaxSeqSlots ? kMaxSeqSlots : exact_seq_slots);
     if (use_exact_islands_ && n_attn_layers_ > 0) {
-        const size_t ek_elems = static_cast<size_t>(n_attn_layers_) * kExactSlotsPerLayer * hp.n_kv_heads * kd;
-        const size_t ev_elems = static_cast<size_t>(n_attn_layers_) * kExactSlotsPerLayer * hp.n_kv_heads * vd;
+        const size_t ek_elems = static_cast<size_t>(exact_seq_slots_) * n_attn_layers_ *
+                                kExactSlotsPerLayer * hp.n_kv_heads * kd;
+        const size_t ev_elems = static_cast<size_t>(exact_seq_slots_) * n_attn_layers_ *
+                                kExactSlotsPerLayer * hp.n_kv_heads * vd;
         exact_k_fp16_ = arena.alloc_array<uint16_t>(ek_elems);
         exact_v_fp16_ = arena.alloc_array<uint16_t>(ev_elems);
         if (!exact_k_fp16_ || !exact_v_fp16_) return false;
@@ -284,6 +300,10 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
 
 void KvCache::reset() noexcept {
     cur_pos_ = 0;
+    for (uint32_t i = 0; i < kMaxSeqSlots; ++i) slot_pos_[i] = 0;
+    n_slots_         = 1;
+    slot_            = 0;
+    slot_window_end_ = 0;
     fetch_idx_.reset();
     if (gdn_state_ && gdn_tot_floats_ > 0) {
         std::memset(gdn_state_, 0, gdn_tot_floats_ * sizeof(float));
@@ -318,6 +338,8 @@ void KvCache::store_kv(uint32_t layer, uint32_t seq_pos, const float* k_heads,
     const uint32_t cap = layer_caps_[layer];
     if (cap == 0) return;
 
+    // Position inside the slot window: cap has been clamped to the slot size, so the
+    // ring must index from the slot base, not from the absolute sequence position.
     const uint32_t ring_pos = seq_pos % cap;
     const uint32_t kd       = hp_.head_dim;
     const uint32_t vd       = hp_.eff_v_head_dim();
@@ -330,13 +352,17 @@ void KvCache::store_kv(uint32_t layer, uint32_t seq_pos, const float* k_heads,
         const uint64_t seed = make_kv_head_seed(layer, kh);
 
         // Populate exact FP16 Protected Attention Sinks [0..3] & 32-slot rollback-safe Local Ring!
+        // Both are addressed by the position INSIDE this sequence's window: with
+        // multiplexing, seq_pos carries a slot base and the sink slot of the second
+        // sequence would otherwise land at island index 4 instead of 0.
         if (use_exact_islands_ && aslot >= 0) {
-            const uint32_t ai = static_cast<uint32_t>(aslot);
-            if (seq_pos < kExactSinkSlots) {
-                encode_rotated_kv(MOKSHA_KV_FP16, k_src, kd, exact_k_ptr(ai, seq_pos, kh), false);
-                encode_rotated_kv(MOKSHA_KV_FP16, v_src, vd, exact_v_ptr(ai, seq_pos, kh), false);
+            const uint32_t ai  = static_cast<uint32_t>(aslot);
+            const uint32_t rel = seq_pos;
+            if (rel < kExactSinkSlots) {
+                encode_rotated_kv(MOKSHA_KV_FP16, k_src, kd, exact_k_ptr(ai, rel, kh), false);
+                encode_rotated_kv(MOKSHA_KV_FP16, v_src, vd, exact_v_ptr(ai, rel, kh), false);
             }
-            const uint32_t lslot = kExactSinkSlots + (seq_pos & (kExactLocalRing - 1u));
+            const uint32_t lslot = kExactSinkSlots + (rel & (kExactLocalRing - 1u));
             encode_rotated_kv(MOKSHA_KV_FP16, k_src, kd, exact_k_ptr(ai, lslot, kh), false);
             encode_rotated_kv(MOKSHA_KV_FP16, v_src, vd, exact_v_ptr(ai, lslot, kh), false);
         }
@@ -418,6 +444,14 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
                                  : self->hp_.swa_window;
         // Looped-Transformer reuse of physical layers is keyed on the projected block index,
         // which never exceeds hp_.n_layers: the SWA window lookup above stays in range.
+        //
+        // The SWA window and the ring capacity are both PER-SEQUENCE quantities, so this
+        // range must be computed in the slot-relative frame. Computing it from the
+        // absolute seq_pos made the second batched sequence believe it had already
+        // consumed a whole slot's worth of history, which silently evicted its own
+        // prompt: slot 1's prefill stopped matching the single-sequence result.
+        // SWA window and ring capacity are both per-sequence, and seq_pos is already a
+        // per-sequence position, so this needs no slot arithmetic.
         uint32_t start_t = (win > 0 && c->seq_pos >= win) ? (c->seq_pos + 1 - win) : 0u;
         if (c->seq_pos >= cap && start_t < c->seq_pos + 1 - cap) {
             start_t = c->seq_pos + 1 - cap;
@@ -437,10 +471,19 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
                 const uint32_t eslot = (t < kExactSinkSlots)
                                            ? t
                                            : (kExactSinkSlots + (t & (kExactLocalRing - 1u)));
-                const void* k_ptr = self->exact_k_ptr(ai, eslot, kh);
-                v_ptr             = self->exact_v_ptr(ai, eslot, kh);
+                // Derive WHOSE sequence this position is from seq_pos itself. Reading
+                // the currently-selected slot_ here made slot 1's prefill overwrite the
+                // islands slot 0 had just decoded against.
+                const uint32_t sq = self->pos_slot_of(c->seq_pos);
+                const void* k_ptr = self->exact_k_ptr_seq(sq, ai, eslot, kh);
+                v_ptr             = self->exact_v_ptr_seq(sq, ai, eslot, kh);
                 score             = dot_rotated_q_key(MOKSHA_KV_FP16, q_src, nullptr, k_ptr, kd) * inv_sq;
             } else {
+                // `t` is already absolute, and cap has been clamped to the slot size, so
+                // t % cap reduces to (t - slot_base) % sub -- exactly the relative ring
+                // index. Using c->seq_pos here instead would read the SAME cell for every
+                // attended position, which is a silent, plausible-looking disaster
+                // (caught by Gate D TASK-05: KVFetch cosine fell 1.0000 -> 0.9943).
                 const uint32_t rpos  = t % cap;
                 const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
                 v_ptr                = self->val_slot_ptr(c->layer, rpos, kh);
@@ -478,6 +521,9 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
                 turbo_rotate(q_src, q_sketch_vec, kd, seed);
                 q_for_sketch = q_sketch_vec;
             }
+            // The sketch directory is indexed in the per-sequence frame (see
+            // store_kv), so the recall query must run in that frame as well, and the
+            // returned positions must be lifted back to absolute before attending.
             uint32_t sparse_pos[KvFetchIndex::kMaxRecallM];
             const uint32_t n_sel = self->fetch_idx_.select_sparse_positions(
                 c->layer, kh, start_t, c->seq_pos, q_for_sketch, kd,
