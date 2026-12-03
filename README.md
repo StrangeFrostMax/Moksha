@@ -113,7 +113,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
      Measured: `off`/`exact`/`cert` produce identical greedy text; `gate`/`ucb` do not, and the
      route digest changes with them. On dense models ARD omits **zero** panels and cold I/O is
      unchanged, so ARD is **not** a low-RAM or I/O-reduction mechanism. See
-     `docs/TEST_PLAN_AND_STATUS.md` §1.F6.
+     `docs/TEST_PLAN_AND_STATUS.md`, [`docs/LARGE_MODEL_FEASIBILITY.md`](docs/LARGE_MODEL_FEASIBILITY.md)` §1.F6.
 9. **Zero-I/O `RAM-Spine` Self-Speculative Drafter, Batched Verify & Drafter Refresh v3.1 (`src/vm/`):**
    - **4-Tier Drafter Hierarchy:** (1a) `NextN` full decoder block -> (1b) shared `MTP` head -> (2) zero-weight Prompt/Context Suffix N-Gram lookup -> (3) **`RAM-Spine` Zero-I/O Self-Speculative Drafter (`INV-2`: strictly `0 B` cold storage read during drafting)** combining resident Attention, pinned Anchor FFNs, online **Rank-4 Cosine-Weighted Secant Surrogates `(U_l, V_l)`** on streamed Dense layers, `try_peek_resident_expert` + frozen `LogicalCache` on paged MoE layers, and a **Lazy 64-Row `Q8_0` `LM_head` Cluster Shortlist** (`n_vocab >= 4096`).
    - **Single-Pass Batched $(K+1)$ Verification:** Unpacks each active MoE expert and each streamed Dense FFN layer **at most once** across all verify tokens (`parallel_gemm_gate_up` + `parallel_gemm` + `output_lm_head` GEMM) with Leviathan et al. lossless rejection sampling.
