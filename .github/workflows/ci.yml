@@ -81,6 +81,10 @@ jobs:
     name: F1 Probe (per-command diagnostics, temporary)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Post-merge canary only. It downloads ~570 MB of real checkpoints, which is
+    # not worth spending on every PR push. Runs on main so a regression shows up
+    # after merge rather than never.
+    if: github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
 

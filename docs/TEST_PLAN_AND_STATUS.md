@@ -1,7 +1,8 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `4fa5882` (PRs #21, #22 merged), CI 5/5, `make check` 13/13,
-`make check-asan` 13/13, real-model matrix 21/21.
+**Last verified:** `main` @ `14f8f99` (PR #23 merged), CI 5/5, `make check` 13/13,
+`make check-asan` 13/13, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+(12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
 reproduce or verify every claim on your own machine.** It deliberately separates three things that
@@ -20,37 +21,62 @@ Nothing in this file is a performance claim. See §7 for why.
 
 ## 1. Open failures
 
-### F1 — CRITICAL / UNRESOLVED: SIGSEGV on a downloaded checkpoint
+**Currently open: F5** (sidecar payload checksum). **F1 is closed as "does not reproduce"** with
+its root cause explicitly unknown — read §1.F1 before treating the engine as proven safe on that
+path. F2, F3, F4 are fixed and gated.
+
+### F1 — DOES NOT REPRODUCE (was: SIGSEGV on a downloaded checkpoint)
 
 | | |
 | :--- | :--- |
-| **Status** | **Open. Not fixed. Not worked around.** |
-| **Severity** | Critical — hard crash, cause unknown |
-| **Where** | CI only (GitHub Actions `ubuntu-24.04`) |
-| **Reproduced** | 3 out of 3 attempts |
-| **Exit code** | 139 (SIGSEGV). Not 137, so not an OOM kill. |
+| **Original status** | Open, 3/3 reproductions in CI, exit 139 |
+| **Current status** | **Does not reproduce.** Re-executed against the real files on a CI runner: 12/12 commands clean. |
+| **Root cause** | **Never identified.** |
+| **Watch** | `f1-probe` job in `ci.yml`, post-merge canary on `main` |
 
-**What happened.** A CI job downloaded `SmolLM2-135M-Instruct-Q4_K_M.gguf` and
-`qwen2.5-0.5b-instruct-q4_k_m.gguf` from Hugging Face, then died inside
-`scripts/run_real_gguf_gates.sh`.
+**What originally happened.** A CI job downloaded `SmolLM2-135M-Instruct-Q4_K_M.gguf` and
+`qwen2.5-0.5b-instruct-q4_k_m.gguf`, then died inside `scripts/run_real_gguf_gates.sh` with
+**exit 139 (SIGSEGV)** on three consecutive attempts. `--plan` succeeded on the same files, so
+parsing was fine and the crash was in the decode harness.
 
-**What is established:**
+**Why it was hard to diagnose.** Raw job logs are served from
+`productionresultssa*.blob.core.windows.net`, unreachable from the development environment.
+Check-run **annotations** come from `api.github.com` and are readable — that asymmetry was the
+whole problem, and exploiting it was the whole solution.
 
-- `moksha --plan` **succeeds** on every downloaded checkpoint, so GGUF parsing is fine.
-- The crash is in the harness decode step (`--regime resident` /
-  `--regime paged --slot-frac 0.50` greedy decode).
-- **Not reproducible locally.** Twelve real checkpoints, including a routed-expert MoE, run those
-  exact invocations cleanly. `build-asan/bin/moksha` on the same commands reports **zero**
-  sanitizer findings.
+**Blind reproduction, all negative.** None of these reproduced it:
 
-**Why it is still open.** The failing command could not be isolated: GitHub serves raw job logs
-from `productionresultssa*.blob.core.windows.net`, which is unreachable from this environment.
-Per-command and per-model annotation instrumentation was added specifically to surface it and did
-not resolve it. The job was **removed** rather than left permanently red — a check that always
-fails trains people to ignore CI.
+| Dimension emulated | Result |
+| :--- | :--- |
+| Vocab 49,152 / 151,936 (largest fixture had been 4,200) | pass |
+| Layer depth 24 / 30 (no fixture exceeded 8) | pass |
+| **Exact real geometry**: d_model 576/896, n_ff 1536/4864 → 161 MB / 621 MB files, 724 MiB arena | pass |
+| Truncated downloads | rejected cleanly, even by `--plan` (exit 1) |
+| `--threads` 4…128; `--io-threads` 0/1/2/4/8/16 | pass |
+| `--slot-frac` 0.0 / 0.01 / 0.05 / 0.50 / 1.0 | pass |
+| `--ram-mb` → 128; `ulimit -v` → 300 MB | clean `Out of memory`, exit 1 — no crash |
+| 120 randomized flag combinations × 4 models (`scripts/f1_sweep.sh`) | 0 failures |
 
-**How to help.** Run §6.5 on a machine with outbound internet. That reproduces the exact commands
-with full logs.
+**Resolution attempt that worked.** The `f1-probe` job runs each command of the original crashing
+sequence individually and reports through annotations. On a fresh `ubuntu-24.04` runner it
+downloaded the genuine files and reported:
+
+```
+[notice] 12 commands across 2 real checkpoint(s)
+         [qwen.gguf=491400032B  smol.gguf=105454432B] -- failures: 0
+```
+
+The byte sizes are the proof: those are the real published checkpoints, not skipped downloads.
+
+**Honest verdict.** F1 **does not reproduce now**, but the cause was **never found**. The most
+likely explanations are (a) something environmental to that earlier runner image, later changed,
+or (b) a race whose timing that runner happened to hit. **Neither is proven.** Treat this as
+"unreproducible, under watch", not "fixed".
+
+> **Methodological note worth keeping.** The first version of the probe reported success in 57 s
+> without testing anything — the model glob was empty and the loop body never ran. It now counts
+> checkpoints and commands and exits 1 if either is zero. A probe that passes when it tested
+> nothing is the exact failure mode this document exists to prevent.
 
 ### F2 — Fixed: raw-copy dense sidecar silently produced garbage
 
@@ -430,6 +456,9 @@ if it ever starts refusing, F5 has been fixed.
 
 ### 6.5 Reproduce F1 specifically (needs internet)
 
+*Status: this recipe was run end-to-end on a CI runner and **did not reproduce** — see §1.F1. It
+stays here as the regression recipe, and `scripts/f1_sweep.sh` stays as the randomized search.*
+
 ```bash
 mkdir -p models-real
 curl -fL -o models-real/SmolLM2.gguf \
@@ -473,10 +502,9 @@ A backtrace from either checkpoint closes F1. Please attach it to an issue.
 
 | Priority | Item | Why |
 | ---: | :--- | :--- |
-| 1 | **F1** — get a backtrace | Only open crash; could be a real engine bug |
-| 2 | **D1–D5** — doc defects | Cheap, and they currently mislead readers |
-| 3 | **F5** — sidecar payload checksum | Silent corruption today, same shape as F2 |
-| 4 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
-| 5 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
-| 6 | **U8** — macOS CI job | Largest untested platform surface |
-| 7 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |
+| 1 | **D1–D5** — doc defects | Cheap, and they currently mislead readers |
+| 2 | **F5** — sidecar payload checksum | Silent corruption today, same shape as F2 |
+| 3 | **N6** — trace-export flag | Makes the digest claim genuinely verifiable by a third party |
+| 4 | **U6/U7** — ternary + TQ real checkpoints | `PTQ1_0` support is asserted but unproven end-to-end |
+| 5 | **U8** — macOS CI job | Largest untested platform surface |
+| 6 | **U1–U5** — Vulkan | Blocked on hardware; cannot be shortcut |
