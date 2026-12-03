@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define CHECK(cond, msg)                                                                           \
@@ -45,8 +46,11 @@
 
 namespace {
 
-const char* g_twin_path  = "/tmp/moksha_gateN_twins.gguf";
-const char* g_plain_path = "/tmp/moksha_gateN_plain.gguf";
+// Portable temp location (TEMP/TMP on Windows). A hardcoded /tmp path is what made the
+// first CI run of this gate fail on the Windows MSVC leg: the directory does not exist
+// there, so the fixture write failed before a single assertion ran.
+std::string g_twin_path;
+std::string g_plain_path;
 
 // Small but genuinely redundant: 4 layers x 8 experts, pairs byte-identical.
 void make_fixture(const char* path, bool twins) {
@@ -151,8 +155,10 @@ bool bit_equal(const float* a, const float* b, uint32_t n, float* max_diff) {
 int main() {
     std::printf("Gate N: resident expert substitution\n");
 
-    make_fixture(g_twin_path, /*twins=*/true);
-    make_fixture(g_plain_path, /*twins=*/false);
+    g_twin_path  = moksha::test::temp_file_path("moksha_gateN_twins.gguf");
+    g_plain_path = moksha::test::temp_file_path("moksha_gateN_plain.gguf");
+    make_fixture(g_twin_path.c_str(), /*twins=*/true);
+    make_fixture(g_plain_path.c_str(), /*twins=*/false);
 
     RunResult off{}, on{}, floor_run{}, gate0{}, plain{};
     bool oom = false;
@@ -167,7 +173,7 @@ int main() {
     }
 
     // ---- N2 basis: twin model, substitution off ------------------------------
-    CHECK(run_model(g_twin_path, 0.0f, 1.0f, 24, &off, &oom), "N1 baseline run failed");
+    CHECK(run_model(g_twin_path.c_str(), 0.0f, 1.0f, 24, &off, &oom), "N1 baseline run failed");
     CHECK(!oom, "N1 fixture must fit a 24 MiB arena");
     CHECK(off.sub_hits == 0 && off.sub_checked == 0, "N0/N1 disabled policy must not scan");
     CHECK(off.misses > 0, "N3 basis needs a streaming run that actually misses");
@@ -175,7 +181,7 @@ int main() {
                 (unsigned long long)off.misses, (unsigned long long)off.hits_count);
 
     // ---- N2: substituted run must be BIT-IDENTICAL ---------------------------
-    CHECK(run_model(g_twin_path, 0.99f, 1.0f, 24, &on, &oom), "N2 substituted run failed");
+    CHECK(run_model(g_twin_path.c_str(), 0.99f, 1.0f, 24, &on, &oom), "N2 substituted run failed");
     CHECK(on.sub_hits > 0, "N2 needs substitution to have actually fired");
     float max_diff = 0.0f;
     bit_equal(off.logits, on.logits, off.n_vocab, &max_diff);
@@ -193,12 +199,12 @@ int main() {
                 100.0 * (1.0 - double(on.misses) / double(off.misses)));
 
     // ---- N4/N5: both gates are live -----------------------------------------
-    CHECK(run_model(g_twin_path, 0.99f, 0.0f, 24, &gate0, &oom), "N4 gate-zero run failed");
+    CHECK(run_model(g_twin_path.c_str(), 0.99f, 0.0f, 24, &gate0, &oom), "N4 gate-zero run failed");
     CHECK(gate0.sub_hits == 0, "N4 importance gate set to 0 must forbid every substitution");
     CHECK(gate0.sub_checked == 0, "N4 a closed importance gate must not even scan");
     std::printf("  [N4] importance gate 0.0 -> 0 substitutions, 0 scans (gate is live)\n");
 
-    CHECK(run_model(g_twin_path, 1.001f, 1.0f, 24, &floor_run, &oom), "N5 floor run failed");
+    CHECK(run_model(g_twin_path.c_str(), 1.001f, 1.0f, 24, &floor_run, &oom), "N5 floor run failed");
     CHECK(floor_run.sub_hits == 0, "N5 an impossible similarity floor must forbid substitution");
     CHECK(floor_run.sub_checked > 0, "N5 scans must still run when only the floor blocks");
     CHECK(floor_run.sub_rejects > 0, "N5 the floor must be what rejected them");
@@ -207,7 +213,7 @@ int main() {
                 (unsigned long long)floor_run.sub_rejects);
 
     // ---- N6: no redundancy, no substitution ---------------------------------
-    CHECK(run_model(g_plain_path, 0.50f, 1.0f, 24, &plain, &oom), "N6 plain run failed");
+    CHECK(run_model(g_plain_path.c_str(), 0.50f, 1.0f, 24, &plain, &oom), "N6 plain run failed");
     CHECK(plain.sub_hits == 0,
           "N6 random-weight experts must not substitute: no redundancy exists to exploit");
     CHECK(plain.sub_checked > 0 && plain.sub_rejects > 0,
@@ -223,8 +229,8 @@ int main() {
         // and be wrong. Compare the substitution counters across two run lengths instead:
         // a leak shows up as a run whose late acquisitions stop missing entirely.
         RunResult short_run{}, long_run{};
-        CHECK(run_model(g_twin_path, 0.99f, 1.0f, 16, &short_run, &oom), "N7 short run failed");
-        CHECK(run_model(g_twin_path, 0.99f, 1.0f, 64, &long_run, &oom), "N7 long run failed");
+        CHECK(run_model(g_twin_path.c_str(), 0.99f, 1.0f, 16, &short_run, &oom), "N7 short run failed");
+        CHECK(run_model(g_twin_path.c_str(), 0.99f, 1.0f, 64, &long_run, &oom), "N7 long run failed");
         // A leaked lease is not "slow", it is *silently unbounded*: every slot ends up
         // pinned with lease_count > 0, alloc_victim_slot() finds nothing evictable, and
         // the run degrades into a drain-everything stall. Detect the actual symptom --
@@ -246,7 +252,7 @@ int main() {
     // ---- N8: disabled means deterministic -----------------------------------
     {
         RunResult again{};
-        CHECK(run_model(g_twin_path, 0.0f, 1.0f, 24, &again, &oom), "N8 rerun failed");
+        CHECK(run_model(g_twin_path.c_str(), 0.0f, 1.0f, 24, &again, &oom), "N8 rerun failed");
         CHECK(bit_equal(off.logits, again.logits, off.n_vocab, &max_diff),
               "N8 two disabled runs must agree bit for bit");
         // Deliberately NOT asserting `again.misses == off.misses`. Physical miss counts are
