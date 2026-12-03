@@ -164,9 +164,15 @@ bool ExpertIndex::attach_sidecar(const char* sidecar_path, bool try_direct_io,
 
     BitplaneFileHeader hdr{};
     if (!pal::file_pread_sync(&sidecar_fh_, &hdr, sizeof(hdr), 0, false) ||
-        std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != 2 ||
+        std::memcmp(hdr.magic, "MOKSHABP", 8) != 0 || hdr.version != kBpVersion ||
         hdr.model_hash != expected_model_hash || hdr.quant_hash != expected_quant_hash ||
         hdr.n_layers != n_layers_ || hdr.n_experts != n_experts_ || hdr.slot_bytes == 0) {
+        close_sidecar();
+        return false;
+    }
+
+    // Header metadata is not a commitment over contents: verify the payload too.
+    if (!verify_sidecar_payload_sha256(sidecar_fh_, hdr, nullptr)) {
         close_sidecar();
         return false;
     }

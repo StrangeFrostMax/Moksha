@@ -17,9 +17,17 @@ static constexpr uint32_t kBpFlagTwoPlane = 1u; // bit 0: 2-plane MSB+LSB split 
 static constexpr uint32_t kBpFlagDenseFfn = 2u; // bit 1: Dense FFN sidecar (1 coalesced FFN record/layer)
 
 #pragma pack(push, 1)
+// Version history:
+//   2 - per-entry mixed-quant, Q4_0 + Q4_K two-plane support (MoE + Dense)
+//   3 - adds payload_sha256: file v2 verified only the *header*, so corrupting
+//       the data region was silently accepted and decoded into garbage (F5).
+//       v2 sidecars are rejected rather than trusted; they carry no commitment
+//       over their contents so there is nothing to validate them against.
+static constexpr uint32_t kBpVersion = 3u;
+
 struct BitplaneFileHeader {
     char     magic[8];        // "MOKSHABP"
-    uint32_t version;         // 2 (per-entry mixed-quant & Q4_0 + Q4_K 2-plane support; MoE + Dense)
+    uint32_t version;         // kBpVersion (3)
     uint32_t flags;           // kBpFlagTwoPlane | kBpFlagDenseFfn
     uint64_t model_hash;
     uint64_t quant_hash;
@@ -28,7 +36,23 @@ struct BitplaneFileHeader {
     uint64_t slot_bytes;      // Max 4096B-aligned full entry byte footprint across all entries
     uint64_t plane0_bytes;    // Max 4096B-aligned Plane 0 byte footprint across all entries
     uint64_t data_offset;     // 4096B-aligned start of records
+    uint64_t payload_bytes;   // Bytes covered by payload_sha256 (file size - data_offset)
+    uint8_t  payload_sha256[32]; // SHA-256 over file[data_offset .. data_offset + payload_bytes)
 };
+static_assert(sizeof(BitplaneFileHeader) == 104, "sidecar header layout is on-disk ABI");
+
+// Streaming checksum of a sidecar's payload region.
+//
+// Verifying at attach time costs one sequential read of the data region. That is
+// affordable precisely because the sidecar's whole purpose is to make memory
+// residency a choice rather than a requirement: a 1 GiB sidecar streams at
+// page-cache speed and the check is one pass, while NOT checking means a
+// half-written or corrupted file decodes silently into wrong numbers.
+//
+// out_actual receives the digest that was computed, so callers can log what they
+// saw next to what was expected.
+bool verify_sidecar_payload_sha256(pal::FileHandle& fh, const BitplaneFileHeader& hdr,
+                                   uint8_t out_actual[32]) noexcept;
 
 struct BitplaneEntryDesc {
     uint64_t abs_offset;      // 4096B-aligned file offset of expert record

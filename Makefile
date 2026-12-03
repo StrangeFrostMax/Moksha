@@ -90,7 +90,8 @@ CORE_DEPS := $(CORE_OBJS:.o=.d)
 TOOLS := \
 	$(BIN_DIR)/moksha \
 	$(BIN_DIR)/moksha-bench \
-	$(BIN_DIR)/moksha-pack
+	$(BIN_DIR)/moksha-pack \
+	$(BIN_DIR)/moksha-genmodel
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
 ifeq ($(UNAME_S),Linux)
@@ -137,6 +138,9 @@ $(BIN_DIR)/moksha: tools/moksha_cli.cpp $(LIB_MOKSHA)
 $(BIN_DIR)/moksha-bench: tools/moksha_bench.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+$(BIN_DIR)/moksha-genmodel: tools/moksha_genmodel.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)

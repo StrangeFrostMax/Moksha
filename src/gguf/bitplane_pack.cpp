@@ -1,4 +1,5 @@
 #include "src/gguf/bitplane_pack.h"
+#include "src/core/route_digest.h"
 #include <cstdio>
 #include <cstring>
 
@@ -354,7 +355,7 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
 
     BitplaneFileHeader hdr{};
     std::memcpy(hdr.magic, "MOKSHABP", 8);
-    hdr.version      = 2;
+    hdr.version      = kBpVersion;
     hdr.flags        = (any_two_plane ? kBpFlagTwoPlane : 0u) | (is_dense ? kBpFlagDenseFfn : 0u);
     hdr.model_hash   = gguf.model_hash();
     hdr.quant_hash   = gguf.quant_hash();
@@ -366,6 +367,19 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
 
     const auto write_exact = [](const void* buf, size_t elem_sz, size_t cnt, FILE* f) noexcept -> bool {
         return cnt == 0 || std::fwrite(buf, elem_sz, cnt, f) == cnt;
+    };
+
+    // The payload digest has to be computed while the payload is written, so it
+    // cannot go into the header until the very end. Header + descriptors reserve
+    // their exact space up front and get patched afterwards; everything written
+    // past data_off is fed through the hasher by write_payload().
+    RouteDigest payload_hash;
+    uint64_t    payload_written = 0;
+    const auto  write_payload   = [&](const void* buf, size_t len) noexcept -> bool {
+        if (len == 0) return true;
+        payload_hash.update(buf, len);
+        payload_written += len;
+        return write_exact(buf, 1, len, fp);
     };
 
     if (!write_exact(&hdr, sizeof(hdr), 1, fp)) {
@@ -391,6 +405,8 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
 
     const size_t cur_pos = sizeof(hdr) + n_entries * sizeof(BitplaneEntryDesc);
     if (io_ok && data_off > cur_pos) {
+        // This padding ends AT data_offset, so it sits before the payload region
+        // and must not be hashed: the digest covers file[data_offset .. EOF).
         std::memset(slot_buf, 0, data_off - cur_pos);
         io_ok = write_exact(slot_buf, 1, data_off - cur_pos, fp);
     }
@@ -446,7 +462,7 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
             }
             pack_slice(tu->type, raw_buf + d.gate_bytes, d.up_bytes, entry_split, &p0_cur, &p1_cur);
             pack_slice(td->type, raw_buf + d.gate_bytes + d.up_bytes, d.down_bytes, entry_split, &p0_cur, &p1_cur);
-            io_ok = write_exact(slot_buf, 1, d.slot_bytes, fp);
+            io_ok = write_payload(slot_buf, d.slot_bytes);
             continue;
         }
 
@@ -507,13 +523,24 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
             pack_slice(tu->type, raw_buf + d.gate_bytes, d.up_bytes, entry_split, &p0_cur, &p1_cur);
             pack_slice(td->type, raw_buf + d.gate_bytes + d.up_bytes, d.down_bytes, entry_split, &p0_cur, &p1_cur);
 
-            io_ok = write_exact(slot_buf, 1, d.slot_bytes, fp);
+            io_ok = write_payload(slot_buf, d.slot_bytes);
         }
     }
 
     pal::vm_free(scratch, scratch_bytes);
     pal::vm_free(descs, descs_alloc_bytes);
     if (io_ok && std::fflush(fp) != 0) io_ok = false;
+
+    // Patch the payload commitment into the header now that it is known.
+    if (io_ok) {
+        hdr.payload_bytes = payload_written;
+        payload_hash.final(hdr.payload_sha256);
+        if (std::fseek(fp, 0, SEEK_SET) != 0 ||
+            !write_exact(&hdr, sizeof(hdr), 1, fp)) {
+            io_ok = false;
+        }
+    }
+
     if (std::fclose(fp) != 0) io_ok = false;
     if (!io_ok) {
         std::remove(out_bp_path);
@@ -521,6 +548,67 @@ bool build_bitplane_sidecar(const char* gguf_path, const char* out_bp_path, bool
     }
     if (out_any_two_plane) *out_any_two_plane = any_two_plane;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Payload verification (F5)
+//
+// v2 verified the header only: magic, version, the two model hashes and the layer
+// /expert counts. Every one of those lives in the first 64 bytes, so a file whose
+// data region was corrupted, half-written, or overwritten with garbage passed
+// every check and decoded silently into wrong numbers with exit code 0. Header
+// tampering and truncation were caught; payload corruption was not.
+//
+// The digest is a commitment over file[data_offset .. data_offset+payload_bytes).
+// data_offset is itself header-protected, and truncation can only shrink the
+// payload, so the triple (data_offset, payload_bytes, sha256) cannot be moved
+// without detection.
+//
+// Honest scope, same as RouteDigest: this detects corruption and accident. It is
+// not a MAC -- anyone who can rewrite the file can recompute the digest. Defending
+// against a deliberate forger needs a key, which this format does not carry.
+// ---------------------------------------------------------------------------
+bool verify_sidecar_payload_sha256(pal::FileHandle& fh, const BitplaneFileHeader& hdr,
+                                   uint8_t out_actual[32]) noexcept {
+    if (out_actual) std::memset(out_actual, 0, RouteDigest::kDigestBytes);
+
+    // Structural sanity first, so a corrupt data_offset/payload_bytes cannot turn
+    // verification into an out-of-bounds read.
+    if (hdr.data_offset == 0 || hdr.data_offset >= fh.file_size) return false;
+    if (hdr.payload_bytes != fh.file_size - hdr.data_offset) return false;
+    if (hdr.payload_bytes == 0) return false;
+
+    constexpr size_t kChunk = 1u << 20;
+    uint8_t* buf = static_cast<uint8_t*>(pal::vm_alloc(align_up(kChunk, kSectorSize)));
+    if (!buf) return false;
+
+    RouteDigest hash;
+    uint64_t    off = hdr.data_offset;
+    uint64_t    left = hdr.payload_bytes;
+    bool        ok  = true;
+
+    while (left > 0) {
+        const size_t want = static_cast<size_t>(left < kChunk ? left : kChunk);
+        if (!pal::file_pread_sync(&fh, buf, want, off, false)) { ok = false; break; }
+        hash.update(buf, want);
+        off  += want;
+        left -= want;
+    }
+
+    pal::vm_free(buf, align_up(kChunk, kSectorSize));
+    if (!ok) return false;
+
+    uint8_t digest[RouteDigest::kDigestBytes];
+    hash.final(digest);
+    if (out_actual) std::memcpy(out_actual, digest, RouteDigest::kDigestBytes);
+
+    // Constant-time-ish compare. Timing is not a real threat here (there is no
+    // secret), but an early-exit compare on a hash is a bad habit to leave in.
+    uint8_t diff = 0;
+    for (size_t i = 0; i < RouteDigest::kDigestBytes; ++i) {
+        diff |= static_cast<uint8_t>(digest[i] ^ hdr.payload_sha256[i]);
+    }
+    return diff == 0;
 }
 
 } // namespace moksha
