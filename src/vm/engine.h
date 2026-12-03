@@ -258,6 +258,12 @@ private:
 
     int32_t*          tok_hist_     = nullptr;
     uint32_t          tok_hist_len_ = 0;
+    // Adaptive speculation (arXiv:2411.04975): how many draft tokens the last
+    // verification actually accepted, per drafter. Drafting a fixed K regardless of
+    // match quality is what makes prompt-lookup decoding slower than no speculation
+    // on diverse text: a 1-token match is weak evidence and usually drafts 4 tokens
+    // that all get rejected, and each rejection costs a full batched verify pass.
+    uint32_t          spec_ngram_last_accepted_ = 0;
     uint32_t          tok_hist_cap_ = 0;
     uint32_t          nextn_kv_pos_ = 0;
 

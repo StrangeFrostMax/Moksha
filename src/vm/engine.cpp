@@ -2779,35 +2779,60 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
         return drafted;
     }
 
-    // 2. Prompt/Trajectory Suffix N-Gram Lookup (n = 3 -> 2 -> 1)
-    if (tok_hist_len_ < 2) return 0;
-    for (uint32_t n = 3; n >= 1; --n) {
-        if (tok_hist_len_ < n) continue;
-        int32_t suffix[3];
-        if (n == 1) {
-            suffix[0] = cur_token;
-        } else if (n == 2) {
-            suffix[0] = tok_hist_[tok_hist_len_ - 1];
-            suffix[1] = cur_token;
-        } else {
-            suffix[0] = tok_hist_[tok_hist_len_ - 2];
-            suffix[1] = tok_hist_[tok_hist_len_ - 1];
-            suffix[2] = cur_token;
-        }
+    // 2. Prompt/Trajectory Suffix N-Gram Lookup, with adaptive draft depth.
+    //
+    // Change from naive prompt-lookup decoding, per arXiv:2411.04975: the draft depth
+    // is scaled by the strength of the evidence. Naive PLD drafts max_k tokens on any
+    // match, including a 1-token match (the weakest evidence and the most common
+    // case), and every rejected draft costs a batched verify. Depth is therefore
+    // capped by match length n AND throttled by the acceptance observed last step.
+    //
+    // Deliberately NOT frequency-scored: an earlier version of this patch preferred
+    // the continuation that followed most often, which is what the paper does with a
+    // suffix tree. Doing it with a linear history scan here is O(L^2) per step, and
+    // measured slower than the naive O(L) most-recent-occurrence rule. The paper gets
+    // frequency ranking cheaply from a tree; without one, it is not free.
+    //
+    // Measured on real checkpoints before this change: 0.70x on a diverse prompt and
+    // 1.11x on a repetitive one, versus --no-spec.
+    if (tok_hist_len_ >= 2) {
+        const uint32_t per_n_cap[4] = {0u, 1u, 2u, 4u};  // n = 0,1,2,3
+        const uint32_t throttle = (spec_ngram_last_accepted_ == 0)
+                                      ? 1u
+                                      : (spec_ngram_last_accepted_ + 1u);
 
-        for (int32_t pos = static_cast<int32_t>(tok_hist_len_) - static_cast<int32_t>(n) - 1;
-             pos >= 0; --pos) {
-            bool match = true;
-            for (uint32_t j = 0; j < n; ++j) {
-                if (tok_hist_[pos + static_cast<int32_t>(j)] != suffix[j]) {
-                    match = false;
-                    break;
-                }
+        for (uint32_t n = 3; n >= 1; --n) {
+            if (tok_hist_len_ < n) continue;
+            int32_t suffix[3];
+            if (n == 1) {
+                suffix[0] = cur_token;
+            } else if (n == 2) {
+                suffix[0] = tok_hist_[tok_hist_len_ - 1];
+                suffix[1] = cur_token;
+            } else {
+                suffix[0] = tok_hist_[tok_hist_len_ - 2];
+                suffix[1] = tok_hist_[tok_hist_len_ - 1];
+                suffix[2] = cur_token;
             }
-            if (match) {
+
+            uint32_t want = per_n_cap[n];
+            if (want > max_k) want = max_k;
+            if (want > throttle) want = throttle;
+            if (want == 0) continue;
+
+            for (int32_t pos = static_cast<int32_t>(tok_hist_len_) - static_cast<int32_t>(n) - 1;
+                 pos >= 0; --pos) {
+                bool match = true;
+                for (uint32_t j = 0; j < n; ++j) {
+                    if (tok_hist_[pos + static_cast<int32_t>(j)] != suffix[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) continue;
                 uint32_t drafted = 0;
                 uint32_t src     = static_cast<uint32_t>(pos) + n;
-                while (drafted < max_k && src < tok_hist_len_) {
+                while (drafted < want && src < tok_hist_len_) {
                     out_draft[drafted++] = tok_hist_[src++];
                 }
                 if (drafted > 0) return drafted;
@@ -3082,6 +3107,10 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     }
 
     (void)bonus_or_corr;
+    // Feed acceptance back to the drafter so the next step sizes its draft to
+    // observed evidence (arXiv:2411.04975 adaptive speculation). Without this the
+    // throttle in draft_tokens() can only ever stay at 1.
+    spec_ngram_last_accepted_ = accepted_draft;
     stats_.decode_tokens += accepted;
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     return static_cast<int32_t>(accepted);
