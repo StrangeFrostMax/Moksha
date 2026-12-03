@@ -64,6 +64,11 @@ public:
     uint64_t plane1_upgrades() const noexcept { return plane1_upgrades_; }
 
     bool is_zero_copy_resident() const noexcept { return zero_copy_; }
+public:
+    // True when experts are read from a mapped file and no slot cache exists. Substitution
+    // is meaningless in that regime (there is no miss to substitute for), and building its
+    // signatures would cost a full extra read pass for nothing.
+    bool resident_regime() const noexcept { return zero_copy_; }
     uint32_t total_slots() const noexcept { return n_slots_; }
     uint32_t active_slots() const noexcept { return n_active_slots_; }
     bool uses_kernel_io_ring() const noexcept {

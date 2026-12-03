@@ -137,6 +137,22 @@ construction (13 hits vs 2961 serial). A larger batch both increases the miss co
 original problem — and increases the pool of resident experts available to answer it, so the
 two effects move in opposite directions and only a real checkpoint can settle which wins.
 
+### Regime caveat (why a real checkpoint may show nothing)
+
+On a real checkpoint this feature can only ever fire in the **PAGED_ASYNC** regime. If the
+whole file fits the RAM budget, `auto` resolves to RESIDENT, every expert is mapped, no
+acquisition can miss, and there is nothing to substitute for. Enabling substitution there is
+now refused up front with an explicit message rather than silently building signatures and
+reporting zero hits:
+
+```
+[moksha] expert substitution inactive: model is fully resident (no expert misses exist to
+substitute for). Use --regime paged to measure it.
+```
+
+This also avoids paying a full read pass over every expert's up matrix for signatures no call
+site would consult.
+
 ### What is NOT measured
 
 **No trained MoE checkpoint was available in this environment.** Every number above is from a
