@@ -339,6 +339,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cfg.expert_policy_mask = mask;
+        } else if (!std::strcmp(a, "--expert-substitute") && i + 1 < argc) {
+            // NOT bit-exact: see include/moksha.h. 0 (or omitted) keeps it off.
+            cfg.expert_substitution_floor = static_cast<float>(std::atof(argv[++i]));
+        } else if (!std::strcmp(a, "--expert-substitute-wratio") && i + 1 < argc) {
+            cfg.expert_substitution_max_wratio = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--expert-pins") && i + 1 < argc) {
             cfg.expert_policy_pins = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--vulkan-uma")) {
@@ -645,6 +650,8 @@ int main(int argc, char** argv) {
         "  ARD v0.2 Panels : %llu / %llu superblocks omitted\n"
         "  Expert Policy   : leases reused %llu | heat-ranked victims %llu | "
         "admission bypass %llu | pins %llu\n"
+        "  Substitution    : hits %llu / scanned %llu | rejected %llu  "
+        "(NOT bit-exact when hits > 0)\n"
         "  Route Digest    : %s\n",
         max_seq, double(moksha_kv_bytes(ctx)) / (1024.0 * 1024.0),
         moksha_effective_layers(ctx), cfg.loop_count ? cfg.loop_count : 1u,
@@ -667,6 +674,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(st.policy_balanced_picks),
         static_cast<unsigned long long>(st.policy_admission_bypass),
         static_cast<unsigned long long>(st.policy_pinned_experts),
+        static_cast<unsigned long long>(st.policy_substitution_hits),
+        static_cast<unsigned long long>(st.policy_substitution_checked),
+        static_cast<unsigned long long>(st.policy_substitution_rejects),
         route_hex);
 
     std::free(logits);

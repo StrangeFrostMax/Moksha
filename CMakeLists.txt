@@ -167,6 +167,7 @@ foreach(t
     test_gateK_vulkan_expert_affinity
     test_gateL_server_batching
     test_gateM_batched_moe
+    test_gateN_expert_substitution
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

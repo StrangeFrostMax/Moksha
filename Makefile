@@ -115,7 +115,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateJ_adaptive_policy \
 	$(BIN_DIR)/test_gateK_vulkan_expert_affinity \
 	$(BIN_DIR)/test_gateL_server_batching \
-	$(BIN_DIR)/test_gateM_batched_moe
+	$(BIN_DIR)/test_gateM_batched_moe \
+	$(BIN_DIR)/test_gateN_expert_substitution
 
 .PHONY: all tools tests check check-asan clean
 
@@ -182,6 +183,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateK_vulkan_expert_affinity
 	$(BIN_DIR)/test_gateL_server_batching
 	$(BIN_DIR)/test_gateM_batched_moe
+	$(BIN_DIR)/test_gateN_expert_substitution
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \

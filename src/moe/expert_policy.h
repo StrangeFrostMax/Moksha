@@ -74,6 +74,34 @@ struct ExpertPolicyConfig {
     float    admission_floor   = 0.02f; // normalized mass below which a miss may bypass
     float    hot_quantile      = 0.75f; // fraction of experts considered "hot" per layer
     uint32_t pinned_experts    = 0;     // >0: pin the K hottest experts per layer (never evicted)
+
+    // (E) RESIDENT SUBSTITUTION (BuddyMoE / SMoE)
+    //
+    // The other three rules decide *which slot a miss may take*. This decides
+    // whether the miss should be paid for at all: when a cold expert is missing and a
+    // functionally similar expert is already resident, read nothing and use the
+    // resident one instead.
+    //
+    // Correctness: this is an ALGORITHMIC ACCURACY CHANGE. It substitutes weights, so
+    // logits move. It is therefore off by default, gated on an explicit threshold, and
+    // counted. The engine refuses to combine it with the RESIDENT regime, where there
+    // is no miss to substitute for.
+    //
+    // `similarity_floor` is the minimum cosine similarity between an expert's centered
+    // weight signature and a resident candidate's. 0 disables substitution.
+    bool     enable_substitution = false;
+    float    similarity_floor    = 0.90f; // ~25 degrees; see docs/EXPERT_SUBSTITUTION.md
+    uint32_t substitution_min_hits = 0;   // candidate must have been seen this often
+
+    // IMPORTANCE GATE (the half of SMoE this design was missing on the first pass).
+    //
+    // Substituting a top-weight expert is not a small approximation: its output is
+    // multiplied by a large router weight, so a substituted weight error is amplified.
+    // Substituting an expert that carries 2% of the token's gate mass bounds the damage
+    // by that 2%. So substitution is allowed only for experts whose router weight is at
+    // most `substitution_max_weight_ratio` of the largest weight in the same routing
+    // decision. 0 disables all substitution (same as enable_substitution = false).
+    float    substitution_max_weight_ratio = 0.15f;
 };
 
 struct ExpertPolicyStats {
@@ -83,6 +111,10 @@ struct ExpertPolicyStats {
     uint64_t admission_bypass;    // (D) cold miss streamed transiently, no eviction
     uint64_t admission_admit;     // (D) cold miss admitted, evicting a colder slot
     uint64_t victim_scan_evals;   // (C) slot comparisons spent ordering victims
+    // (E) resident substitution
+    uint64_t substitution_hits;   // cold miss served by a resident similar expert
+    uint64_t substitution_checked;// misses that ran the similarity scan
+    uint64_t substitution_rejects;// misses whose best candidate was below the floor
 };
 
 class ExpertPolicy {
@@ -143,6 +175,44 @@ public:
     void note_balanced_pick() noexcept { stats_.balanced_picks++; }
     void note_victim_scan(uint32_t count) noexcept { stats_.victim_scan_evals += count; }
 
+    // (E) Resident substitution ------------------------------------------------
+    //
+    // Builds a per-layer expert similarity table from weight signatures, once, at
+    // init. An expert's signature is the mean of its gate/up/down rows: the direction
+    // its router-visible function points in. Two experts with near-parallel signatures
+    // compute nearly the same function, which is exactly what makes substituting one
+    // for the other a small error rather than a random one.
+    //
+    // `signatures` is [n_experts * dim] floats per layer, layer-major, already
+    // centroid-subtracted by the caller if a centered cosine is wanted.
+    bool init_similarity(uint32_t sim_dim, StaticArena& arena) noexcept;
+    bool similarity_ready() const noexcept { return sim_ != nullptr; }
+    // Bind layer `layer`'s signature block. Called once per layer at open.
+    void set_layer_signatures(uint32_t layer, const float* sigs) noexcept;
+
+    // (E) Should this cold miss be served by a resident expert instead?
+    // `is_resident(layer, expert_id)` is the caller's slot table, so the policy never
+    // needs to own residency state. Returns the substitute expert id, or
+    // kNoSubstitute when nothing qualifies.
+    static constexpr uint32_t kNoSubstitute = 0xFFFFFFFFu;
+    // `weight` is this expert's router weight and `max_weight` the largest weight in the
+    // same routing decision; together they gate on importance before similarity is even
+    // considered, so an unimportant expert that has no similar resident neighbour costs
+    // only one multiply.
+    uint32_t substitute_for(uint32_t layer, uint32_t expert_id,
+                            float weight, float max_weight,
+                            bool (*is_resident)(void* ctx, uint32_t layer, uint32_t expert),
+                            void* ctx) noexcept;
+
+    void note_substitution(bool accepted) noexcept {
+        if (accepted) stats_.substitution_hits++;
+        else          stats_.substitution_rejects++;
+    }
+    void note_substitution_scan() noexcept { stats_.substitution_checked++; }
+
+    // Diagnostics: similarity of two experts in a layer, in [-1, 1].
+    float similarity(uint32_t layer, uint32_t a, uint32_t b) const noexcept;
+
     // Diagnostics: are these two (layer, expert) pairs ordered consistently?
     float heat_of(uint32_t layer, uint32_t expert_id) const noexcept;
 
@@ -155,6 +225,9 @@ private:
     }
 
     ExpertPolicyState* states_  = nullptr;
+    // (E) per-layer L2-normalized signatures, [n_layers_ * n_experts_ * sim_dim_]
+    float*             sim_        = nullptr;
+    uint32_t           sim_dim_    = 0;
     uint32_t*          pin_thresh_ = nullptr; // [n_layers] heat threshold for pinning
     uint32_t           last_pin_tick_ = 0;
     uint32_t           n_layers_ = 0;

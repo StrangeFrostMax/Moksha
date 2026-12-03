@@ -1,6 +1,8 @@
 #include "src/moe/expert_policy.h"
 #include "src/core/arena.h"
 
+#include <cmath>
+
 namespace moksha {
 
 namespace {
@@ -225,4 +227,101 @@ float ExpertPolicy::heat_of(uint32_t layer, uint32_t expert_id) const noexcept {
     return from_q16(slot(layer, expert_id)->heat);
 }
 
+// ============================================================================
+// (E) Resident substitution
+// ============================================================================
+
+bool ExpertPolicy::init_similarity(uint32_t sim_dim, StaticArena& arena) noexcept {
+    if (!states_ || sim_dim == 0) return false;
+    sim_dim_ = sim_dim;
+    const size_t n = static_cast<size_t>(n_layers_) * n_experts_ * sim_dim_;
+    if (!sim_) {
+        sim_ = arena.alloc_array<float>(n, kCacheLine);
+        if (!sim_) { sim_dim_ = 0; return false; }
+    }
+    for (size_t i = 0; i < n; ++i) sim_[i] = 0.0f;
+    return true;
+}
+
+void ExpertPolicy::set_layer_signatures(uint32_t layer, const float* sigs) noexcept {
+    if (!sim_ || !sigs || layer >= n_layers_ || sim_dim_ == 0) return;
+    float* dst = sim_ + static_cast<size_t>(layer) * n_experts_ * sim_dim_;
+    for (uint32_t e = 0; e < n_experts_; ++e) {
+        float* row = dst + static_cast<size_t>(e) * sim_dim_;
+        const float* src = sigs + static_cast<size_t>(e) * sim_dim_;
+        // Store L2-normalized so the scan below is a plain dot product. A zero
+        // signature (degenerate expert) stays zero and can never match anything.
+        double ss = 0.0;
+        for (uint32_t d = 0; d < sim_dim_; ++d) ss += static_cast<double>(src[d]) * src[d];
+        const float inv = (ss > 1e-30) ? static_cast<float>(1.0 / std::sqrt(ss)) : 0.0f;
+        for (uint32_t d = 0; d < sim_dim_; ++d) row[d] = src[d] * inv;
+    }
+}
+
+float ExpertPolicy::similarity(uint32_t layer, uint32_t a, uint32_t b) const noexcept {
+    if (!sim_ || sim_dim_ == 0 || layer >= n_layers_ || a >= n_experts_ || b >= n_experts_) {
+        return 0.0f;
+    }
+    const float* base = sim_ + static_cast<size_t>(layer) * n_experts_ * sim_dim_;
+    const float* ra = base + static_cast<size_t>(a) * sim_dim_;
+    const float* rb = base + static_cast<size_t>(b) * sim_dim_;
+    double dot = 0.0;
+    for (uint32_t d = 0; d < sim_dim_; ++d) dot += static_cast<double>(ra[d]) * rb[d];
+    return static_cast<float>(dot);
+}
+
+uint32_t ExpertPolicy::substitute_for(uint32_t layer, uint32_t expert_id,
+                                      float weight, float max_weight,
+                                      bool (*is_resident)(void*, uint32_t, uint32_t),
+                                      void* ctx) noexcept {
+    if (!sim_ || !cfg_.enable_substitution || !is_resident) return kNoSubstitute;
+    if (layer >= n_layers_ || expert_id >= n_experts_ || sim_dim_ == 0) return kNoSubstitute;
+
+    // Importance gate first. This is the cheap test and it is the one that bounds the
+    // error: a substituted expert contributes weight * (wrong activation), so the
+    // approximation is only defensible for experts that barely contribute.
+    if (cfg_.substitution_max_weight_ratio <= 0.0f) return kNoSubstitute;
+    if (max_weight <= 0.0f) return kNoSubstitute;
+    if (weight > cfg_.substitution_max_weight_ratio * max_weight) return kNoSubstitute;
+
+    stats_.substitution_checked++;
+
+    const float* base = sim_ + static_cast<size_t>(layer) * n_experts_ * sim_dim_;
+    const float* want = base + static_cast<size_t>(expert_id) * sim_dim_;
+
+    // A degenerate signature has no direction to match against.
+    double self = 0.0;
+    for (uint32_t d = 0; d < sim_dim_; ++d) self += static_cast<double>(want[d]) * want[d];
+    if (self < 1e-12) { stats_.substitution_rejects++; return kNoSubstitute; }
+
+    // Linear scan over the layer's experts. O(n_experts * sim_dim) per *miss*, which
+    // sounds worse than it is: a miss already costs a disk read, and this runs once per
+    // missing expert rather than once per token. It is also the only place in the policy
+    // that is not O(n_experts).
+    float    best_sim = -2.0f;
+    uint32_t best     = kNoSubstitute;
+    for (uint32_t e = 0; e < n_experts_; ++e) {
+        if (e == expert_id) continue;
+        if (!is_resident(ctx, layer, e)) continue;
+        if (cfg_.substitution_min_hits > 0) {
+            const ExpertPolicyState* st = slot(layer, e);
+            if (st->hits < cfg_.substitution_min_hits) continue;
+        }
+        const float* cand = base + static_cast<size_t>(e) * sim_dim_;
+        double dot = 0.0;
+        for (uint32_t d = 0; d < sim_dim_; ++d) dot += static_cast<double>(want[d]) * cand[d];
+        if (static_cast<float>(dot) > best_sim) {
+            best_sim = static_cast<float>(dot);
+            best     = e;
+        }
+    }
+
+    if (best == kNoSubstitute || best_sim < cfg_.similarity_floor) {
+        stats_.substitution_rejects++;
+        return kNoSubstitute;
+    }
+    return best;
+}
+
 } // namespace moksha
+

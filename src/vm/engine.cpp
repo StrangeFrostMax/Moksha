@@ -507,12 +507,44 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         epc.enable_balancing = (cfg_.expert_policy_mask & 2u) != 0;
         epc.enable_admission = (cfg_.expert_policy_mask & 4u) != 0;
         epc.pinned_experts   = cfg_.expert_policy_pins;
-        const bool policy_on = (cfg_.expert_policy_mask & 7u) != 0 || epc.pinned_experts > 0;
+        // (E) Resident substitution configuration. Set BEFORE the store is initialised,
+        // because init() consumes this struct by value.
+        const bool want_substitution = (cfg_.expert_substitution_floor > 0.0f) && hp_.is_moe();
+        if (want_substitution) {
+            epc.enable_substitution           = true;
+            epc.similarity_floor              = cfg_.expert_substitution_floor;
+            epc.substitution_max_weight_ratio = cfg_.expert_substitution_max_wratio;
+            epc.substitution_min_hits         = 0;
+        }
+        const bool policy_on = (cfg_.expert_policy_mask & 7u) != 0 || epc.pinned_experts > 0 ||
+                               want_substitution;
         if (!physical_store_.init(gguf_, hp_, expert_idx_, eff_regime,
                                   cfg_.expert_slot_fraction, io_t, arena_,
                                   cfg_.bitplane_tail_threshold,
                                   policy_on ? &epc : nullptr)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+
+        // ---- (E) build per-layer expert signatures ----
+        //
+        // Substitution compares experts by what they compute, so it needs one vector per
+        // expert summarising its function. The signature is the column-mean of the
+        // expert's up-projection: for input x the expert's hidden pre-activation is
+        // W_up x, and sum_r W_up[r][d] is exactly sum_r <W_up[r], e_d>. Two experts with
+        // parallel signatures therefore have parallel row spaces -- the cheap summary of
+        // "these two emit similar values for similar inputs". It is the mean ACROSS ROWS
+        // on purpose: a mean down each row would only say "do these two have the same
+        // average bias", which is not the question.
+        //
+        // Costs one dequantise pass over every expert's up matrix at open -- the same
+        // bytes the first token would have read anyway. Runs only when requested.
+        if (want_substitution) {
+            if (!build_expert_signatures()) {
+                // Non-fatal by design: a failed signature build must never stop the model
+                // from loading. It only forfeits the optimisation.
+                std::fprintf(stderr,
+                             "[moksha] expert substitution disabled: signature build failed\n");
+            }
         }
 
         // Batch-decode MoE scratch, reserved here because the arena is frozen after
@@ -3796,11 +3828,96 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->bitplane_plane1_upgrades  = physical_store_.plane1_upgrades();
     const ExpertPolicy& ep               = physical_store_.policy();
     out_stats->policy_lease_reuse        = ep.stats().temporally_reused;
+    out_stats->policy_substitution_hits    = ep.stats().substitution_hits;
+    out_stats->policy_substitution_checked = ep.stats().substitution_checked;
+    out_stats->policy_substitution_rejects = ep.stats().substitution_rejects;
     out_stats->policy_balanced_picks     = ep.stats().balanced_picks;
     out_stats->policy_admission_bypass   = ep.stats().admission_bypass;
     out_stats->policy_pinned_experts     = physical_store_.policy_pins();
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
+}
+
+// ============================================================================
+// (E) Resident substitution: expert functional signatures
+// ============================================================================
+//
+// Signature(signature) rationale, stated once so the code below can be short:
+//
+// An expert computes y = W_down . act(W_up . x). The cheap question "would these two
+// experts produce similar output for similar input" is answered by asking whether their
+// up-projection row spaces are aligned. The column-mean of W_up, s[d] = (1/R) * sum_r
+// W_up[r][d], is the projection of the expert onto the mean-row direction: it is the
+// response of each input coordinate to the expert's average detector. Two experts whose
+// s vectors are parallel share that detector, hence share behaviour. Two experts with
+// orthogonal s vectors have no systematic behavioural relationship, which is exactly what
+// we want the filter to reject.
+//
+// This is a first-order, gradient-free summary -- deliberately cheap. It is a *filter*,
+// not a proof: it cannot certify that two experts are interchangeable, only that they
+// are not obviously unrelated. The similarity floor is therefore a policy knob, not a
+// correctness boundary.
+bool MokshaEngine::build_expert_signatures() noexcept {
+    if (!hp_.is_moe()) return false;
+    const uint32_t NL = hp_.n_layers;
+    const uint32_t NE = hp_.n_experts;
+    const uint32_t D  = hp_.d_model;
+    if (NL == 0 || NE == 0 || D == 0) return false;
+
+    ExpertPolicy& pol = const_cast<ExpertPolicy&>(physical_store_.policy());
+    if (!pol.init_similarity(D, arena_)) return false;
+
+    float* row = arena_.alloc_array<float>(D);
+    float* sig = arena_.alloc_array<float>(static_cast<size_t>(NE) * D);
+    if (!row || !sig) return false;
+
+    // Expert slices are read with pread rather than from a mapped base: under PAGED_ASYNC
+    // -- the only regime where substitution can ever fire -- the GGUF is opened without
+    // mmap, so mapped_base is null. Sizing one staging buffer from the largest up-slice in
+    // the model keeps this to a single allocation.
+    size_t stage_bytes = 0;
+    for (uint32_t l = 0; l < NL; ++l) {
+        for (uint32_t e = 0; e < NE; ++e) {
+            const ExpertEntry& ent = expert_idx_.entry(l, e);
+            const ExpertSlice& sl = ent.slices[1].byte_len ? ent.slices[1] : ent.slices[0];
+            if (sl.aligned_len > stage_bytes) stage_bytes = sl.aligned_len;
+        }
+    }
+    if (stage_bytes == 0) return false;
+    uint8_t* stage = static_cast<uint8_t*>(arena_.alloc(stage_bytes, 4096));
+    if (!stage) return false;
+
+    for (uint32_t l = 0; l < NL; ++l) {
+        for (uint32_t e = 0; e < NE; ++e) {
+            float* dst = sig + static_cast<size_t>(e) * D;
+            for (uint32_t d = 0; d < D; ++d) dst[d] = 0.0f;
+
+            const ExpertEntry& ent = expert_idx_.entry(l, e);
+            // Prefer the up projection; fall back to gate when up is absent (ReLU2 MoE
+            // variants can drop the gate slice). Both are d_model -> n_ff maps, so the
+            // signature stays comparable either way.
+            const ExpertSlice& sl = ent.slices[1].byte_len ? ent.slices[1] : ent.slices[0];
+            if (sl.byte_len == 0 || sl.aligned_len == 0 || sl.aligned_len > stage_bytes) continue;
+            const uint32_t rows = sl.rows;
+            const uint32_t cols = (sl.cols < D) ? sl.cols : D;
+            const size_t   stride = ggml_row_bytes(sl.type, sl.cols);
+            if (rows == 0 || stride == 0) continue;
+
+            if (!pal::file_pread_sync(&gguf_.file(), stage, sl.aligned_len, sl.aligned_off, false)) {
+                continue;   // one unreadable expert must not sink the whole build
+            }
+            const uint8_t* p = stage + sl.lead_pad;
+            for (uint32_t r = 0; r < rows; ++r) {
+                kernels_.dequant_row(sl.type, p, row, sl.cols);
+                for (uint32_t d = 0; d < cols; ++d) dst[d] += row[d];
+                p += stride;
+            }
+            const float inv = 1.0f / static_cast<float>(rows);
+            for (uint32_t d = 0; d < cols; ++d) dst[d] *= inv;
+        }
+        pol.set_layer_signatures(l, sig);
+    }
+    return true;
 }
 
 } // namespace moksha
@@ -3846,6 +3963,8 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_mid_weight         = nullptr;
     cfg->expert_policy_pins      = 0;
     cfg->expert_policy_mask      = 0;
+    cfg->expert_substitution_floor      = 0.0f;  // off: substitution changes logits
+    cfg->expert_substitution_max_wratio = 0.15f;
 }
 
 void moksha_default_sample_params(moksha_sample_params_t* sp) {

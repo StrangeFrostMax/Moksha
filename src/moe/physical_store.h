@@ -80,11 +80,16 @@ public:
 
     void prefetch_experts_async(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
+    // `effective_ids`, when non-null, receives the expert id each output pointer
+    // actually refers to. Normally that equals expert_ids[i]; under resident
+    // substitution it can differ, and the executor MUST weight and accumulate with the
+    // substituted id's slot rather than the requested one.
     void acquire_layer_experts(uint32_t layer, const uint32_t* expert_ids, uint32_t count,
                                bool policy_votes, ExpertPtrs* out_ptrs,
                                uint64_t* io_hits, uint64_t* io_misses,
                                uint64_t* io_cold_bytes, double* io_stall_ms,
-                               const float* expert_weights = nullptr) noexcept;
+                               const float* expert_weights = nullptr,
+                               uint32_t* effective_ids = nullptr) noexcept;
 
     void release_layer_leases(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
@@ -119,6 +124,17 @@ private:
     void     upgrade_slot_plane1_sync(uint16_t s, uint64_t* io_cold_bytes, double* io_stall_ms) noexcept;
     void     drain_completed_io(bool wait_at_least_one) noexcept;
     uint16_t alloc_victim_slot(bool for_stage_prefetch) noexcept;
+
+public:
+    // Residency predicate for the substitution policy: true when this (layer, expert)
+    // currently occupies a READY or INFLIGHT slot. Const and side-effect free so the
+    // policy may call it once per candidate during a miss scan.
+    bool is_resident_expert(uint32_t layer, uint32_t expert_id) const noexcept {
+        if (!slot_table_ || layer >= n_layers_ || expert_id >= n_experts_) return false;
+        const uint16_t s = slot_table_[static_cast<size_t>(layer) * n_experts_ + expert_id];
+        return s != kInvalidSlot;
+    }
+private:
     // Smallest activation heat among currently evictable HOT slots (bound = +inf
     // when nothing is evictable). Drives the admission comparison.
     uint32_t min_evictable_heat() const noexcept;

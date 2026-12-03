@@ -162,6 +162,11 @@ int main(int argc, char** argv) {
             if (std::strstr(m, "victims") || std::strstr(m, "rank")) mask |= 2u;
             if (std::strstr(m, "admission") || std::strstr(m, "admit")) mask |= 4u;
             cfg.expert_policy_mask = mask;
+        } else if (!std::strcmp(a, "--expert-substitute") && i + 1 < argc) {
+            // NOT bit-exact: see include/moksha.h. 0 (or omitted) keeps it off.
+            cfg.expert_substitution_floor = static_cast<float>(std::atof(argv[++i]));
+        } else if (!std::strcmp(a, "--expert-substitute-wratio") && i + 1 < argc) {
+            cfg.expert_substitution_max_wratio = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--expert-pins") && i + 1 < argc) {
             cfg.expert_policy_pins = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--kv-top-m")) {

@@ -117,6 +117,22 @@ typedef struct moksha_config {
     // ------------------------------------------------------------------------
     uint32_t           expert_policy_pins;     // 0 = off; K = pinned hottest experts per MoE layer
     uint32_t           expert_policy_mask;     // 0 = off; bitmask of policy mechanisms (see above)
+    // ------------------------------------------------------------------------
+    // Resident substitution (v1.7): NOT bit-exact, read this before enabling.
+    //   When a routed expert is missing from the cache and a functionally similar
+    //   expert is already resident, compute with the resident expert's weights
+    //   instead of reading the missing one. This removes I/O and therefore changes
+    //   the arithmetic -- logits move. It is the only MoE feature in Moksha that
+    //   does so, which is why it is opt-in, off by default, and excluded from the
+    //   Gate B determinism claim.
+    //   Substitution is gated on importance: only experts carrying at most
+    //   expert_substitution_max_wratio of the strongest router weight in the same
+    //   decision are eligible, so a substituted expert can only perturb the token's
+    //   output by that fraction of one expert's contribution.
+    //   expert_substitution_floor: min cosine similarity, 0 = disabled (default).
+    // ------------------------------------------------------------------------
+    float              expert_substitution_floor;  // 0.0f = off; e.g. 0.90f
+    float              expert_substitution_max_wratio; // importance gate, e.g. 0.15f
 } moksha_config_t;
 
 // Upper bound on kv_sparse_top_m / --kv-top-m (positions recalled per KV head and token)
@@ -159,6 +175,10 @@ typedef struct moksha_stats {
     uint64_t policy_balanced_picks;   // slot victims chosen by activation heat instead of read age
     uint64_t policy_admission_bypass; // cold misses streamed transiently instead of evicting a hot slot
     uint64_t policy_pinned_experts;   // experts currently protected by --expert-pins (per MoE layer)
+    // v1.7 resident substitution (all zero unless --expert-substitute > 0)
+    uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
+    uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
+    uint64_t policy_substitution_rejects; // scans whose best similarity was below the floor
 } moksha_stats_t;
 
 // ============================================================================
