@@ -1,0 +1,146 @@
+name: F1 Probe (on demand)
+
+# Diagnosis-only workflow for open defect F1 (docs/TEST_PLAN_AND_STATUS.md 1.F1).
+#
+# Background: a previous CI job died with exit 139 (SIGSEGV) inside
+# scripts/run_real_gguf_gates.sh after downloading real checkpoints from Hugging
+# Face, reproducibly 3/3. It does NOT reproduce locally on 12 real checkpoints,
+# nor under ASan, nor against synthetic models built to the exact real geometry.
+#
+# The blocker was observability: GitHub serves raw job logs from a storage host
+# that is unreachable from the development environment. Check-run ANNOTATIONS are
+# served from api.github.com and ARE reachable, so this probe reports through
+# them: one annotation per command, carrying the exit code and the tail of that
+# command's output.
+#
+# This is workflow_dispatch only. It must never gate normal CI -- a probe that
+# runs on every push is a probe that gets ignored.
+
+on:
+  workflow_dispatch:
+    inputs:
+      also_moe:
+        description: "Also fetch a routed-expert MoE checkpoint (larger download)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Reproduce F1 with per-command diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make clean && make -j$(nproc)
+
+      - name: Runner resources
+        run: |
+          free -m || true
+          nproc || true
+          ulimit -a || true
+          df -h . || true
+
+      - name: Download checkpoints
+        run: |
+          set -uo pipefail
+          mkdir -p m
+          dl() {
+            local url="$1" dest="$2"
+            echo "[probe] fetching $dest"
+            curl -fL --retry 3 --retry-delay 2 --retry-all-errors \
+                 --connect-timeout 30 --max-time 2400 -o "$dest.part" "$url"
+            local rc=$?
+            if [[ $rc -ne 0 ]]; then
+              echo "::warning title=download failed::$dest rc=$rc from $url"
+              rm -f "$dest.part"
+              return $rc
+            fi
+            mv "$dest.part" "$dest"
+            echo "[probe] $dest = $(stat -c%s "$dest") bytes"
+          }
+          dl "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf" m/smol.gguf
+          dl "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf" m/qwen.gguf
+          if [[ "${{ inputs.also_moe }}" == "true" ]]; then
+            dl "https://huggingface.co/gabriellarson/Phi-mini-MoE-instruct-GGUF/resolve/main/Phi-mini-MoE-instruct-Q4_K_M.gguf" m/moe.gguf || true
+          fi
+          ls -la m || true
+
+      - name: Per-command probe
+        run: |
+          set -uo pipefail
+          BIN=./build/bin/moksha
+          BENCH=./build/bin/moksha-bench
+          fails=0
+          report=""
+
+          # Emit an annotation whose body survives GitHub's escaping rules.
+          note() {  # title  body(file)
+            local title="$1" body="$2"
+            body="$(sed -e 's/%/%25/g' -e 's/\r//g' "$body" 2>/dev/null | head -c 1200 \
+                    | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=${title}::${body}"
+          }
+
+          probe() {  # label  cmd...
+            local label="$1"; shift
+            local out; out="$(mktemp)"
+            echo "=== ${label} ==="
+            timeout 900 "$@" >"$out" 2>&1
+            local rc=$?
+            echo "[probe] ${label} -> rc=${rc}"
+            if [[ $rc -ne 0 ]]; then
+              fails=$((fails+1))
+              echo "----- captured output (${label}) -----"
+              tail -n 25 "$out" || true
+              echo "-------------------------------------"
+              note "F1 probe: ${label} rc=${rc}" "$out"
+              report="${report}${label}: rc=${rc}\n"
+            fi
+            rm -f "$out"
+            return 0
+          }
+
+          for M in m/*.gguf; do
+            [[ -e "$M" ]] || continue
+            b="$(basename "$M")"
+            probe "${b} --plan"          "$BIN" --model "$M" --plan
+            probe "${b} resident"        "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime resident --kv roto4
+            probe "${b} paged"           "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime paged --slot-frac 0.50 --kv roto4
+            probe "${b} replay1"         "$BIN" --model "$M" --prompt "Moksha inference engine verification:" --max-tokens 16 --temp 0.0 --seed 42 --no-spec --regime resident --kv roto4 --telemetry /tmp/tel1.jsonl
+            probe "${b} turbo3-topm"     "$BIN" --model "$M" --prompt "Long-context sub-linear KVFetch POPCNT recall smoke check:" --max-tokens 16 --temp 0.0 --seed 42 --kv turbo3 --kv-top-m 16
+            probe "${b} bench"           "$BENCH" --model "$M" --pp 16 --tg 16
+          done
+
+          {
+            echo "## F1 probe summary"
+            echo ""
+            if [[ ${fails} -eq 0 ]]; then
+              echo "All probed commands exited 0. F1 did **not** reproduce on this runner."
+            else
+              echo "${fails} command(s) failed. See the annotations on this run:"
+              echo ""
+              printf '%b' "${report}" | sed 's/^/ - /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "[probe] total failing commands: ${fails}"
+          # Deliberately exit 0 so the annotations (not the pass/fail bit) are the
+          # product of this run. Flip to `exit 1` once the cause is known and this
+          # becomes a regression gate.
+          exit 0
+
+      - name: Upload any dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f1-probe-artifacts
+          path: |
+            /tmp/tel1.jsonl
+            core*
+          if-no-files-found: ignore
+          retention-days: 7
