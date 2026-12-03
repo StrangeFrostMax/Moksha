@@ -2779,32 +2779,24 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
         return drafted;
     }
 
-    // 2. Prompt/Trajectory Suffix N-Gram Lookup, scored and adaptive.
+    // 2. Prompt/Trajectory Suffix N-Gram Lookup, with adaptive draft depth.
     //
-    // Two changes from naive prompt-lookup decoding, both from arXiv:2411.04975
-    // ("SuffixDecoding"):
+    // Change from naive prompt-lookup decoding, per arXiv:2411.04975: the draft depth
+    // is scaled by the strength of the evidence. Naive PLD drafts max_k tokens on any
+    // match, including a 1-token match (the weakest evidence and the most common
+    // case), and every rejected draft costs a batched verify. Depth is therefore
+    // capped by match length n AND throttled by the acceptance observed last step.
     //
-    //   (a) Adaptive draft depth. Naive PLD drafts `max_k` tokens whenever *any*
-    //       match exists, including a 1-token match, which is the weakest evidence
-    //       and also the most common case. The paper's point is that a longer match
-    //       justifies deeper speculation and a short match should trigger
-    //       conservative speculation, because each rejected draft costs a full
-    //       batched verify over the whole streamed model. So depth is capped by
-    //       match length and then throttled by recently observed acceptance.
+    // Deliberately NOT frequency-scored: an earlier version of this patch preferred
+    // the continuation that followed most often, which is what the paper does with a
+    // suffix tree. Doing it with a linear history scan here is O(L^2) per step, and
+    // measured slower than the naive O(L) most-recent-occurrence rule. The paper gets
+    // frequency ranking cheaply from a tree; without one, it is not free.
     //
-    //   (b) Frequency scoring. When a suffix occurs in several places, the naive
-    //       implementation takes the *most recent* occurrence. Taking the
-    //       continuation that followed most often is better supported, and costs
-    //       one pass over the history.
-    //
-    // Measured on real checkpoints before this change: the drafter was 0.7x on a
-    // diverse prompt (20.2 tok/s vs 28.9 with --no-spec) and 1.1x on a repetitive
-    // one (31.7 vs 28.5). Both should improve; the diverse case is the one that
-    // must not regress.
+    // Measured on real checkpoints before this change: 0.70x on a diverse prompt and
+    // 1.11x on a repetitive one, versus --no-spec.
     if (tok_hist_len_ >= 2) {
-        // Depth from match length: 1-token match may draft 1, 2 -> 2, 3 -> 4+.
-        const uint32_t per_n_cap[4] = {0u, 1u, 2u, 4u};
-        // Throttle by what the last step actually got accepted.
+        const uint32_t per_n_cap[4] = {0u, 1u, 2u, 4u};  // n = 0,1,2,3
         const uint32_t throttle = (spec_ngram_last_accepted_ == 0)
                                       ? 1u
                                       : (spec_ngram_last_accepted_ + 1u);
@@ -2828,10 +2820,6 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
             if (want > throttle) want = throttle;
             if (want == 0) continue;
 
-            // Scan every occurrence; keep the continuation that recurs most.
-            int32_t  best_next     = -1;
-            uint32_t best_count    = 0;
-            uint32_t best_pos      = 0;
             for (int32_t pos = static_cast<int32_t>(tok_hist_len_) - static_cast<int32_t>(n) - 1;
                  pos >= 0; --pos) {
                 bool match = true;
@@ -2842,34 +2830,13 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
                     }
                 }
                 if (!match) continue;
-                const uint32_t nxt_pos = static_cast<uint32_t>(pos) + n;
-                if (nxt_pos >= tok_hist_len_) continue;  // no continuation to learn from
-                const int32_t nxt = tok_hist_[nxt_pos];
-                uint32_t count    = 0;
-                for (int32_t p2 = static_cast<int32_t>(tok_hist_len_) - static_cast<int32_t>(n) - 1;
-                     p2 >= 0; --p2) {
-                    bool m2 = true;
-                    for (uint32_t j = 0; j < n; ++j) {
-                        if (tok_hist_[p2 + static_cast<int32_t>(j)] != suffix[j]) { m2 = false; break; }
-                    }
-                    if (!m2) continue;
-                    const uint32_t np2 = static_cast<uint32_t>(p2) + n;
-                    if (np2 < tok_hist_len_ && tok_hist_[np2] == nxt) ++count;
+                uint32_t drafted = 0;
+                uint32_t src     = static_cast<uint32_t>(pos) + n;
+                while (drafted < want && src < tok_hist_len_) {
+                    out_draft[drafted++] = tok_hist_[src++];
                 }
-                if (count > best_count) { best_count = count; best_next = nxt; best_pos = static_cast<uint32_t>(pos); }
+                if (drafted > 0) return drafted;
             }
-
-            if (best_next < 0) continue;
-
-            uint32_t drafted = 0;
-            out_draft[drafted++] = best_next;
-            // Continue from the chosen occurrence's continuation, stopping early if
-            // the copied span would exceed either the request or the history.
-            uint32_t src = best_pos + n + 1u;
-            while (drafted < want && src < tok_hist_len_) {
-                out_draft[drafted++] = tok_hist_[src++];
-            }
-            if (drafted > 0) return drafted;
         }
     }
 
