@@ -194,6 +194,140 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     }
 }
 
+void execute_moe_decode_batch(uint32_t layer, uint32_t width,
+                              const ModelHParams& hp, const KernelTable& kernels,
+                              ThreadPool& pool, PhysicalStore& pstore,
+                              const MoeBatchSelected& selected,
+                              const float* const* x_norm,
+                              float* const* y_accum,
+                              float* ws_mid, float* ws_down,
+                              block_q8_K* ws_xq8k, block_q8_0* ws_xq80,
+                              block_q8_K* ws_midq8k, block_q8_0* ws_midq80,
+                              uint64_t* io_hits, uint64_t* io_misses,
+                              uint64_t* io_cold_bytes, double* io_stall_ms,
+                              bool down_hadamard) noexcept {
+    if (width == 0 || width > kMoeMaxBatchSeqs) return;
+    if (!x_norm || !y_accum || !ws_mid || !ws_down) return;
+
+    const uint32_t topk  = hp.n_experts_used;
+    const uint32_t d_mod = hp.d_model;
+    const uint32_t n_ff  = hp.n_ff_exp;
+
+    // ---- 1. Union of every slot's experts, in slot-major order ----------------
+    uint32_t uniq_ids[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
+    uint32_t n_uniq = 0;
+    for (uint32_t sl = 0; sl < width; ++sl) {
+        const SelectedExpert* s = selected.sel[sl];
+        if (!s) continue;
+        for (uint32_t k = 0; k < topk; ++k) {
+            const uint32_t eid = s[k].expert_id;
+            if (eid >= hp.n_experts || s[k].weight == 0.0f) continue;
+            bool dup = false;
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                if (uniq_ids[u] == eid) { dup = true; break; }
+            }
+            if (!dup) uniq_ids[n_uniq++] = eid;
+        }
+    }
+    if (n_uniq == 0) return;
+
+    ExpertPtrs ptrs[kMoeMaxBatchSeqs * LogicalCache::kMaxTopK];
+    pstore.acquire_layer_experts(layer, uniq_ids, n_uniq, /*policy_votes=*/true, ptrs,
+                                 io_hits, io_misses, io_cold_bytes, io_stall_ms, nullptr);
+
+    const uint32_t up_tiles   = (n_ff + kRowTile - 1) / kRowTile;
+    const uint32_t down_tiles = (d_mod + kRowTile - 1) / kRowTile;
+    const uint32_t q8k_stride = (n_ff + QK_K - 1) / QK_K + 1;
+    const uint32_t q80_stride = (n_ff + QK8_0 - 1) / QK8_0 + 1;
+    const uint32_t d_q8k      = (d_mod + QK_K - 1) / QK_K + 1;
+    const uint32_t d_q80      = (d_mod + QK8_0 - 1) / QK8_0 + 1;
+
+    const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
+    const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
+
+    // ---- 2. Per slot: identical arithmetic and identical accumulation order ----
+    for (uint32_t sl = 0; sl < width; ++sl) {
+        const SelectedExpert* s = selected.sel[sl];
+        if (!s) continue;
+
+        ExpertPtrs slot_ptrs[LogicalCache::kMaxTopK];
+        float     slot_wts[LogicalCache::kMaxTopK];
+        uint32_t  active_k = 0;
+        for (uint32_t k = 0; k < topk; ++k) {
+            const uint32_t eid = s[k].expert_id;
+            if (eid >= hp.n_experts || s[k].weight == 0.0f) continue;
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                if (uniq_ids[u] == eid) { slot_ptrs[active_k] = ptrs[u]; break; }
+            }
+            slot_wts[active_k] = s[k].weight;
+            ++active_k;
+        }
+        if (active_k == 0) continue;   // all null experts
+
+        const float* x    = x_norm[sl];
+        float*       acc  = y_accum[sl];
+        float*       mid  = ws_mid  + static_cast<size_t>(sl) * topk * n_ff;
+        float*       dwn  = ws_down + static_cast<size_t>(sl) * topk * d_mod;
+        block_q8_K*  xq8k = ws_xq8k + static_cast<size_t>(sl) * d_q8k;
+        block_q8_0*  xq80 = ws_xq80 + static_cast<size_t>(sl) * d_q80;
+        block_q8_K*  mq8k = ws_midq8k + static_cast<size_t>(sl) * topk * q8k_stride;
+        block_q8_0*  mq80 = ws_midq80 + static_cast<size_t>(sl) * topk * q80_stride;
+
+        bool need_x_q8k = false, need_x_q80 = false;
+        bool need_m_q8k = false, need_m_q80 = false;
+        for (uint32_t k = 0; k < active_k; ++k) {
+            need_x_q8k |= ggml_uses_q8_K(slot_ptrs[k].up_type) ||
+                          (slot_ptrs[k].gate && ggml_uses_q8_K(slot_ptrs[k].gate_type));
+            need_x_q80 |= ggml_uses_q8_0(slot_ptrs[k].up_type) ||
+                          (slot_ptrs[k].gate && ggml_uses_q8_0(slot_ptrs[k].gate_type));
+            need_m_q8k |= ggml_uses_q8_K(slot_ptrs[k].down_type);
+            need_m_q80 |= ggml_uses_q8_0(slot_ptrs[k].down_type);
+        }
+
+        uint64_t x_zero_mask = 0;
+        if ((d_mod % QK_K == 0) && (need_x_q8k || !need_x_q80)) {
+            kernels.quantize_q8_K(x, xq8k, d_mod, &x_zero_mask, nullptr);
+        }
+        if ((d_mod % QK8_0 == 0) && need_x_q80) {
+            kernels.quantize_q8_0(x, xq80, d_mod, (!need_x_q8k) ? &x_zero_mask : nullptr);
+        }
+
+        DecodeFusedUpCtx up_ctx{&hp, &kernels, slot_ptrs, x, xq8k, xq80,
+                                x_zero_mask, mid, up_tiles};
+        pool.parallel_for_tiles(active_k * up_tiles, decode_fused_up_task, &up_ctx);
+
+        uint64_t mid_zmasks[LogicalCache::kMaxTopK][4] = {};
+        for (uint32_t k = 0; k < active_k; ++k) {
+            float* mid_k = mid + static_cast<size_t>(k) * n_ff;
+            if (apply_down_had) {
+                prism_fwht_forward(mid_k, mid_k, n_ff, hp.hadamard.block_size, down_signs);
+            }
+            if ((n_ff % QK_K == 0) && (need_m_q8k || !need_m_q80)) {
+                kernels.quantize_q8_K(mid_k, mq8k + static_cast<size_t>(k) * q8k_stride,
+                                      n_ff, &mid_zmasks[k][0], nullptr);
+            }
+            if ((n_ff % QK8_0 == 0) && need_m_q80) {
+                const bool write_zm = (!need_m_q8k || (n_ff % QK_K != 0));
+                kernels.quantize_q8_0(mid_k, mq80 + static_cast<size_t>(k) * q80_stride,
+                                      n_ff, write_zm ? &mid_zmasks[k][0] : nullptr);
+            }
+        }
+
+        DecodeDownCtx down_ctx{&hp, &kernels, slot_ptrs, mid, mq8k, mq80,
+                               mid_zmasks, dwn, down_tiles, q8k_stride, q80_stride};
+        pool.parallel_for_tiles(active_k * down_tiles, decode_down_task, &down_ctx);
+
+        // INV-7: ascending expert id, FP32, same order as the single-sequence path.
+        for (uint32_t k = 0; k < active_k; ++k) {
+            const float  w   = slot_wts[k];
+            const float* out = dwn + static_cast<size_t>(k) * d_mod;
+            for (uint32_t j = 0; j < d_mod; ++j) acc[j] += w * out[j];
+        }
+    }
+
+    pstore.release_layer_leases(layer, uniq_ids, n_uniq);
+}
+
 void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                      const ModelHParams& hp, const KernelTable& kernels,
                                      ThreadPool& pool, PhysicalStore& pstore,

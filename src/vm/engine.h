@@ -84,6 +84,8 @@ public:
     // summarises one sequence and cannot be multiplexed).
     // ========================================================================
     static constexpr uint32_t kMaxBatchSeqs = 4;
+    static_assert(kMaxBatchSeqs <= kMoeMaxBatchSeqs,
+                  "engine batch width must not exceed the MoE module's scratch ceiling");
 
     bool batch_supported() const noexcept;              // no GDN layers, KV multiplexable
 
@@ -207,6 +209,26 @@ private:
                                const LayerBindings& lb, const float* x_norm,
                                float h_mid_l2, float* accum_h) noexcept;
 
+    // ------------------------------------------------------------------------
+    // Batched MoE / shared-expert execution (kMaxBatchSeqs slots).
+    //
+    // The single-sequence MoE path exists for one token at a time and shares one
+    // MoeWorkspace, which is indexed by top-k only. Running it per slot inside a batch
+    // would alias that scratch whenever a slot index reaches top_k, so the batch needs
+    // its own slot-indexed workspace and its own per-slot entry points.
+    //
+    // These are deliberately separate from the single-sequence routines: the existing
+    // fast path is untouched, and a batch can only ever reach these.
+    // ------------------------------------------------------------------------
+    bool     batch_moe_workspace_ready(uint32_t width) noexcept;
+    // Acquire every slot's experts for `layer` in one pass (so a shared expert costs
+    // one read, not W), then run each slot's expert math against the shared scratch.
+    void     execute_moe_ffn_batch(uint32_t layer, uint32_t width, const float* const* x_norm,
+                                   float* const* y_accum) noexcept;
+    void     execute_shared_expert_batch(uint32_t layer, uint32_t width,
+                                         const float* const* x_norm,
+                                         float* const* y_accum) noexcept;
+
     void forward_nextn_step(const float* h_trunk_pre_norm, int32_t next_tok,
                             uint32_t nextn_pos, float* out_h_mtp, float* out_logits) noexcept;
 
@@ -270,6 +292,26 @@ private:
     PhysicalStore      physical_store_;
     DensePingPongStore dense_store_;
     MoeWorkspace       moe_ws_{};
+    // Slot-indexed MoE scratch for batch_decode_step(): [kMaxBatchSeqs * n_ff_exp] and
+    // [kMaxBatchSeqs * d_model]. Allocated only when a batch actually needs it.
+    struct BatchMoeWs {
+        float*      mid     = nullptr; // [W * topk * n_ff_exp]  gate/up product
+        float*      down    = nullptr; // [W * topk * d_model]   down projection
+        block_q8_K* x_q8k   = nullptr; // [W * d_stride]         quantized input per slot
+        block_q8_0* x_q80   = nullptr; // [W * d_stride]
+        block_q8_K* mid_q8k = nullptr; // [W * topk * q8k_stride]
+        block_q8_0* mid_q80 = nullptr; // [W * topk * q80_stride]
+        uint32_t    width   = 0;       // width the pointers were sized for
+        uint32_t    n_ff_exp = 0;
+        uint32_t    d_model  = 0;
+        uint32_t    topk     = 0;
+    } batch_moe_ws_{};
+    // Scalar Hadamard scratch for batched MoE input rotation: [kMaxBatchSeqs * d_model].
+    float* batch_had_  = nullptr;
+    // Per-slot RMSNorm output for batched MoE: [kMaxBatchSeqs * d_model]. The single-
+    // sequence path has one h_norm_; a batch needs one per slot or slots overwrite
+    // each other's normalized input.
+    float* h_norm_batch_ = nullptr;
 
     KvCache           kv_;
 

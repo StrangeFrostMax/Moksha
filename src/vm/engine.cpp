@@ -515,6 +515,46 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
 
+        // Batch-decode MoE scratch, reserved here because the arena is frozen after
+        // open() and the decode path must never allocate. Sized for the slot count the
+        // caller paid for, capped at the engine's batch ceiling: a batch wider than that
+        // is refused in batch_begin(), so this can never be under-sized in use.
+        {
+            const uint32_t bw = (cfg_.n_decode_slots < 2) ? 0u
+                              : (cfg_.n_decode_slots > kMaxBatchSeqs ? kMaxBatchSeqs
+                                                                     : static_cast<uint32_t>(cfg_.n_decode_slots));
+            if (bw >= 2 && hp_.is_moe()) {
+                const uint32_t tk    = hp_.n_experts_used;
+                const uint32_t q8ks  = (hp_.n_ff_exp + QK_K - 1) / QK_K + 1;
+                const uint32_t q80s  = (hp_.n_ff_exp + QK8_0 - 1) / QK8_0 + 1;
+                const uint32_t dq8ks = (hp_.d_model + QK_K - 1) / QK_K + 1;
+                const uint32_t dq80s = (hp_.d_model + QK8_0 - 1) / QK8_0 + 1;
+                batch_moe_ws_.mid     = arena_.alloc_array<float>(
+                                            static_cast<size_t>(bw) * tk * hp_.n_ff_exp);
+                batch_moe_ws_.down    = arena_.alloc_array<float>(
+                                            static_cast<size_t>(bw) * tk * hp_.d_model);
+                batch_moe_ws_.x_q8k   = arena_.alloc_array<block_q8_K>(
+                                            static_cast<size_t>(bw) * dq8ks);
+                batch_moe_ws_.x_q80   = arena_.alloc_array<block_q8_0>(
+                                            static_cast<size_t>(bw) * dq80s);
+                batch_moe_ws_.mid_q8k = arena_.alloc_array<block_q8_K>(
+                                            static_cast<size_t>(bw) * tk * q8ks);
+                batch_moe_ws_.mid_q80 = arena_.alloc_array<block_q8_0>(
+                                            static_cast<size_t>(bw) * tk * q80s);
+                batch_had_   = arena_.alloc_array<float>(static_cast<size_t>(bw) * hp_.d_model);
+                h_norm_batch_= arena_.alloc_array<float>(static_cast<size_t>(bw) * hp_.d_model);
+                if (!batch_moe_ws_.mid || !batch_moe_ws_.down || !batch_moe_ws_.x_q8k ||
+                    !batch_moe_ws_.x_q80 || !batch_moe_ws_.mid_q8k || !batch_moe_ws_.mid_q80 ||
+                    !batch_had_ || !h_norm_batch_) {
+                    return MOKSHA_ERR_OUT_OF_MEMORY;
+                }
+                batch_moe_ws_.width    = bw;
+                batch_moe_ws_.n_ff_exp = hp_.n_ff_exp;
+                batch_moe_ws_.d_model  = hp_.d_model;
+                batch_moe_ws_.topk     = tk;
+            }
+        }
+
         const uint32_t max_b = (kPrefillChunk > hp_.n_experts_used) ? kPrefillChunk : hp_.n_experts_used;
         moe_ws_.exp_gate    = arena_.alloc_array<float>(static_cast<size_t>(max_b) * hp_.n_ff_exp);
         moe_ws_.exp_up      = arena_.alloc_array<float>(static_cast<size_t>(max_b) * hp_.n_ff_exp);
@@ -1585,6 +1625,88 @@ void MokshaEngine::execute_shared_expert(uint32_t layer, uint32_t seq_pos, bool 
 
     for (uint32_t i = 0; i < hp_.d_model; ++i) {
         accum_h[i] += scale * proj_out_[i];
+    }
+}
+
+// ============================================================================
+// Batched MoE / shared-expert execution.
+//
+// Each slot runs the SAME arithmetic the single-sequence path runs, in the same order,
+// against slot-indexed scratch -- so a slot's result inside a batch equals its result
+// run alone (the batch asserts this in Gate M). What the batch shares is the expert
+// ACQUISITION: every slot's experts for a layer are leased in one call, so an expert
+// demanded by two slots costs one read rather than two. That sharing is the whole
+// point, and it is also why the order of operations below matters.
+// ============================================================================
+
+bool MokshaEngine::batch_moe_workspace_ready(uint32_t width) noexcept {
+    // Pure predicate. The scratch was reserved in open(); nothing here may allocate,
+    // because the arena is frozen and the decode path is allocation-free by contract.
+    if (!hp_.is_moe() || hp_.n_ff_exp == 0 || hp_.d_model == 0) return false;
+    if (width == 0 || width > kMaxBatchSeqs) return false;
+    return batch_moe_ws_.mid != nullptr && batch_moe_ws_.down != nullptr &&
+           batch_moe_ws_.x_q8k != nullptr && batch_moe_ws_.x_q80 != nullptr &&
+           batch_moe_ws_.mid_q8k != nullptr && batch_moe_ws_.mid_q80 != nullptr &&
+           batch_had_ != nullptr && h_norm_batch_ != nullptr &&
+           batch_moe_ws_.width >= width && batch_moe_ws_.topk == hp_.n_experts_used;
+}
+
+void MokshaEngine::execute_moe_ffn_batch(uint32_t layer, uint32_t width,
+                                         const float* const* x_norm,
+                                         float* const* y_accum) noexcept {
+    if (!batch_moe_workspace_ready(width)) return;
+    const LayerBindings& lb = bindings_.layers[layer];
+    const uint32_t topk = hp_.n_experts_used;
+    const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
+
+    // 1. Route each slot at its OWN position. Freeze the logical-cache state: batch
+    //    decode is a measurement path, and letting routing history vote per slot would
+    //    make eviction depend on which slots happened to share the batch.
+    SelectedExpert sel[kMaxBatchSeqs][LogicalCache::kMaxTopK];
+    MoeBatchSelected mbs{};
+    const float* x_moe[kMaxBatchSeqs];
+    for (uint32_t sl = 0; sl < width; ++sl) {
+        const float* x_rt = prepare_act_for_weights(
+            x_norm[sl], hp_.d_model, lb.w_router.hadamard_fwd, false,
+            ggml_uses_q8_K(lb.w_router.type), ggml_uses_q8_0(lb.w_router.type));
+        kernels_.gemv_rows(lb.w_router.type, lb.w_router.ptr, x_rt, act_q8k_, act_q80_,
+                           router_lgt_, n_router, hp_.d_model, 0ULL, false);
+        (void)logical_cache_.route_and_update(lb.layer_idx, kv_.slot_pos(sl), gen_steps_,
+                                             router_lgt_, lb.router_bias_f32, sel[sl],
+                                             /*freeze_state=*/true, nullptr, nullptr);
+        mbs.sel[sl] = sel[sl];
+
+        // Optional Hadamard rotation of the expert input, per slot as in the single path.
+        const float* x = x_norm[sl];
+        if (lb.ffn_exps_in_hadamard && hp_.hadamard.enabled) {
+            prism_fwht_forward(x, batch_had_ + static_cast<size_t>(sl) * hp_.d_model,
+                               hp_.d_model, hp_.hadamard.block_size,
+                               hp_.hadamard.find_signs(hp_.d_model));
+            x = batch_had_ + static_cast<size_t>(sl) * hp_.d_model;
+        }
+        x_moe[sl] = x;
+    }
+
+    // 2. One acquisition for the union of all slots, then per-slot expert math.
+    execute_moe_decode_batch(layer, width, hp_, kernels_, pool_, physical_store_, mbs,
+                             x_moe, y_accum, batch_moe_ws_.mid, batch_moe_ws_.down,
+                             batch_moe_ws_.x_q8k, batch_moe_ws_.x_q80,
+                             batch_moe_ws_.mid_q8k, batch_moe_ws_.mid_q80,
+                             &stats_.physical_slot_hits, &stats_.physical_slot_misses,
+                             &stats_.cold_bytes_read, &stats_.io_stall_ms,
+                             lb.ffn_exps_down_hadamard);
+    (void)topk;
+}
+
+void MokshaEngine::execute_shared_expert_batch(uint32_t layer, uint32_t width,
+                                               const float* const* x_norm,
+                                               float* const* y_accum) noexcept {
+    const LayerBindings& lb = bindings_.layers[layer];
+    if (!lb.w_up.ptr || !lb.w_down.ptr) return;
+    for (uint32_t sl = 0; sl < width; ++sl) {
+        execute_shared_expert(layer, kv_.slot_pos(sl), /*is_prefill=*/false, lb,
+                              x_norm[sl], vec_l2_norm(x_norm[sl], hp_.d_model),
+                              y_accum[sl]);
     }
 }
 
@@ -2780,6 +2902,10 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                                         float* out_logits) noexcept {
     if (batch_width_ == 0 || !tokens_per_slot || !out_logits) return 0;
     const uint32_t W = batch_width_;
+    // decode_ms was never accumulated here, which silently attributed every batched
+    // decode to whatever was measured next (usually prefill). Any benchmark of this
+    // path was reading the wrong window until this existed.
+    const uint64_t t0 = pal::monotonic_ns();
 
     // Per-slot token for this step, consumed by the EMBED opcode.
     int32_t step_tok[kMaxBatchSeqs];
@@ -2958,10 +3084,51 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
             }
             break;
         }
-        case OpCode::LAYER_MOE_FFN:
-            // MoE FFN needs per-slot expert state and is refused rather than silently
-            // mis-executed.
-            return 0;
+        case OpCode::LAYER_MOE_FFN: {
+            // Per-slot routing, ONE expert acquisition for the union of all slots.
+            // The router, shared expert and expert math all run per slot at that slot's
+            // own position, so a slot's logits inside a batch equal running it alone.
+            const LayerBindings& lb = bindings_.layers[inst.layer_idx];
+            // Allocate the per-slot scratch up front: the norm buffers are used below,
+            // before execute_moe_ffn_batch() would get a chance to reserve them.
+            if (!batch_moe_workspace_ready(W)) return 0;
+            const float* xn[kMaxBatchSeqs];
+            float*       acc[kMaxBatchSeqs];
+            for (uint32_t sl = 0; sl < W; ++sl) {
+                float* h = pf_h_ + static_cast<size_t>(sl) * hp_.d_model;
+                kernels_.rmsnorm(h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model, h,
+                                 lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                xn[sl]  = h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model;
+                acc[sl] = h;
+            }
+            // Shared expert first, then routed experts -- the single-sequence order.
+            if (lb.w_up.ptr && lb.w_down.ptr) {
+                for (uint32_t sl = 0; sl < W; ++sl) {
+                    const float* x = h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model;
+                    float* h = pf_h_ + static_cast<size_t>(sl) * hp_.d_model;
+                    if (lb.w_shexp_gate_inp.ptr) {
+                        const float* x_sg = prepare_act_for_weights(
+                            x, hp_.d_model, lb.w_shexp_gate_inp.hadamard_fwd, false,
+                            ggml_uses_q8_K(lb.w_shexp_gate_inp.type),
+                            ggml_uses_q8_0(lb.w_shexp_gate_inp.type));
+                        float g_raw = 0.0f;
+                        kernels_.gemv_rows(lb.w_shexp_gate_inp.type, lb.w_shexp_gate_inp.ptr,
+                                           x_sg, act_q8k_, act_q80_, &g_raw, 1, hp_.d_model,
+                                           0ULL, false);
+                        const float scale = 1.0f / (1.0f + std::exp(-g_raw));
+                        execute_dense_ffn(inst.layer_idx, kv_.slot_pos(sl), /*is_prefill=*/false,
+                                          lb, x, vec_l2_norm(x, hp_.d_model), ffn_out_);
+                        for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] += scale * ffn_out_[i];
+                    } else {
+                        execute_dense_ffn(inst.layer_idx, kv_.slot_pos(sl), /*is_prefill=*/false,
+                                          lb, x, vec_l2_norm(x, hp_.d_model), ffn_out_);
+                        for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] += ffn_out_[i];
+                    }
+                }
+            }
+            execute_moe_ffn_batch(inst.layer_idx, W, xn, acc);
+            break;
+        }
         default:
             // Shared-expert and any opcode not handled here are likewise unsupported in
             // batch mode; refusing is the only safe answer.
@@ -2976,6 +3143,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
     }
     (void)kv_.select_slot(0, W);
     stats_.decode_tokens += W;
+    stats_.decode_ms += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     return W;
 }
 

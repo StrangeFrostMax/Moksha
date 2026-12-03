@@ -398,6 +398,7 @@ int main() {
         gdn_spec.arch     = "qwen3next"; // carries Gated DeltaNet layers
         gdn_spec.n_layers = 2;
         const std::string gdn_path = moksha::test::temp_file_path("moksha_gateL_gdn.gguf");
+        const int32_t gdn_ids[4] = {1, 2, 3, 4};
         if (moksha::test::write_synthetic_model_gguf(gdn_path.c_str(), gdn_spec)) {
             moksha_config_t gcfg;
             moksha_default_config(&gcfg);
@@ -409,13 +410,30 @@ int main() {
 
             moksha_context_t* gctx = nullptr;
             if (moksha_open(gdn_path.c_str(), &gcfg, &gctx) == MOKSHA_OK) {
-                // Whether the synthetic builder actually emits GDN layers depends on
-                // the arch string; the invariant we assert is that the engine and the
-                // scheduler agree, and that the server never bakes in an assumption.
-                CHECK(!moksha_batch_begin(gctx, 2) || moksha_batch_supported(gctx),
-                      "server must not batch a model the engine refuses");
-                std::printf("  [L5] non-multiplexable model: batch_begin=%s (engine and server agree)\n",
-                            moksha_batch_begin(gctx, 2) ? "accepted" : "refused");
+                // The previous version of this check was a tautology: it compared
+                // batch_begin() against batch_supported(), both of which the engine
+                // reports, so it could not fail. The real invariant is stronger --
+                // whatever batch_begin() accepts MUST be decodable. A model that
+                // begins a batch and then refuses the first decode step is the exact
+                // failure that shipped for MoE (fixed in Gate M).
+                const bool began = moksha_batch_begin(gctx, 2);
+                if (began) {
+                    const uint32_t gv = moksha_vocab_size(gctx);
+                    std::vector<float> gl(gv, 0.0f);
+                    std::vector<float> gb(static_cast<size_t>(2) * gv, 0.0f);
+                    const int32_t gt[2] = {1, 1};
+                    CHECK(moksha_batch_prefill_slot(gctx, 0, gdn_ids, 4, gl.data()) == MOKSHA_OK,
+                          "[L5] accepted batch must prefill slot 0");
+                    CHECK(moksha_batch_prefill_slot(gctx, 1, gdn_ids, 4, gl.data()) == MOKSHA_OK,
+                          "[L5] accepted batch must prefill slot 1");
+                    CHECK(moksha_batch_decode_step(gctx, gt, gb.data()) == 2,
+                          "[L5] an accepted batch must actually decode -- refusing here "
+                          "means every request 400s");
+                    moksha_batch_end(gctx);
+                }
+                std::printf("  [L5] non-multiplexable model: batch_begin=%s%s\n",
+                            began ? "accepted" : "refused",
+                            began ? " and decodes (no half-accepted batch)" : "");
                 moksha_close(gctx);
             }
         }
