@@ -113,7 +113,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateH_elastic_context \
 	$(BIN_DIR)/test_gateI_openai_server \
 	$(BIN_DIR)/test_gateJ_adaptive_policy \
-	$(BIN_DIR)/test_gateK_vulkan_expert_affinity
+	$(BIN_DIR)/test_gateK_vulkan_expert_affinity \
+	$(BIN_DIR)/test_gateL_server_batching
 
 .PHONY: all tools tests check check-asan clean
 

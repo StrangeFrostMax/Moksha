@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -121,6 +122,102 @@ bool contains_stop(const GenParams& gp, const char* text, size_t len) noexcept {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Request preparation, shared by the serial handler and the batched scheduler.
+//
+// The two paths differ ONLY in how decode is driven (one sequence at a time vs B in
+// one weight pass); prompt assembly, tokenization and sampling parameters must be
+// identical or a batched answer would differ from a serial one for reasons that have
+// nothing to do with batching.
+// ---------------------------------------------------------------------------
+
+// The flattened form of one request, before it becomes engine tokens.
+struct Prepared {
+    GenParams gp{};
+    int32_t*  ids      = nullptr;   // owned
+    uint32_t  n_prompt = 0;
+    bool      is_chat  = false;
+    StringBuilder text{};           // chat: rendered prompt (for debugging/usage only)
+    StringBuilder msgs_text{};      // chat: verbatim message content, see chat_carries_user_text()
+
+    void free() noexcept {
+        std::free(ids);
+        ids = nullptr;
+        text.destroy();
+        msgs_text.destroy();
+    }
+};
+
+// Writes a complete sibling field: `,"usage":{...}`. Must close its own brace, otherwise
+// the enclosing response object is left unterminated.
+void write_usage(json::Writer& w, uint32_t prompt, uint32_t completion) noexcept {
+    w.raw(",\"usage\":{\"prompt_tokens\":");     w.write_int(static_cast<int64_t>(prompt));
+    w.raw(",\"completion_tokens\":");            w.write_int(static_cast<int64_t>(completion));
+    w.raw(",\"total_tokens\":");                 w.write_int(static_cast<int64_t>(prompt + completion));
+    w.raw("}");
+}
+
+// ---------------------------------------------------------------------------
+// Response emission, shared by both paths.
+// ---------------------------------------------------------------------------
+struct SlotOut {
+    StringBuilder body{};
+    uint32_t      n_tokens  = 0;
+    const char*   finish    = "stop";
+    bool          append(const char* s, size_t n) noexcept {
+        return body.append(s, n);
+    }
+};
+
+// Non-streaming completion body for /v1/completions.
+void write_completion_json(json::Writer& w, const char* id, const char* model,
+                           const SlotOut& out, uint32_t n_prompt) noexcept {
+    w.raw("{\"id\":");   json::write_quoted(w, id, std::strlen(id));
+    w.raw(",\"object\":\"text_completion\",\"created\":");
+    w.write_int(static_cast<int64_t>(unix_now()));
+    w.raw(",\"model\":"); json::write_quoted(w, model, std::strlen(model));
+    w.raw(",\"choices\":[{\"index\":0,\"text\":");
+    json::write_quoted(w, out.body.buf ? out.body.buf : "", out.body.len);
+    w.raw(",\"logprobs\":null,\"finish_reason\":");
+    json::write_quoted(w, out.finish, std::strlen(out.finish));
+    w.raw("}]");
+    write_usage(w, n_prompt, out.n_tokens);
+    w.raw("}");
+}
+
+// Non-streaming chat body for /v1/chat/completions.
+void write_chat_json(json::Writer& w, const char* id, const char* model,
+                     const SlotOut& out, uint32_t n_prompt) noexcept {
+    w.raw("{\"id\":");   json::write_quoted(w, id, std::strlen(id));
+    w.raw(",\"object\":\"chat.completion\",\"created\":");
+    w.write_int(static_cast<int64_t>(unix_now()));
+    w.raw(",\"model\":"); json::write_quoted(w, model, std::strlen(model));
+    w.raw(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    json::write_quoted(w, out.body.buf ? out.body.buf : "", out.body.len);
+    w.raw("},\"logprobs\":null,\"finish_reason\":");
+    json::write_quoted(w, out.finish, std::strlen(out.finish));
+    w.raw("}]");
+    write_usage(w, n_prompt, out.n_tokens);
+    w.raw("}");
+}
+
+// Bounded FIFO of recently generated token ids, used for the sampler's repetition
+// window. Mirrors what generate() does; kept in one place so the batched loop cannot
+// drift from the serial one.
+struct RecentTokens {
+    int32_t  buf[32] = {};
+    uint32_t n       = 0;
+    void seed(const int32_t* ids, uint32_t count) noexcept {
+        n = 0;
+        for (uint32_t i = 0; i < count && n < 32; ++i) buf[n++] = ids[i];
+    }
+    void push(int32_t tok) noexcept {
+        if (n < 32) { buf[n++] = tok; return; }
+        std::memmove(buf, buf + 1, 31 * sizeof(int32_t));
+        buf[31] = tok;
+    }
+};
+
 } // namespace
 
 // ============================================================================
@@ -181,34 +278,6 @@ bool OpenAIServer::start(moksha_context* ctx, const ServerOptions& opts,
     return true;
 }
 
-void OpenAIServer::serve_loop() noexcept {
-    while (!stop_requested_) {
-        const int fd = srv_.accept_client();
-        if (fd < 0) {
-            if (errno == EINTR) continue;
-            if (stop_requested_) break;
-            // A failed accept (EMFILE etc.) should not spin the CPU.
-            continue;
-        }
-        http::Request req;
-        char         rerr[192] = {0};
-        const int    rc        = srv_.read_request(fd, &req, rerr, sizeof(rerr));
-        if (rc == 200) {
-            (void)handle(fd, &req);
-        } else if (rc == 400 || rc == 408 || rc == 413 || rc == 415 || rc == 500) {
-            const char* code = (rc == 413) ? "payload_too_large"
-                             : (rc == 415) ? "unsupported_media_type"
-                             : (rc == 408) ? "timeout"
-                                           : "bad_request";
-            (void)http::Server::send_error(fd, rc, code, rerr[0] ? rerr : "malformed request");
-        }
-        http::Server::release(&req);
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
-    }
-    srv_.stop();
-}
-
 bool OpenAIServer::handle(int fd, http::Request* req) noexcept {
     if (!req) return false;
     const char* path = req->path;
@@ -239,37 +308,7 @@ bool OpenAIServer::handle(int fd, http::Request* req) noexcept {
     }
 
     // ---- Authentication -----------------------------------------------------
-    const bool needs_auth = (opts_.api_key && opts_.api_key[0]);
-    if (needs_auth) {
-        bool ok = false;
-        const char* a = req->auth;
-        const size_t n = std::strlen(a);
-        // Accept "Bearer <key>" (OpenAI style) and a bare key for curl convenience.
-        const char* key = a;
-        size_t      klen = n;
-        if (n >= 7) {
-            // Case-insensitive "bearer " prefix (the scheme token is case-insensitive per RFC 7235).
-            static const char kWant[] = "bearer ";
-            size_t i = 0;
-            while (i < 7 && a[i]) {
-                char c = a[i];
-                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                if (c != kWant[i]) break;
-                ++i;
-            }
-            if (i == 7) { key = a + 7; klen = n - 7; }
-        }
-        const size_t want_len = std::strlen(opts_.api_key);
-        ok = (klen == want_len) && std::memcmp(key, opts_.api_key, klen) == 0;
-        // Constant-time-ish: the loop above short-circuits, which is acceptable for a
-        // locally-run inference server but should be swapped for a fixed-time compare
-        // if this is ever exposed to an untrusted network without TLS in front of it.
-        if (!ok) {
-            (void)http::Server::send_error(fd, 401, "invalid_api_key",
-                                           "Incorrect or missing API key");
-            return false;
-        }
-    }
+    if (!authorize(fd, req)) return false;
 
     if (opts_.verbose) {
         std::fprintf(stderr, "[moksha-serve] %s %s (%zu body bytes)\n",
@@ -306,6 +345,40 @@ bool OpenAIServer::handle(int fd, http::Request* req) noexcept {
 
     (void)http::Server::send_error(fd, 404, "not_found", "Unknown endpoint");
     return false;
+}
+
+bool OpenAIServer::authorize(int fd, http::Request* req) noexcept {
+    if (!opts_.api_key || !opts_.api_key[0]) return true; // unauthenticated endpoint
+    if (!req) return false;
+
+    const char*  a    = req->auth;
+    const size_t n    = std::strlen(a);
+    // Accept "Bearer <key>" (OpenAI style) and a bare key for curl convenience.
+    const char*  key  = a;
+    size_t       klen = n;
+    if (n >= 7) {
+        // Case-insensitive "bearer " prefix (the scheme token is case-insensitive per RFC 7235).
+        static const char kWant[] = "bearer ";
+        size_t i = 0;
+        while (i < 7 && a[i]) {
+            char c = a[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != kWant[i]) break;
+            ++i;
+        }
+        if (i == 7) { key = a + 7; klen = n - 7; }
+    }
+    const size_t want_len = std::strlen(opts_.api_key);
+    const bool   ok       = (klen == want_len) && std::memcmp(key, opts_.api_key, klen) == 0;
+    // Constant-time-ish: the loop above short-circuits, which is acceptable for a
+    // locally-run inference server but should be swapped for a fixed-time compare
+    // if this is ever exposed to an untrusted network without TLS in front of it.
+    if (!ok) {
+        (void)http::Server::send_error(fd, 401, "invalid_api_key",
+                                       "Incorrect or missing API key");
+        return false;
+    }
+    return true;
 }
 
 bool OpenAIServer::route_not_implemented(int fd, const char* what) noexcept {
@@ -387,17 +460,11 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
     }
 
     float* logits = static_cast<float*>(std::malloc(static_cast<size_t>(V) * sizeof(float)));
-    int32_t* recent = static_cast<int32_t*>(std::malloc(32 * sizeof(int32_t)));
-    if (!logits || !recent) {
-        std::free(logits);
-        std::free(recent);
-        return static_cast<int>(Outcome::Internal);
-    }
+    if (!logits) return static_cast<int>(Outcome::Internal);
 
     moksha_status_t st = moksha_prefill(ctx, prompt_ids, n_prompt, logits);
     if (st != MOKSHA_OK) {
         std::free(logits);
-        std::free(recent);
         return static_cast<int>(Outcome::Internal);
     }
 
@@ -405,10 +472,10 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
     moksha_default_sample_params(&sp);
     apply_params(gp, &sp);
 
-    uint32_t n_recent = 0;
-    for (uint32_t i = 0; i < n_prompt && n_recent < 32; ++i) recent[n_recent++] = prompt_ids[i];
+    RecentTokens recent;
+    recent.seed(prompt_ids, n_prompt);
 
-    int32_t  cur = moksha_sample(ctx, logits, &sp, recent, n_recent);
+    int32_t  cur = moksha_sample(ctx, logits, &sp, recent.buf, recent.n);
     uint32_t generated = 0;
     char     text[4096];
 
@@ -428,42 +495,47 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
     // speculative positions committed-but-unread.
     bool              residual_tail = false;
 
+    // Emit-then-advance. The order matters and used to be backwards: this loop
+    // sampled the first token from the prefill logits and then immediately decoded it
+    // away without emitting it, so every response silently dropped its first token and
+    // started at the second. (Gate L caught it by comparing the batched path, which
+    // follows the CLI's order, against this one.)
+    //
+    // Now: emit `cur`, then obtain the token after it. That is the order the CLI and
+    // the batch driver both use, so all three paths emit the same stream.
     while (generated < want) {
-        if (spec_pos >= spec_len) {
-            if (!use_spec) {
-                st = moksha_decode_step(ctx, cur, logits);
-                if (st != MOKSHA_OK) break;
-                spec_buf[0] = moksha_sample(ctx, logits, &sp, recent, n_recent);
-                spec_len    = 1;
-                spec_pos    = 0;
-            } else {
-                const int32_t got = moksha_decode_speculative(
-                    ctx, cur, &sp, spec_buf, kServerMaxSpecBurst);
-                if (got < 0) break;
-                if (got == 0) break;   // defensive: contract says >= 1
-                spec_len = static_cast<uint32_t>(got);
-                spec_pos = 0;
-            }
-        }
-        cur = spec_buf[spec_pos++];
-        if (spec_pos >= spec_len) { spec_len = 0; spec_pos = 0; }
-
-        if (!gp.ignore_eos && cur == eos) { residual_tail = (spec_len > 0); break; }
+        if (!gp.ignore_eos && cur == eos) { residual_tail = (spec_len > spec_pos); break; }
         size_t tlen = 0;
         token_to_text(ctx, cur, text, sizeof(text), &tlen);
         if (tlen) {
-            if (contains_stop(gp, text, tlen)) { residual_tail = (spec_len > 0); break; }
+            if (contains_stop(gp, text, tlen)) { residual_tail = (spec_len > spec_pos); break; }
             on_piece(cur, text, tlen);
         } else {
             on_piece(cur, nullptr, 0);
         }
         ++generated;
-        recent[n_recent < 32 ? n_recent++ : 31] = cur;
-        if (n_recent >= 32) {
-            std::memmove(recent, recent + 1, 31 * sizeof(int32_t));
-            recent[31] = cur;
+        recent.push(cur);
+        if (generated >= want) { residual_tail = (spec_len > spec_pos); break; }
+
+        // ---- produce the token AFTER the one just emitted -------------------
+        if (spec_pos < spec_len) {
+            cur = spec_buf[spec_pos++];
+            continue;
         }
-        if (generated >= want) { residual_tail = (spec_len > 0); break; }
+        spec_len = 0;
+        spec_pos = 0;
+        if (!use_spec) {
+            st = moksha_decode_step(ctx, cur, logits);
+            if (st != MOKSHA_OK) break;
+            cur = moksha_sample(ctx, logits, &sp, recent.buf, recent.n);
+        } else {
+            const int32_t got = moksha_decode_speculative(
+                ctx, cur, &sp, spec_buf, kServerMaxSpecBurst);
+            if (got <= 0) break;   // contract says >= 1; 0 is defensive
+            spec_len = static_cast<uint32_t>(got);
+            spec_pos = 0;
+            cur      = spec_buf[spec_pos++];
+        }
     }
 
     // The engine commits all accepted speculative positions to the KV during
@@ -474,7 +546,6 @@ int generate(moksha_context* ctx, const int32_t* prompt_ids, uint32_t n_prompt,
     (void)residual_tail;
     (void)t0;
     std::free(logits);
-    std::free(recent);
     return static_cast<int>(generated);
 }
 
@@ -532,15 +603,6 @@ bool parse_gen_params(const json::Doc& doc, const json::Value& root, const Serve
         return false;
     }
     return true;
-}
-
-// Writes a complete sibling field: `,"usage":{...}`. Must close its own brace, otherwise
-// the enclosing response object is left unterminated.
-void write_usage(json::Writer& w, uint32_t prompt, uint32_t completion) noexcept {
-    w.raw(",\"usage\":{\"prompt_tokens\":");     w.write_int(static_cast<int64_t>(prompt));
-    w.raw(",\"completion_tokens\":");            w.write_int(static_cast<int64_t>(completion));
-    w.raw(",\"total_tokens\":");                 w.write_int(static_cast<int64_t>(prompt + completion));
-    w.raw("}");
 }
 
 } // namespace
@@ -1025,6 +1087,603 @@ bool OpenAIServer::route_chat(int fd, http::Request* req) noexcept {
     full.destroy();
     for (auto& b : partbufs) b.destroy();
     return ok;
+}
+
+
+// ============================================================================
+// CoScheduler: cooperative multi-request decode batching.
+//
+// The engine can decode B sequences in ONE streamed weight pass (Gate G9: bit-exact,
+// 3.30x at B=4). Reaching it from HTTP needs two things the server did not have:
+//
+//   1. Requests alive at the same time. serve_loop() previously accepted, served and
+//      closed one connection before touching the next, so there was never a second
+//      sequence to batch with.
+//   2. A decode driver that advances many slots per weight pass. generate() runs
+//      prefill + decode for exactly one sequence.
+//
+// This does both, deliberately narrowly:
+//
+//   * PREFILL stays exactly as it is -- one request at a time through generate()'s
+//     statement of the work (moksha_prefill). It is a weight-bound pass at batch width
+//     1 either way, so sharing it buys nothing and would put a second copy of
+//     attention logic in the tree.
+//   * DECODE for up to batch_width requests runs through moksha_batch_decode_step(),
+//     which is the only place the engine multiplexes. All slots step in lockstep, so a
+//     finished sequence contributes a pad token and has its output discarded.
+//   * Everything that cannot be batched faithfully falls back to the serial path:
+//     streaming responses (no value in delaying), n > 1, requests whose prompt does
+//     not resolve to one token per slot, and every model where batch_supported() is
+//     false.
+//
+// Lockstep costs a finished slot nothing in correctness (its outputs are dropped) but
+// the finished slot still occupies a KV window, so a short request that finishes early
+// waits for its batch-mates. That is the scheduling tradeoff -- throughput bought with
+// tail latency -- and it is why the join window is bounded and batching is opt-in.
+// ============================================================================
+struct CoScheduler {
+    OpenAIServer& s_;
+
+    enum class Kind : uint8_t { None = 0, Completion, Chat };
+
+    struct Slot {
+        int         fd   = -1;
+        Kind        kind = Kind::None;
+        Prepared    prep{};
+        SlotOut     out{};
+        RecentTokens recent{};
+        int32_t     cur        = -1;
+        uint32_t    generated  = 0;
+        uint32_t    want       = 0;
+        bool        finished   = true;
+        bool        failed     = false;
+        const char* finish_reason = "stop";
+    };
+
+    Slot slots_[4];
+    uint32_t resident_ = 0;
+
+    explicit CoScheduler(OpenAIServer& srv) noexcept : s_(srv) {}
+
+    uint32_t width() const noexcept {
+        return (s_.opts_.slot_count < 2) ? 0u : s_.opts_.slot_count;
+    }
+
+    // ---- request preparation ------------------------------------------------
+
+    // Tokenize/parse a /v1/completions body into `p`. Returns a status code to send on
+    // failure, or 0 on success.
+    int prep_completion(const http::Request& req, Prepared* p) noexcept {
+        json::Doc doc;
+        char      perr[192] = {0};
+        if (!doc.parse(req.body, req.body_len, perr, sizeof(perr))) return 400;
+        const json::Value& root = doc.root();
+        if (root.type != json::Type::Object) return 400;
+
+        const json::Value* prompt = doc.member(root, "prompt");
+        if (!prompt) return 400;
+
+        int32_t* raw_ids   = nullptr;
+        char*    text_owned = nullptr;
+        uint32_t n_ids      = 0;
+
+        if (prompt->type == json::Type::String) {
+            text_owned = static_cast<char*>(std::malloc(prompt->str_len + 1));
+            if (!text_owned) return 500;
+            std::memcpy(text_owned, prompt->str, prompt->str_len);
+            text_owned[prompt->str_len] = '\0';
+        } else if (prompt->type == json::Type::Array) {
+            const json::Value* first = doc.node(prompt->first_child);
+            if (first && first->type == json::Type::Number) {
+                const uint32_t n = prompt->n_children;
+                raw_ids = static_cast<int32_t*>(
+                    std::malloc(static_cast<size_t>(n ? n : 1) * sizeof(int32_t)));
+                if (!raw_ids) return 500;
+                uint32_t k = 0;
+                for (uint32_t c = prompt->first_child; c != json::kInvalid;
+                     c = doc.node(c)->next_sibling) {
+                    raw_ids[k++] = static_cast<int32_t>(doc.node(c)->number);
+                }
+                n_ids = k;
+            } else if (first && first->type == json::Type::String && prompt->n_children == 1) {
+                text_owned = static_cast<char*>(std::malloc(first->str_len + 1));
+                if (!text_owned) return 500;
+                std::memcpy(text_owned, first->str, first->str_len);
+                text_owned[first->str_len] = '\0';
+            } else {
+                return 400;
+            }
+        } else {
+            return 400;
+        }
+
+        char gerr[128] = {0};
+        if (!parse_gen_params(doc, root, s_.opts_, &p->gp, gerr, sizeof(gerr))) {
+            std::free(text_owned);
+            std::free(raw_ids);
+            return 400;
+        }
+
+        p->is_chat = false;
+        if (raw_ids) {
+            p->ids      = raw_ids;
+            p->n_prompt = n_ids;
+        } else {
+            const size_t tlen  = text_owned ? std::strlen(text_owned) : 0;
+            const uint32_t cap = static_cast<uint32_t>(tlen + 16);
+            p->ids = static_cast<int32_t*>(
+                std::malloc(static_cast<size_t>(cap ? cap : 1) * sizeof(int32_t)));
+            if (!p->ids) {
+                std::free(text_owned);
+                return 500;
+            }
+            const int32_t n = moksha_tokenize(s_.ctx_, text_owned ? text_owned : "", tlen, true,
+                                              p->ids, cap);
+            if (n <= 0) {
+                std::free(text_owned);
+                return 400;
+            }
+            p->n_prompt = static_cast<uint32_t>(n);
+        }
+        std::free(text_owned);
+        return 0;
+    }
+
+    // Tokenize/parse a /v1/chat/completions body into `p`. Returns a status code to
+    // send on failure, or 0 on success.
+    int prep_chat(const http::Request& req, Prepared* p) noexcept {
+        json::Doc doc;
+        char      perr[192] = {0};
+        if (!doc.parse(req.body, req.body_len, perr, sizeof(perr))) return 400;
+        const json::Value& root = doc.root();
+        if (root.type != json::Type::Object) return 400;
+
+        const json::Value* messages = doc.get_array(root, "messages");
+        if (!messages || messages->n_children == 0 || messages->n_children > kMaxMessages) {
+            return 400;
+        }
+
+        MessageIn msgs[kMaxMessages];
+        uint32_t  n_msgs = 0;
+        StringBuilder partbufs[kMaxMessages];
+        for (auto& b : partbufs) b = StringBuilder{};
+
+        for (uint32_t c = messages->first_child; c != json::kInvalid;
+             c = doc.node(c)->next_sibling) {
+            const json::Value* m = doc.node(c);
+            if (!m || m->type != json::Type::Object) continue;
+            const json::Value* role    = doc.get_string(*m, "role");
+            const json::Value* content = doc.member(*m, "content");
+            if (!role || !content) continue;
+
+            MessageIn& out = msgs[n_msgs];
+            out.role       = role->str;
+            out.role_len   = role->str_len;
+
+            if (content->type == json::Type::String) {
+                out.content     = content->str;
+                out.content_len = content->str_len;
+                p->msgs_text.append(content->str, content->str_len);
+            } else if (content->type == json::Type::Array) {
+                StringBuilder& sb = partbufs[n_msgs];
+                for (uint32_t q = content->first_child; q != json::kInvalid;
+                     q = doc.node(q)->next_sibling) {
+                    const json::Value* part = doc.node(q);
+                    if (!part || part->type != json::Type::Object) continue;
+                    const json::Value* txt = doc.get_string(*part, "text");
+                    if (txt) {
+                        sb.append(txt->str, txt->str_len);
+                        p->msgs_text.append(txt->str, txt->str_len);
+                    }
+                }
+                out.content     = sb.buf ? sb.buf : "";
+                out.content_len = sb.len;
+            } else {
+                continue;
+            }
+            ++n_msgs;
+        }
+        if (n_msgs == 0) {
+            for (auto& b : partbufs) b.destroy();
+            return 400;
+        }
+
+        ChatStyle style = detect_style(s_.opts_.model_path, s_.opts_.model_id);
+        if (const json::Value* st = doc.get_string(root, "chat_template")) {
+            if (st->str_len == 6 && !std::memcmp(st->str, "llama3", 6)) style = ChatStyle::Llama3;
+            else if (st->str_len == 6 && !std::memcmp(st->str, "chatml", 6)) style = ChatStyle::ChatML;
+            else if (st->str_len == 6 && !std::memcmp(st->str, "llama2", 6)) style = ChatStyle::Llama2;
+            else if (st->str_len == 5 && !std::memcmp(st->str, "gemma", 5)) style = ChatStyle::Gemma;
+            else if (st->str_len == 4 && !std::memcmp(st->str, "phi3", 4)) style = ChatStyle::Phi3;
+            else if (st->str_len == 5 && !std::memcmp(st->str, "plain", 5)) style = ChatStyle::Plain;
+        }
+
+        RenderOptions ropts;
+        ropts.add_generation_prompt = doc.get_bool(root, "add_generation_prompt", true);
+        if (!render(msgs, n_msgs, style, ropts, &p->text, s_.opts_.system)) {
+            for (auto& b : partbufs) b.destroy();
+            return 500;
+        }
+        for (auto& b : partbufs) b.destroy();
+
+        char gerr[128] = {0};
+        if (!parse_gen_params(doc, root, s_.opts_, &p->gp, gerr, sizeof(gerr))) return 400;
+
+        const uint32_t cap = static_cast<uint32_t>(p->text.len + 32);
+        p->ids = static_cast<int32_t*>(
+            std::malloc(static_cast<size_t>(cap ? cap : 1) * sizeof(int32_t)));
+        if (!p->ids) return 500;
+        const int32_t n = moksha_tokenize(s_.ctx_, p->text.buf ? p->text.buf : "", p->text.len,
+                                          false, p->ids, cap);
+        if (n <= 0) return 400;
+        p->n_prompt = static_cast<uint32_t>(n);
+        p->is_chat  = true;
+        return 0;
+    }
+
+    // ---- dispatch -----------------------------------------------------------
+
+    // Runs `s` to completion on its own (prefill + decode), i.e. the pre-existing path.
+    // This is what every request uses unless it takes part in a batch.
+    bool run_serial(Slot& s) noexcept {
+        const int n_gen = generate(s_.ctx_, s.prep.ids, s.prep.n_prompt, s.prep.gp,
+                                   moksha_eos_token(s_.ctx_), s_.opts_,
+                                   [&](int32_t, const char* text, size_t len) {
+                                       if (!len) return;
+                                       s.out.append(text, len);
+                                       s.out.n_tokens++;
+                                   });
+        if (n_gen < 0) return false;
+        s.out.n_tokens = static_cast<uint32_t>(n_gen);
+        s.out.finish   = (static_cast<uint32_t>(n_gen) >= s.prep.gp.max_tokens) ? "length" : "stop";
+        return true;
+    }
+
+    // Sends the non-streaming JSON body for one slot and closes it.
+    void emit(Slot& s) noexcept {
+        if (s.fd < 0) return;
+        char id[64];
+        make_id(id, sizeof(id), s.prep.is_chat ? "chatcmpl" : "cmpl");
+        json::Writer w;
+        if (s.prep.is_chat) {
+            write_chat_json(w, id, s_.opts_.model_id, s.out, s.prep.n_prompt);
+        } else {
+            write_completion_json(w, id, s_.opts_.model_id, s.out, s.prep.n_prompt);
+        }
+        if (s.failed) {
+            (void)http::Server::send_error(s.fd, 400, "generation_failed", "Generation failed");
+        } else {
+            (void)http::Response().send_json(s.fd, 200, w.data(), w.size());
+        }
+        ::shutdown(s.fd, SHUT_RDWR);
+        ::close(s.fd);
+        s.fd = -1;
+        s.prep.free();
+        s.out.body.destroy();
+        s.kind = Kind::None;
+    }
+
+    void clear() noexcept {
+        for (auto& s : slots_) {
+            if (s.fd >= 0) {
+                ::shutdown(s.fd, SHUT_RDWR);
+                ::close(s.fd);
+                s.fd = -1;
+            }
+            s.prep.free();
+            s.out.body.destroy();
+            s.kind = Kind::None;
+        }
+        resident_ = 0;
+    }
+
+    // ---- accept + queue -----------------------------------------------------
+
+    // Non-blocking poll: >0 when a connection is ready, 0 on timeout, <0 on error.
+    int poll_listener(int timeout_ms) noexcept {
+        struct pollfd p{};
+        p.fd     = s_.srv_.listen_fd();
+        p.events = POLLIN;
+        for (;;) {
+            const int rc = ::poll(&p, 1, timeout_ms);
+            if (rc < 0 && errno == EINTR) continue;
+            return rc;
+        }
+    }
+
+    // Is this the kind of request batching can serve? Anything else goes serial.
+    static bool batchable(const Prepared& p) noexcept {
+        return p.gp.n <= 1 && !p.gp.stream && p.n_prompt > 0;
+    }
+
+    // Try to admit one connection. Returns:
+    //    1  admitted (prepared into a slot, or served+closed serial)
+    //    0  nothing admitted
+    //   -1  listener died
+    int admit_one() noexcept {
+        const int fd = s_.srv_.accept_client();
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            if (s_.stop_requested_) return -1;
+            return 0; // EMFILE and friends: do not spin
+        }
+
+        http::Request req;
+        char         rerr[192] = {0};
+        const int    rc        = s_.srv_.read_request(fd, &req, rerr, sizeof(rerr));
+        if (rc != 200) {
+            const char* code = (rc == 413) ? "payload_too_large"
+                             : (rc == 415) ? "unsupported_media_type"
+                             : (rc == 408) ? "timeout"
+                                           : "bad_request";
+            (void)http::Server::send_error(fd, rc, code, rerr[0] ? rerr : "malformed request");
+            http::Server::release(&req);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            return 1;
+        }
+
+        // Auth + routing are the existing handler's job; anything it answers itself
+        // (models, health, 404, 501) is complete when it returns true.
+        const bool is_completion = !std::strcmp(req.path, "/v1/completions") &&
+                                   req.method == http::Method::Post;
+        const bool is_chat = !std::strcmp(req.path, "/v1/chat/completions") &&
+                             req.method == http::Method::Post;
+
+        if (!is_completion && !is_chat) {
+            (void)s_.handle(fd, &req);
+            http::Server::release(&req);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            return 1;
+        }
+
+        // Auth check, using the same code the serial handler uses.
+        if (!s_.authorize(fd, &req)) {
+            http::Server::release(&req);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            return 1;
+        }
+
+        Slot& sl   = slots_[resident_];
+        sl         = Slot{};
+        sl.fd      = fd;
+        sl.kind    = is_chat ? Kind::Chat : Kind::Completion;
+
+        const int perr = is_chat ? prep_chat(req, &sl.prep) : prep_completion(req, &sl.prep);
+        if (perr != 0) {
+            http::Server::release(&req);
+            const char* code = (perr == 500) ? "out_of_memory" : "invalid_request";
+            const char* msg  = is_chat ? "Chat prompt could not be prepared"
+                                       : "Prompt could not be prepared";
+            (void)http::Server::send_error(fd, perr, code, msg);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            sl.fd   = -1;
+            sl.kind = Kind::None;
+            sl.prep.free();
+            return 1;
+        }
+
+        if (!batchable(sl.prep)) {
+            // Streaming, n>1, or empty prompt: serve immediately on the serial path.
+            // A streaming client must not wait for batch-mates to see its first token,
+            // so these never queue. `req` is still valid here, so the existing handler
+            // can do the whole job -- one extra JSON parse on the minority path is a
+            // far better trade than a second copy of the response writers.
+            sl.prep.free();
+            sl.kind = Kind::None;
+            (void)s_.handle(fd, &req);
+            http::Server::release(&req);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            sl.fd = -1;
+            return 1;
+        }
+
+        http::Server::release(&req);
+        ++resident_;
+        return 1;
+    }
+
+    // Main loop. Replaces the old strictly-serial serve_loop().
+    void run() noexcept {
+        const uint32_t W = width();
+        if (W < 2) {
+            // No batching: behaviour is exactly the old serve_loop().
+            while (!s_.stop_requested_) {
+                const int fd = s_.srv_.accept_client();
+                if (fd < 0) {
+                    if (errno == EINTR) continue;
+                    if (s_.stop_requested_) break;
+                    continue;
+                }
+                http::Request req;
+                char         rerr[192] = {0};
+                const int    rc        = s_.srv_.read_request(fd, &req, rerr, sizeof(rerr));
+                if (rc == 200) {
+                    (void)s_.handle(fd, &req);
+                } else if (rc == 400 || rc == 408 || rc == 413 || rc == 415 || rc == 500) {
+                    const char* code = (rc == 413) ? "payload_too_large"
+                                     : (rc == 415) ? "unsupported_media_type"
+                                     : (rc == 408) ? "timeout"
+                                                   : "bad_request";
+                    (void)http::Server::send_error(fd, rc, code, rerr[0] ? rerr : "malformed request");
+                }
+                http::Server::release(&req);
+                ::shutdown(fd, SHUT_RDWR);
+                ::close(fd);
+            }
+            s_.srv_.stop();
+            return;
+        }
+
+        std::fprintf(stderr,
+                     "[moksha-serve] batching: width <= %u (join window %u ms), lockstep decode\n",
+                     W, s_.opts_.batch_window_ms);
+        std::fflush(stderr);
+
+        const int window = static_cast<int>(s_.opts_.batch_window_ms);
+        for (;;) {
+            if (s_.stop_requested_) break;
+
+            // Nothing resident: block indefinitely for the first request.
+            if (resident_ == 0) {
+                if (admit_one() < 0) break;
+                if (resident_ == 0) continue; // it was served serially
+            }
+
+            // Fill the batch. After the first arrival we wait at most `window` ms for
+            // company, and stop waiting the moment the batch is full.
+            while (resident_ < W) {
+                const int rc = poll_listener(window);
+                if (rc <= 0) break;          // timeout (or error): dispatch what we have
+                if (admit_one() < 0) break;
+            }
+
+            if (resident_ < 2) {
+                for (uint32_t i = 0; i < resident_; ++i) {
+                    run_serial(slots_[i]);
+                    emit(slots_[i]);
+                }
+                resident_ = 0;
+                continue;
+            }
+
+            run_batched();
+            for (uint32_t i = 0; i < resident_; ++i) emit(slots_[i]);
+            resident_ = 0;
+        }
+        clear();
+        s_.srv_.stop();
+    }
+
+    // ---- decode -------------------------------------------------------------
+
+    // Prefill all resident slots, then decode them in lockstep through the batched
+    // engine entry point until every slot has produced its tokens.
+    void run_batched() noexcept {
+        const uint32_t W = resident_;
+        if (W < 2) return;
+
+        if (!moksha_batch_begin(s_.ctx_, W)) {
+            for (uint32_t i = 0; i < W; ++i) slots_[i].failed = true;
+            return;
+        }
+
+        const uint32_t V     = moksha_vocab_size(s_.ctx_);
+        const uint32_t max_c = moksha_max_context(s_.ctx_);
+        const int32_t  eos   = moksha_eos_token(s_.ctx_);
+
+        float* logits = static_cast<float*>(
+            std::malloc(static_cast<size_t>(W) * V * sizeof(float)));
+        float* one = static_cast<float*>(std::malloc(static_cast<size_t>(V) * sizeof(float)));
+        if (!logits || !one) {
+            std::free(logits);
+            std::free(one);
+            moksha_batch_end(s_.ctx_);
+            for (uint32_t i = 0; i < W; ++i) slots_[i].failed = true;
+            return;
+        }
+
+        // --- prefill each slot on its own (unchanged single-sequence routine) ---
+        for (uint32_t i = 0; i < W; ++i) {
+            Slot& s = slots_[i];
+            if (s.prep.n_prompt >= max_c) { s.failed = true; s.finished = true; continue; }
+
+            uint32_t want = s.prep.gp.max_tokens ? s.prep.gp.max_tokens
+                                                 : s_.opts_.default_max_tokens;
+            if (want > s_.opts_.max_tokens_cap) want = s_.opts_.max_tokens_cap;
+            // Leave room for this slot's own generation inside ITS window.
+            const uint32_t room = max_c / W;
+            if (s.prep.n_prompt + want >= room) {
+                want = (room > s.prep.n_prompt + 1u) ? (room - s.prep.n_prompt - 1u) : 1u;
+            }
+            s.want = want;
+
+            if (moksha_batch_prefill_slot(s_.ctx_, i, s.prep.ids, s.prep.n_prompt, one)
+                != MOKSHA_OK) {
+                s.failed   = true;
+                s.finished = true;
+                continue;
+            }
+            moksha_sample_params_t sp;
+            moksha_default_sample_params(&sp);
+            apply_params(s.prep.gp, &sp);
+            s.recent.seed(s.prep.ids, s.prep.n_prompt);
+
+            s.cur = moksha_sample(s_.ctx_, one, &sp, s.recent.buf, s.recent.n);
+            s.generated = 0;
+            s.finished  = false;
+        }
+
+        // --- lockstep decode ---------------------------------------------------
+        int32_t step_toks[4] = {0, 0, 0, 0};
+        char    text[4096];
+        for (;;) {
+            bool any = false;
+            for (uint32_t i = 0; i < W; ++i) {
+                if (!slots_[i].finished) { any = true; break; }
+            }
+            if (!any) break;
+
+            // A finished slot still has to supply a position; reuse its last token so
+            // the KV it appends is a plausible continuation rather than padding noise
+            // that could perturb a shared MoE routing decision.
+            for (uint32_t i = 0; i < W; ++i) {
+                step_toks[i] = slots_[i].finished ? (slots_[i].cur >= 0 ? slots_[i].cur : 0)
+                                                  : slots_[i].cur;
+            }
+
+            const uint32_t advanced = moksha_batch_decode_step(s_.ctx_, step_toks, logits);
+            if (advanced != W) {
+                for (uint32_t i = 0; i < W; ++i) {
+                    if (!slots_[i].finished) slots_[i].failed = true;
+                }
+                break;
+            }
+
+            for (uint32_t i = 0; i < W; ++i) {
+                Slot& s = slots_[i];
+                if (s.finished) continue;
+                float* lgt = logits + static_cast<size_t>(i) * V;
+
+                moksha_sample_params_t sp;
+                moksha_default_sample_params(&sp);
+                apply_params(s.prep.gp, &sp);
+                const int32_t next = moksha_sample(s_.ctx_, lgt, &sp, s.recent.buf, s.recent.n);
+
+                const int32_t emit_tok = s.cur;
+                if (!s.prep.gp.ignore_eos && emit_tok == eos) { s.finished = true; continue; }
+                size_t tlen = 0;
+                token_to_text(s_.ctx_, emit_tok, text, sizeof(text), &tlen);
+                if (tlen && contains_stop(s.prep.gp, text, tlen)) {
+                    s.finished = true;
+                    continue;
+                }
+                if (tlen) s.out.append(text, tlen);
+                s.out.n_tokens++;
+                s.recent.push(emit_tok);
+                s.generated++;
+                s.cur = next;
+                if (s.generated >= s.want) {
+                    s.finished    = true;
+                    s.out.finish  = "length";
+                }
+            }
+        }
+
+        std::free(logits);
+        std::free(one);
+        moksha_batch_end(s_.ctx_);
+    }
+};
+
+
+void OpenAIServer::serve_loop() noexcept {
+    CoScheduler sched(*this);
+    sched.run();
 }
 
 } // namespace moksha::server

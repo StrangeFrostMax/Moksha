@@ -14,9 +14,13 @@
 //   POST /v1/responses          501 — not implemented
 //
 // Design notes
-//   * Single-threaded accept loop, one request per connection. KV cache state is
-//     per-request: the context is reset before prefill, so concurrent SDK clients
-//     are serialized rather than corrupting each other's cache.
+//   * One request per connection, fully driven by a single thread. KV cache state is
+//     per-request: the context is reset before prefill, so requests never share state.
+//   * When `slot_count >= 2` AND the model can be multiplexed (no Gated-DeltaNet
+//     layers, context divides evenly), up to `batch_width` requests are decoded
+//     TOGETHER in one streamed weight pass (see CoScheduler in openai_server.cpp).
+//     The serial path is untouched and is still used for prefill, `n > 1`, streaming
+//     responses, and every model that cannot be multiplexed.
 //   * No TLS. Terminate TLS in front (nginx / Caddy / stunnel) for public exposure.
 //   * `--api-key` enables bearer auth; empty means the endpoint is unauthenticated.
 // ============================================================================
@@ -54,6 +58,28 @@ struct ServerOptions {
     SpecMode    spec_mode   = SpecMode::Auto;
     bool        spec_enabled = true;    // resolved from spec_mode at start(); read by generate()
     uint32_t    spec_draft_k = 0;       // 0 = leave the engine's --draft-k untouched
+
+    // ------------------------------------------------------------------------
+    // Multi-request decode batching (--slot-count).
+    //
+    // The engine has had bit-exact multi-sequence decode since Gate G9: B sequences
+    // share ONE streamed weight pass, so weight traffic per generated token falls by
+    // ~B while every slot's logits stay bit-identical to running it alone. None of
+    // that reached the server, which ran one request at a time and paid the full
+    // weight read per token.
+    //
+    // `slot_count` is what was reserved at moksha_open() (cfg.n_decode_slots) and is
+    // the ceiling on batch width: the exact-value islands are sized from it, so going
+    // wider runs off the end of those arrays. 1 disables batching entirely.
+    //
+    // `batch_window_ms` is the join window. A request that arrives while fewer than
+    // batch_width requests are resident waits up to this long for company, then the
+    // batch is dispatched short. It bounds added latency for a lone request; 0 means
+    // dispatch immediately with whatever is resident (batching then only helps when
+    // requests genuinely overlap).
+    // ------------------------------------------------------------------------
+    uint32_t slot_count      = 1;
+    uint32_t batch_window_ms = 3;
 };
 
 class OpenAIServer {
@@ -84,6 +110,10 @@ public:
     uint16_t port() const noexcept { return srv_.port(); }
 
 private:
+    // The batched-request scheduler lives in openai_server.cpp and drives the socket
+    // directly, so it needs this class's private scratch and options.
+    friend struct CoScheduler;
+
     bool handle(int fd, http::Request* req) noexcept;
     bool handle_stream(int fd, http::Request* req) noexcept;
 
@@ -92,6 +122,12 @@ private:
     bool route_completion(int fd, http::Request* req) noexcept;
     bool route_chat(int fd, http::Request* req) noexcept;
     bool route_not_implemented(int fd, const char* what) noexcept;
+
+    // Bearer-token gate, shared by the serial handler and the batched scheduler.
+    // Sends 401 itself when it refuses.
+    bool authorize(int fd, http::Request* req) noexcept;
+
+
 
     moksha_context* ctx_    = nullptr;
     ServerOptions   opts_{};
