@@ -344,4 +344,5 @@ effective passes per token.
 6. **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Activation Relevance Directory (`ARD v0.2`) Track A/B/C specification.
 7. **[`docs/DRAFTER_REFRESH_SPEC.md`](docs/DRAFTER_REFRESH_SPEC.md)** — Discard-Driven Offline Drafter Refresh (`v3.1`, RFC 8439 ChaCha20-Poly1305 AEAD).
 8. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
-9. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
+9. **[`docs/LARGE_MODEL_FEASIBILITY.md`](docs/LARGE_MODEL_FEASIBILITY.md)** — **Can a 100 GB dense or 400 GB MoE run on a 16 GB laptop?** Measured bandwidth, the arithmetic that answers it, and what actually binds (spoiler: bytes read per token, not RAM).
+10. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.

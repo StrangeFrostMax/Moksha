@@ -79,6 +79,15 @@ int main(int argc, char** argv) {
         s.arch = "qwen3moe"; s.n_layers = 24; s.d_model = 512; s.n_heads = 8; s.n_kv_heads = 4;
         s.n_ff = 1024; s.n_vocab = 8192; s.n_experts = 32; s.n_experts_used = 2;
         s.n_shared_experts = 1;
+    } else if (!std::strcmp(preset, "dense-1g")) {
+        // ~1 GB dense, llama-7B-shaped ratios (head_dim 64, 3 FFN matrices).
+        s.arch = "llama"; s.n_layers = 16; s.d_model = 2048; s.n_heads = 32; s.n_kv_heads = 8;
+        s.n_ff = 5632; s.n_vocab = 32768; s.n_experts = 0;
+    } else if (!std::strcmp(preset, "moe-2g")) {
+        // ~2 GB routed MoE, 64 experts / 8 used: the shape a 400 GB checkpoint has.
+        s.arch = "qwen3moe"; s.n_layers = 24; s.d_model = 2048; s.n_heads = 32; s.n_kv_heads = 8;
+        s.n_ff = 1536; s.n_vocab = 32768; s.n_experts = 64; s.n_experts_used = 8;
+        s.n_shared_experts = 1;
     } else {
         usage();
         return 2;
