@@ -92,7 +92,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 
 | # | Optimisation | State | Evidence | Missing |
 |---|---|---|---|---|
-| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED — but see caveat** | 30% fewer cold reads, **50.3→35.3 MiB** at 20% residency, logits bit-identical | **New (M5 work): heat ranking was WORSE than the v1.5 LFU\|LRU default on `moe-large` at 20% and 35% residency** (+0.9%, +8.8% misses), and better at 10% (−7.0%). The 30% headline was measured on a different fixture. Heat ranking is not a uniform win either; re-measure before treating it as the default-good choice |
+| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED — measured WORSE than v1.5** | The 30% / 50.3→35.3 MiB headline did **not** reproduce: on `moe-large` over 5–10 seeds, heat-first lost to plain LFU\|LRU at 10% (+1.3%), 20% (+4.0%) and 35% (+5.8%) residency, losing on every seed. Cause confirmed by direct call: heat sits in bits [56..40], so ordering is lexicographic by the EMA and outranks read age by 3 orders of magnitude | Mitigated only by `expert_policy_mask` defaulting to **0** — nobody gets this unless they ask. **M1b** (bit 4) is a measured alternative key (age above heat): −0.9% vs LFU at 20%, −0.2% at 35%, i.e. removes the harm without earning a feature. Kept as a separate mode because Gate J J2 asserts the opposite intent. See `docs/ARXIV_DEEP_DIVE.md` §7 |
 | M2 | Admission control | **SHIPPED** | cold miss streamed transiently instead of evicting | — |
 | M3 | Temporal lease | **SHIPPED** | `--expert-policy lease`, Gate J lease-reuse | — |
 | M4 | `--expert-pins K` | **SHIPPED** | `cfg.expert_policy_pins` | — |

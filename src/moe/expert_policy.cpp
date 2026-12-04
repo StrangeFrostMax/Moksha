@@ -191,6 +191,21 @@ uint64_t ExpertPolicy::victim_cost(uint32_t layer, uint32_t expert_id, uint64_t 
     // that heat cannot separate.
     const bool armed = cfg_.enable_temporal && s->lease_until != 0 &&
                        tick_le(static_cast<uint32_t>(s->last_seen), s->lease_until);
+    if (cfg_.band_heat_under_age) {
+        // Alternative key, opt-in via policy bit 4. Measured (docs/ARXIV_DEEP_DIVE.md §7):
+        // with heat in bits [56..40] the order is lexicographic by heat FIRST, so a small
+        // difference in a slow EMA outranks a large difference in read age. On `moe-large`
+        // that lost to plain LFU|LRU on every seed at 20-35% residency. This key puts read
+        // age on top and heat underneath as a tie-break, quantised to 8 bits so AGE ALWAYS
+        // WINS within its own scale -- which is why it is a separate mode rather than a
+        // replacement: it deliberately cannot protect a hot-but-ancient expert, and Gate J
+        // (J2) asserts exactly that protection for the default key. Both are kept; which is
+        // better depends on the routing distribution, and the numbers are in the doc.
+        constexpr uint32_t kBandingBits = 8;
+        const uint64_t heat_band = static_cast<uint64_t>(s->heat) >> (16 - kBandingBits);
+        return (age << (kBandingBits + 1)) | (armed ? (1ULL << kBandingBits) : 0ULL) |
+               (heat_band & ((1ULL << kBandingBits) - 1ULL));
+    }
     return (static_cast<uint64_t>(s->heat) << 40) | (armed ? (1ULL << 39) : 0ULL) |
            (age & 0xFFFFFFFFULL);
 }

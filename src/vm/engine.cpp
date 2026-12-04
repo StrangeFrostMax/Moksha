@@ -525,6 +525,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         epc.enable_temporal  = (cfg_.expert_policy_mask & 1u) != 0;
         epc.enable_balancing = (cfg_.expert_policy_mask & 2u) != 0;
         epc.enable_admission = (cfg_.expert_policy_mask & 4u) != 0;
+        // M1b (bit4): alternative victim key -- read age above heat. Requires balancing
+        // to be on, because it is the same victim_cost function.
+        epc.band_heat_under_age = (cfg_.expert_policy_mask & 16u) != 0;
         // M5 (bit3): forward/next-use victim selection. Turned on after the store is
         // initialised, because it needs n_layers_ x n_experts_ to size its stamp table.
         const bool want_forward_victim = (cfg_.expert_policy_mask & 8u) != 0;
