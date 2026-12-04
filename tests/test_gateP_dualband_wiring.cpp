@@ -335,9 +335,33 @@ int main() {
             volatile char* probe = new char[64];
             delete[] const_cast<char*>(probe);
             const unsigned long probe_delta = g_heap_allocs - probe_before;
+
+            // Sanitizer builds replace operator new with their own interceptor, so this
+            // override is bypassed and the counter stays at zero. That is a property of
+            // the instrument, not a code defect: report the limitation instead of
+            // failing, because a red sanitizer job teaches people to ignore the job.
+            // The assertion runs in the normal build, which is where it means something.
+#if defined(__SANITIZE_ADDRESS__)
+            const bool sanitized = true;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+            const bool sanitized = true;
+#  else
+            const bool sanitized = false;
+#  endif
+#else
+            const bool sanitized = false;
+#endif
+            if (probe_delta == 0 && sanitized) {
+                std::printf("  [P6] allocation counter unavailable under a sanitizer "
+                            "(its operator new interposes); heap assertion skipped\n");
+                moksha_close(ctx);
+                goto p6_skipped;
+            }
             CHECK(probe_delta >= 1,
-                  "P6 the allocation counter did not observe a deliberate allocation: "
-                  "the override is not linked in, so the zero below would be meaningless");
+                  "P6 the allocation counter did not observe a deliberate allocation in "
+                  "a NON-sanitizer build: the override is not linked in, so the zero "
+                  "below would be meaningless");
         }
         std::printf("  [P6] heap allocations across a calibrated decode window: %lu\n", during);
         CHECK(during == 0,
@@ -346,6 +370,7 @@ int main() {
               "calibration path makes the feature unusable on the platforms it targets.");
         moksha_close(ctx);
     }
+p6_skipped:;
 
 
     std::printf("=== ALL GATE P DUAL-BAND WIRING TESTS PASSED ===\n");
