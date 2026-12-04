@@ -19,6 +19,15 @@ Statement of scope: the engine's floor is **x86-64 with SSE2** or **ARMv8-A (AAr
 with `dotprod`, or **any** of the above plus a Vulkan device for the expert path. Below
 that the answer is architectural, not an optimisation.
 
+> **Correction, after reading Kraken-x.** Its `rv32/` component is an **RV32I+M
+> interpreter** (64 KiB of bounded memory, a bit-deterministic trace) used as a software
+> oracle for a tensor pipeline — *not* a RISC-V build target, and it explicitly "never runs
+> inside a transformer forward pass". So it does not contradict the table above: that
+> project does not run models on RV32 either. The reusable idea is the *shape* — a fixed
+> ISA as a drift-proof correctness oracle, versus our `ref_scalar`, which is only as stable
+> as the compiler that built it. Recorded as a proposal in `docs/KRAKEN_X_REVIEW.md` §1,
+> not adopted.
+
 ## 2. What is actually supported
 
 The supported set is exactly the CI matrix, which is the only definition that cannot rot:

@@ -22,6 +22,37 @@ MOKSHA_TARGET_AVX2 inline int32_t hsum256_i32(__m256i v) noexcept {
     return _mm_cvtsi128_si32(s);
 }
 
+// ---------------------------------------------------------------------------
+// TQ1_0 trit LUT.
+//
+// A TQ1_0 byte holds five base-3 digits, so digit n of a byte is a pure
+// function of (n, byte):
+//
+//     q          = (uint8_t)(byte * 3^n)      // deliberate uint8_t wrap
+//     magnitude  = ((uint16_t)q * 3u) >> 8    // 0..2
+//
+// Precomputing it turns two multiplies and a shift per weight into a gather --
+// and, more importantly, the table IS the reference expression evaluated once,
+// so the kernel cannot disagree with ref_scalar by a rounding differently
+// computed digit. The table is built once on first use and never written again.
+// ---------------------------------------------------------------------------
+MOKSHA_FORCE_INLINE const uint8_t (*trit_byte_lut() noexcept)[256] {
+    struct Table {
+        uint8_t v[5][256];
+        Table() noexcept {
+            static constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+            for (int n = 0; n < 5; ++n) {
+                for (int byte = 0; byte < 256; ++byte) {
+                    const uint8_t  q = static_cast<uint8_t>(byte * kPow3[n]);
+                    v[n][byte]       = static_cast<uint8_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                }
+            }
+        }
+    };
+    static const Table table{};
+    return table.v;
+}
+
 MOKSHA_FORCE_INLINE void unpack_q3_sc(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
     for (int j = 0; j < 8; ++j) {
         const uint8_t lo0 = scales[j] & 0x0F;
@@ -408,6 +439,115 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                     const int32_t x_sum = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16));
                     total += (dw * dx) * static_cast<float>(u_dot - x_sum);
                 }
+            }
+            y_out[r] = total;
+        }
+        return true;
+    }
+
+    // ========================================================================
+    // TQ1_0 — BitNet's 256-value ternary block, and the only format in the type
+    // enum with no vector dot at all. It fell through to ref_scalar, which
+    // dequantises all 256 weights to f32 and multiplies them: the exact
+    // anti-pattern this file exists to delete, on the format whose dot is the
+    // cheapest of any here (one f16 scale, no bias term, no auxiliary sum(x)
+    // sidecar, and no multiply in the inner loop).
+    //
+    // Layout (54 B) — note the 48 base-3 bytes are REUSED across digit groups,
+    // which is what makes the block fit in 54 bytes:
+    //
+    //   qs[0..31]  -> group n, 32 trits each, at n*32          (160 trits)
+    //   qs[32..47] -> group n, 16 trits each, at 160 + n*16     ( 80 trits)
+    //   qh[0..3]   -> group n<4, 4 trits each, at 240 + n*4     ( 16 trits)
+    //
+    // x_q8_K supplies 256 int8 values with ONE scale per block, so the whole
+    // block reduces to one integer sum and a single multiply — bit-identical to
+    // the reference, whose per-element `xi = u - 1` sum is the same integer
+    // value computed in a different order (both fit int32: |xi*x| <= 128, and
+    // 256 of those is 32768).
+    //
+    // x is never negated: `maddubs` takes an UNSIGNED first operand, so the 0..2
+    // magnitude rides there and subtracting sum(x) applies the -1. That also
+    // keeps x = -128 exact, which a sign_epi8 trick cannot.
+    // ========================================================================
+    if (w_type == GgmlType::TQ1_0) {
+        static_assert(sizeof(block_tq1_0) == 54, "TQ1_0 block layout changed");
+        static_assert(QK_K == 256, "TQ1_0 grouping assumes 256-value blocks");
+        static constexpr uint16_t kPow3[5] = {1, 3, 9, 27, 81};
+        const __m256i ones8      = _mm256_set1_epi8(1);
+        const uint8_t (*lut)[256] = trit_byte_lut();
+        const size_t nb           = k / 256;
+        alignas(32) uint8_t u_trits[256];
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* wb = reinterpret_cast<const block_tq1_0*>(w_base + r * row_bytes);
+            float total = 0.0f;
+            for (size_t b = 0; b < nb; ++b) {
+                if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[b].d)));
+                const float dx = x_q8k[b].d;
+                const int8_t* xq = x_q8k[b].qs;
+
+                // SIMD base-3 unpack, the same two-step the PTQ1_0 path above
+                // uses: widen to 16-bit lanes, multiply by 3^n, mask to a byte,
+                // multiply by 3 and take the high half. That is exactly
+                // ((uint8_t)(byte*3^n) * 3) >> 8, i.e. the reference magnitude,
+                // computed 16 lanes at a time instead of 1.
+                {
+                    // _mm_cvtepu8_epi16 widens EIGHT bytes to eight i16 lanes, so
+                    // the 32 bytes of qs[0..31] need four loads and two packus.
+                    const __m128i m_byte = _mm_set1_epi16(0x00FF);
+                    const __m128i mul3   = _mm_set1_epi16(3);
+                    const __m128i q0 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 0)));
+                    const __m128i q1 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 8)));
+                    const __m128i q2 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 16)));
+                    const __m128i q3 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 24)));
+                    const __m128i q4 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 32)));
+                    const __m128i q5 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 40)));
+                    for (int n = 0; n < 5; ++n) {
+                        const __m128i p = _mm_set1_epi16(static_cast<short>(kPow3[n]));
+                        const auto mag = [&](const __m128i q) {
+                            return _mm_srli_epi16(
+                                _mm_mullo_epi16(
+                                    _mm_and_si128(_mm_mullo_epi16(q, p), m_byte), mul3), 8);
+                        };
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + n * 32 + 0),
+                                        _mm_packus_epi16(mag(q0), mag(q1)));
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + n * 32 + 16),
+                                        _mm_packus_epi16(mag(q2), mag(q3)));
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + 160 + n * 16),
+                                        _mm_packus_epi16(mag(q4), mag(q5)));
+                    }
+                    for (int n = 0; n < 4; ++n) {
+                        const uint8_t g = lut[n][wb[b].qh[0]];
+                        const uint8_t h = lut[n][wb[b].qh[1]];
+                        const uint8_t i = lut[n][wb[b].qh[2]];
+                        const uint8_t j = lut[n][wb[b].qh[3]];
+                        u_trits[240 + n * 4 + 0] = g;
+                        u_trits[240 + n * 4 + 1] = h;
+                        u_trits[240 + n * 4 + 2] = i;
+                        u_trits[240 + n * 4 + 3] = j;
+                    }
+                }
+
+                __m256i acc = _mm256_setzero_si256();
+                __m256i xs  = _mm256_setzero_si256();
+                for (int c = 0; c < 8; ++c) {
+                    const __m256i u = _mm256_load_si256(
+                        reinterpret_cast<const __m256i*>(u_trits + c * 32));
+                    const __m256i x = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(xq + c * 32));
+                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), ones16));
+                    xs  = _mm256_add_epi32(xs,  _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones16));
+                }
+                const int32_t isum = hsum256_i32(acc) - hsum256_i32(xs);
+                total += (dw * dx) * static_cast<float>(isum);
             }
             y_out[r] = total;
         }
