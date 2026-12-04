@@ -158,6 +158,48 @@ sub-allocation overruns. Bounds are now asserted arithmetically.
 
 ---
 
+### F4b — `Gate J7c` pinned-slot check was vacuous on x86 (found via CI)
+
+`test_gateJ_adaptive_policy` went red on the ARM64 runner during PR #47 on:
+
+```
+[FAIL] test_gateJ_adaptive_policy.cpp:704: pinning lost more than 2% of the activation-ranking win
+```
+
+It passes 6/6 locally on x86-64 ×86 and 3/3 after the fix, so this was not reproducible on the
+development host — which is itself the finding. On x86 the diagnostic prints
+
+```
+[J7c] baseline noise=0 B, allowance=442368 B, admission delta=0 B
+      ... +pins cold=37048320 B
+```
+
+and `cold_rank` is **also** `37048320 B`: the pins change nothing, so
+`cold_pins <= cold_rank + 2%` was comparing a number with itself. The check could not fail on this
+host for the reason its message claims — it was only ever graded on a host where the pin set lands
+in a *different* layer, i.e. the ARM64 runner.
+
+Two things were wrong:
+
+1. **The tolerance was the wrong instrument.** The neighbouring checks are graded against
+   `cold_base` and that is correct for them, but `cold_pins` is a refinement of `cold_rank`, not of
+   the baseline; on ARM the extra cold traffic came from the host's slot-assignment order moving
+   the pin layer, which `cold_base`-relative noise does not model.
+2. **The comparison was unconditional.** It asserted a difference in a configuration where the
+   quantity being compared is bit-identical to its reference.
+
+Fixed by requiring the configuration to be *distinguishable* before grading it: if
+`cold_pins == cold_rank` **and** `miss_pins == miss_rank`, the pin set is a no-op on this host, the
+gate says so explicitly, and the baseline-relative bound (which still has teeth) remains. Where the
+pin set does move placement, the 2% refinement check runs as before. So the check is no longer
+vacuous *and* no longer fails for a reason unrelated to the code under test.
+
+This is the third instance of the same class of bug in this suite — an assertion whose message
+describes a mechanism it does not actually exercise (the other two are the `moksha_effective_layers`
+arithmetic check and the `0.00 ms > 0.00 ms` wall-clock check, both above). The pattern is worth
+naming: **an assertion that passes for the wrong reason is indistinguishable from a passing test
+until a second host runs it.**
+
 ### F5 — FIXED: sidecar payload was not integrity-checked
 
 | | |
