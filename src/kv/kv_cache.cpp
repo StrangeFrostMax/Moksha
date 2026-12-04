@@ -188,6 +188,24 @@ size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_le
         bytes += (1u + kMaxSpecSnapshots) * gdn_fl * sizeof(float);
     }
     bytes += static_cast<size_t>(n_tot) * 64 + 4096;
+    // Calibration capture buffer: one row per HEAD (see arm_capture_layer), sized for the
+    // longest sequence this cache can hold. This is not a per-token cost, but it IS a real
+    // allocation at open, and leaving it out of the estimator made an arena sized by this
+    // function too small by (n_heads - 1) * max_seq * 4 bytes.
+    // Only attention layers are capturable, so a pure-recurrent stack pays nothing and
+    // stays context-independent (H2 asserts that).
+    if (n_attn > 0) {
+        // A capture row is at most as long as the longest ATTENTION layer's ring, not the
+        // requested context: a sliding-window stack cannot produce a longer row than its
+        // window, and charging it 1M positions would break the "SWA KV stops growing"
+        // property the estimator exists to report.
+        uint32_t cap_max = 0;
+        for (uint32_t l = 0; l < n_tot; ++l) {
+            const uint32_t c = compute_layer_kv_cap(hp, l, eff_seq);
+            if (c > cap_max) cap_max = c;
+        }
+        bytes += static_cast<size_t>(cap_max) * (hp.n_heads ? hp.n_heads : 1u) * sizeof(float);
+    }
     return bytes;
 }
 
@@ -202,8 +220,9 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     cap_cap_   = max_seq_len_;
     cap_count_ = 0;
     cap_armed_ = false;
-    cap_buf_   = arena.alloc_array<float>(cap_cap_ ? cap_cap_ : 1u, kCacheLine);
-    if (!cap_buf_) return false;
+    // Capture buffer allocation is deferred until the per-layer caps are known: a row can
+    // be no longer than the longest attention layer's ring, so sizing it at max_seq_len
+    // would over-allocate by the context ratio on sliding-window models.
     const uint32_t kd = hp.head_dim;
     const uint32_t vd = hp.eff_v_head_dim();
     if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
@@ -245,6 +264,28 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     }
     total_pos_slots_ = pos_cur;
     kv_bytes_total_  = 0;
+
+    // [n_heads][cap_cap_]: a layer capture records every head's row at once (see
+    // arm_capture_layer). Allocated once at open like the rest of the cache -- not a
+    // per-token cost, and never for a stack with no attention layers.
+    {
+        uint32_t cap_max = 0;
+        for (uint32_t l = 0; l < n_kv_layers_; ++l) {
+            if (layer_caps_[l] > cap_max) cap_max = layer_caps_[l];
+        }
+        cap_cap_ = cap_max;
+        cap_row_ = cap_max ? cap_max : 1u;
+        cap_count_ = 0;
+        cap_armed_ = false;
+        if (n_attn_layers_ > 0) {
+            const size_t cap_floats = static_cast<size_t>(cap_row_) * (hp.n_heads ? hp.n_heads : 1u);
+            cap_buf_ = arena.alloc_array<float>(cap_floats, kCacheLine);
+            if (!cap_buf_) return false;
+            // It is cache-owned memory, so the live footprint must include it: a reporter
+            // that omits a real allocation is worse than one that reports slightly high.
+            kv_bytes_total_ += cap_floats * sizeof(float);
+        }
+    }
 
     if (total_pos_slots_ > 0) {
         const size_t k_pool_bytes = total_pos_slots_ * hp.n_kv_heads * k_vec_bytes_;
@@ -526,16 +567,23 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
             // unnormalised weight p_t; DualBandPlanner::observe normalises the row
             // itself, so accumulating p_t directly is equivalent to the softmax
             // element (the 1/l_prev factor is common to the whole row).
-            if (self->cap_armed_ && c->layer == self->cap_layer_ && h == self->cap_head_) {
+            if (self->cap_armed_ && c->layer == self->cap_layer_ &&
+                (self->cap_all_heads_ || h == self->cap_head_)) {
                 const uint32_t from_end = c->seq_pos - t;   // 0 = newest
                 if (from_end < self->cap_cap_) {
-                    self->cap_buf_[from_end] = p_t;
+                    float* row = self->cap_buf_ +
+                                 (self->cap_all_heads_ ? static_cast<size_t>(h) * self->cap_row_ : 0u);
+                    row[from_end] = p_t;
                     if (from_end + 1u > self->cap_count_) self->cap_count_ = from_end + 1u;
                 }
             }
         };
 
-        if (self->sparse_top_m_ > 0 && span > self->sparse_top_m_) {
+        // Budget for THIS head. With no per-head budget set this is exactly
+        // sparse_top_m_, so the global path is unchanged bit-for-bit.
+        const uint32_t top_m = self->head_top_m_set_ ? self->head_top_m(c->layer, h)
+                                                     : self->sparse_top_m_;
+        if (top_m > 0 && span > top_m) {
             MOKSHA_ALIGN64 float q_sketch_vec[kMaxHeadDim];
             const float* q_for_sketch = q_rot;
             if (self->k_mode_ == MOKSHA_KV_FP16 && (kd % 16 == 0)) {
@@ -548,7 +596,7 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
             uint32_t sparse_pos[KvFetchIndex::kMaxRecallM];
             const uint32_t n_sel = self->fetch_idx_.select_sparse_positions(
                 c->layer, kh, start_t, c->seq_pos, q_for_sketch, kd,
-                self->sparse_top_m_, sparse_pos);
+                top_m, sparse_pos);
 
             for (uint32_t idx = 0; idx < n_sel; ++idx) {
                 attend_pos(sparse_pos[idx], idx > 0);

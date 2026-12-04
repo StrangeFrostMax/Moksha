@@ -97,6 +97,11 @@ static constexpr uint16_t kInstFlagGdn        = 1u;
 static constexpr uint16_t kInstFlagMla        = 2u;
 static constexpr uint16_t kInstFlagFinalLoop  = 4u; // loop_idx == loop_count - 1 (and loop_count > 1)
 static constexpr uint16_t kInstFlagMidLoop    = 8u; // loop_idx <  loop_count - 1 (and loop_count > 1)
+// This instruction is the last pass over the window's final layer, i.e. the recurrence
+// is about to hand off to the trailing layers (or to FINAL_LOGITS). In a mid-band window
+// the loop boundary is NOT the end of the model, so a boundary action keyed on "last
+// layer of the model" would fire in the wrong place.
+static constexpr uint16_t kInstFlagLoopBoundary = 16u;
 
 struct NextNBindings {
     bool           enabled              = false;
@@ -126,6 +131,16 @@ struct ModelBindings {
     // Looped-Transformer execution metadata (depth recurrence over shared weights)
     uint32_t       loop_count       = 1;
     uint32_t       loop_span        = 0;     // Physical layers re-executed per pass
+    uint32_t       loop_first       = 0;     // inclusive window bounds (block/layer mode)
+    uint32_t       loop_last        = 0;     // inclusive
+    uint32_t       loop_layer_mode  = 0;     // 0 = block, 1 = per-layer
+    // Explicit execution order: `n_layers` prefix + `loop_count` passes over the window
+    // + suffix. Both the decode walk and the batched prefills consume this list, so the
+    // looped geometry is defined in exactly one place.
+    uint16_t*      layer_order      = nullptr;
+    uint16_t*      layer_pass       = nullptr;
+    uint16_t*      layer_flags      = nullptr;   // kInstFlag* for each entry of layer_order
+    uint32_t       n_layer_order    = 0;
     bool           loop_renorm      = false; // output_norm between passes
     const float*   loop_mid_w_f32   = nullptr; // [d_model] mid-loop scale or NULL
     const float*   loop_final_w_f32 = nullptr; // [d_model] final-loop scale or NULL
@@ -135,6 +150,9 @@ struct ModelBindings {
 struct LoopConfig {
     uint32_t    loop_count      = 1;       // Number of passes over the spanned stack
     uint32_t    loop_mid_layers = 0;       // 0 = whole stack; >0 = loop only the first N layers
+    uint32_t    loop_start      = 0;       // inclusive first layer of the recurrence window
+    uint32_t    loop_end        = 0;       // inclusive last layer; 0 = through the last layer
+    uint32_t    loop_layer_mode = 0;       // 0 = block (whole window per pass), 1 = per layer
     bool        loop_renorm     = false;   // Re-apply output_norm between passes
     const char* loop_last_weight_name = nullptr; // Optional GGUF 1-D F32 [d_model] scale
     const char* loop_mid_weight_name  = nullptr; // Optional GGUF 1-D F32 [d_model] scale

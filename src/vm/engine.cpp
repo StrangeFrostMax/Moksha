@@ -168,8 +168,20 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
 
     // Looped-Transformer effective depth (parameter count is unchanged by looping)
     const uint32_t loop_count = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
+    // Same window arithmetic as compile_model_bytecode: explicit [start,end) wins, then
+    // the legacy prefix spelling, then the whole stack. Kept in lockstep deliberately --
+    // if these two disagree the planner reports an effective depth the engine never runs.
     uint32_t loop_span = hp.n_layers;
-    if (cfg.loop_mid_layers > 0u && cfg.loop_mid_layers < hp.n_layers) loop_span = cfg.loop_mid_layers;
+    if (cfg.loop_start > 0u || cfg.loop_end > 0u) {
+        uint32_t w0 = cfg.loop_start;
+        uint32_t w1 = (cfg.loop_end > 0u) ? (cfg.loop_end - 1u)
+                                          : (hp.n_layers ? hp.n_layers - 1u : 0u);
+        if (w1 >= hp.n_layers) w1 = hp.n_layers ? hp.n_layers - 1u : 0u;
+        if (w0 > w1) { w0 = 0; w1 = hp.n_layers ? hp.n_layers - 1u : 0u; }
+        loop_span = (w1 - w0) + 1u;
+    } else if (cfg.loop_mid_layers > 0u && cfg.loop_mid_layers < hp.n_layers) {
+        loop_span = cfg.loop_mid_layers;
+    }
     // Effective depth per token = looped passes + trailing layers that run exactly once.
     const uint32_t trailing = (hp.n_layers > loop_span) ? (hp.n_layers - loop_span) : 0u;
     p.loop_unroll = (hp.n_layers == 0) ? 1u : ((loop_span * loop_count) + trailing);
@@ -440,6 +452,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     LoopConfig loop_cfg;
     loop_cfg.loop_count            = cfg_.loop_count ? cfg_.loop_count : 1u;
     loop_cfg.loop_mid_layers       = cfg_.loop_mid_layers;
+    loop_cfg.loop_start            = cfg_.loop_start;
+    loop_cfg.loop_end              = cfg_.loop_end;
+    loop_cfg.loop_layer_mode       = (cfg_.loop_layer_mode > 1u) ? 1u : cfg_.loop_layer_mode;
     loop_cfg.loop_renorm           = cfg_.loop_renorm;
     loop_cfg.loop_last_weight_name = cfg_.loop_last_weight;
     loop_cfg.loop_mid_weight_name  = cfg_.loop_mid_weight;
@@ -450,14 +465,28 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     }
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
     loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
+    loop_first_  = bindings_.loop_first;
+    loop_last_   = bindings_.loop_last;
+    loop_layer_mode_ = bindings_.loop_layer_mode;
     loop_renorm_ = bindings_.loop_renorm;
+    loop_replay_kv_ = (cfg_.loop_replay_kv != 0u) && (loop_count_ > 1u);
+    if (loop_replay_kv_) {
+        // One K/V row per looped layer, held aside on the first pass so the recurrence
+        // attends over the key/value it actually wrote rather than over a recomputed
+        // replacement for the same position.
+        const size_t hd_f = static_cast<size_t>(hp_.n_kv_heads) *
+                            (static_cast<size_t>(hp_.head_dim) + hp_.eff_v_head_dim());
+        loop_kv_save_ = arena_.alloc_array<float>(hd_f * loop_span_ + 1u, kCacheLine);
+        if (!loop_kv_save_) return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
     loop_reinject_ = cfg_.loop_reinject;
     loop_reinject_alpha_ = (cfg_.loop_reinject_alpha > 0.0f) ? cfg_.loop_reinject_alpha : 0.5f;
     loop_mid_w_   = bindings_.loop_mid_w_f32;
     loop_final_w_ = bindings_.loop_final_w_f32;
     // Effective depth per token = looped passes + trailing layers that run exactly once.
-    loop_unroll_ = loop_count_ * loop_span_ +
-                   ((hp_.n_layers > loop_span_) ? (hp_.n_layers - loop_span_) : 0u);
+    // Effective depth per token: the looped window runs loop_count times (block or layer
+    // mode -- same instruction count), everything outside it runs once.
+    loop_unroll_ = loop_count_ * loop_span_ + (hp_.n_layers - loop_span_);
     loop_pass_   = 0;
     if (loop_count_ > kMaxLoopPasses) {
         std::snprintf(last_err_, sizeof(last_err_),
@@ -496,6 +525,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     band_planner_.init(arena_);
     band_planner_ready_ = true;
     kv_autotune_scratch_ = arena_.alloc_array<float>(DualBandPlanner::kMaxPositions, kCacheLine);
+    head_budget_ = arena_.alloc_array<uint32_t>(
+        static_cast<size_t>(hp_.n_layers ? hp_.n_layers : 1u) * (hp_.n_heads ? hp_.n_heads : 1u));
+    if (!head_budget_) return MOKSHA_ERR_OUT_OF_MEMORY;
     // Early-exit comparison buffer. Allocated unconditionally (one d_model array) so the
     // enabled check stays a single bool and no path allocates after freeze().
     ee_prev_h_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
@@ -1340,7 +1372,12 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             std::memcpy(vh_d, up_h + hp_.qk_nope_head_dim, vd * sizeof(float));
         }
 
-        kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        loop_kv_store(lb.layer_idx, loop_pass_, k_buf_, v_buf_);
+        // On a replay pass the row is restored from the first pass instead of being
+        // recomputed: the same keys and values the cache already holds.
+        if (!loop_kv_load(lb.layer_idx, loop_pass_, k_buf_, v_buf_)) {
+            kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        }
         if (!read_out) return true;   // projection half only: KV row written, no read-out
         kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
     } else if (lb.is_gdn) {
@@ -1498,7 +1535,12 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
                                 seq_pos, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
         }
 
-        kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        loop_kv_store(lb.layer_idx, loop_pass_, k_buf_, v_buf_);
+        // On a replay pass the row is restored from the first pass instead of being
+        // recomputed: the same keys and values the cache already holds.
+        if (!loop_kv_load(lb.layer_idx, loop_pass_, k_buf_, v_buf_)) {
+            kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        }
         if (!read_out) return true;   // projection half only: KV row written, no read-out
         kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
 
@@ -1517,6 +1559,44 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += lb.o_bias_f32[i];
     }
     return true;
+}
+
+// Loop K/V replay (v1.8).
+//
+// WHY THIS EXISTS. A looped attention layer visits the same position more than once per
+// token. Without help it calls store_kv() on every visit, so the second visit OVERWRITES
+// the key/value the first visit wrote -- and every earlier token that was prefilled
+// against the first version now attends over a value it never saw. The cache stops being
+// a record of what was computed.
+//
+// So: on the FIRST pass over a looped layer the row is saved aside; on later passes the
+// recomputed row is replaced by the saved one, which makes the recurrence read the same
+// K/V it wrote (the "reuse the first pass's keys and values" trick).
+//
+// Cost: one row per looped layer (n_kv_heads * (hd + vd) floats), allocated at open.
+// Off unless cfg.loop_replay_kv is set: with it off the overwrite still happens, and that
+// is a measured difference, not an assumed-benign one.
+bool MokshaEngine::loop_kv_load(uint32_t layer, uint32_t pass,
+                                float* k_io, float* v_io) noexcept {
+    if (!loop_replay_kv_ || pass == 0u || !loop_kv_save_) return false;
+    if (layer < loop_first_ || layer > loop_last_) return false;
+    const size_t n_k = static_cast<size_t>(hp_.n_kv_heads) * hp_.head_dim;
+    const size_t n_v = static_cast<size_t>(hp_.n_kv_heads) * hp_.eff_v_head_dim();
+    const float* row = loop_kv_save_ + static_cast<size_t>(layer - loop_first_) * (n_k + n_v);
+    std::memcpy(k_io, row, n_k * sizeof(float));
+    std::memcpy(v_io, row + n_k, n_v * sizeof(float));
+    return true;
+}
+
+void MokshaEngine::loop_kv_store(uint32_t layer, uint32_t pass,
+                                 const float* k_in, const float* v_in) noexcept {
+    if (!loop_replay_kv_ || pass != 0u || !loop_kv_save_) return;
+    if (layer < loop_first_ || layer > loop_last_) return;
+    const size_t n_k = static_cast<size_t>(hp_.n_kv_heads) * hp_.head_dim;
+    const size_t n_v = static_cast<size_t>(hp_.n_kv_heads) * hp_.eff_v_head_dim();
+    float* row = loop_kv_save_ + static_cast<size_t>(layer - loop_first_) * (n_k + n_v);
+    std::memcpy(row, k_in, n_k * sizeof(float));
+    std::memcpy(row + n_k, v_in, n_v * sizeof(float));
 }
 
 void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
@@ -1918,6 +1998,15 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
     for (uint32_t pc = 0; pc < bindings_.n_insts; ++pc) {
         const BytecodeInst& inst = bindings_.program[pc];
         if (inst.op == OpCode::HALT) break;
+        // Which pass of the recurrence this instruction belongs to. Set on every LAYER
+        // instruction, not only at boundaries: the K/V replay decision (first visit vs
+        // re-visit) is made inside the attention path, far below the boundary handling,
+        // and a stale pass index there silently turns replay into a no-op -- which looks
+        // exactly like "replay does not help".
+        if (inst.op == OpCode::LAYER_ATTN_BLOCK || inst.op == OpCode::LAYER_MOE_FFN ||
+            inst.op == OpCode::LAYER_DENSE_FFN) {
+            loop_pass_ = inst.loop_idx;
+        }
 
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
@@ -1965,11 +2054,15 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         }
 
         // Looped-Transformer: at the boundary of each non-final pass, apply the optional
-        // loop scale / renorm to the residual stream before the next pass re-enters layer 0.
+        // loop scale / renorm to the residual stream before the next pass re-enters the
+        // window. The boundary is where the compiler says it is (kInstFlagLoopBoundary),
+        // not "layer loop_span_-1": with a mid-band window the last looped layer is not
+        // the last layer of the span, and in per-layer mode there is no block boundary
+        // at all. Keying on the flag is what lets both modes share this code.
         if (loop_count_ > 1u && loop_span_ > 0u &&
+            ((inst.flags & kInstFlagLoopBoundary) != 0u) &&
             ((inst.flags & kInstFlagMidLoop) != 0u) &&
-            (inst.layer_idx + 1u == loop_span_) && (inst.op == OpCode::LAYER_DENSE_FFN ||
-                                                    inst.op == OpCode::LAYER_MOE_FFN)) {
+            (inst.op == OpCode::LAYER_MOE_FFN || inst.op == OpCode::LAYER_DENSE_FFN)) {
             loop_pass_ = inst.loop_idx;
             apply_loop_boundary(h_cur_, /*is_final=*/false);
             if (loop_reinject_ && loop_emb_) {
@@ -2090,10 +2183,15 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                           tokens[b], pf_h_ + static_cast<size_t>(b) * hp_.d_model);
     }
 
-    const uint32_t loop_passes = loop_count_ ? loop_count_ : 1u;
-    const uint32_t loop_depth  = loop_span_ ? loop_span_ : hp_.n_layers;
-    for (uint32_t pass = 0; pass < loop_passes; ++pass) {
-    for (uint32_t l = 0; l < loop_depth; ++l) {
+    // One execution list, built by the compiler (see bytecode.cpp). It covers the prefix
+    // before the recurrence window, loop_count passes over the window in whichever mode
+    // was asked for, and the suffix -- so the geometry is defined once and this loop does
+    // not need to know which of the three placements is in force.
+    const uint32_t n_exec = bindings_.n_layer_order;
+    for (uint32_t ei = 0; ei < n_exec; ++ei) {
+        const uint32_t pass = bindings_.layer_pass[ei];
+        const uint32_t l    = bindings_.layer_order[ei];
+        loop_pass_ = pass;
         loop_pass_ = pass;
         ++stats_.layer_passes_executed;   // counted, not inferred from loop_count_
         const LayerBindings& lb = bindings_.layers[l];
@@ -2254,7 +2352,6 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
             }
         }
     }
-    } // loop pass
     loop_pass_ = 0;
 
     if (dense_store_.enabled()) {
@@ -2310,10 +2407,15 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
     // Looped-Transformer: re-execute the spanned stack `loop_count_` times over the same
     // weights (identical RAM / disk footprint, deeper effective network).
-    const uint32_t loop_passes = loop_count_ ? loop_count_ : 1u;
-    const uint32_t loop_depth  = loop_span_ ? loop_span_ : hp_.n_layers;
-    for (uint32_t pass = 0; pass < loop_passes; ++pass) {
-    for (uint32_t l = 0; l < loop_depth; ++l) {
+    // One execution list, built by the compiler (see bytecode.cpp). It covers the prefix
+    // before the recurrence window, loop_count passes over the window in whichever mode
+    // was asked for, and the suffix -- so the geometry is defined once and this loop does
+    // not need to know which of the three placements is in force.
+    const uint32_t n_exec = bindings_.n_layer_order;
+    for (uint32_t ei = 0; ei < n_exec; ++ei) {
+        const uint32_t pass = bindings_.layer_pass[ei];
+        const uint32_t l    = bindings_.layer_order[ei];
+        loop_pass_ = pass;
         loop_pass_ = pass;
         ++stats_.layer_passes_executed;   // counted, not inferred from loop_count_
         const LayerBindings& lb = bindings_.layers[l];
@@ -2587,7 +2689,6 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             }
         }
     }
-    } // loop pass
     loop_pass_ = 0;
 }
 
@@ -4153,6 +4254,95 @@ void MokshaEngine::kv_autotune_collect() noexcept {
 
 
 // ============================================================================
+// Per-head recall budgets (v1.8) -- the sweep that makes them measured
+//
+// The v1.7 path above calibrates ONE head (0,0) and writes ONE global number, because
+// `DualBandPlanner` is fed from a single capture slot and `sparse_top_m` is a scalar.
+// The planner itself has always been capable of more: `suggest_far_budget` is a pure
+// function of the observed histogram. What was missing was a way to observe a head
+// other than 0/0 and to keep the answer per head.
+//
+// Both now exist. `arm_capture_layer` records every head of a layer in one forward
+// pass, and `KvCache::set_head_top_m` stores a budget per (layer, head). The sweep
+// below pays the forward pass once per LAYER, not per head: for each layer it runs the
+// caller's decode step with that layer armed, then derives one budget per head from
+// that head's own row.
+//
+// The captured rows come from ONE forward pass, so the batch of decode steps is run in
+// one go rather than rewound per layer. That is deliberately not a per-layer fresh
+// context: rewinding the KV cache per layer would need a full checkpoint per layer,
+// and the whole point of this path is that measurement stays affordable.
+// ============================================================================
+
+moksha_status_t MokshaEngine::kv_calib_head_begin(uint32_t layer, uint32_t head) noexcept {
+    if (!band_planner_ready_ || !kv_autotune_scratch_) return MOKSHA_ERR_CONTRACT_FAIL;
+    if (layer >= hp_.n_layers || head >= hp_.n_heads) return MOKSHA_ERR_INVALID_ARG;
+    head_sweep_.layer = layer;
+    head_sweep_.head  = head;
+    band_planner_.reset();
+    kv_.arm_capture(layer, head);
+    return MOKSHA_OK;
+}
+
+// Run `steps` decode steps with the given layer armed, then size each head of that
+// layer. Returns the number of heads sized. No budget is written here: the caller
+// decides when to apply, because moving a recall budget changes logits.
+uint32_t MokshaEngine::kv_calib_size_layer(uint32_t layer, uint32_t steps,
+                                           void* user, moksha_kv_step_fn step) noexcept {
+    if (!band_planner_ready_ || !kv_autotune_scratch_ || !step) return 0;
+    if (layer >= hp_.n_layers || steps == 0) return 0;
+    kv_.arm_capture_layer(layer);
+    for (uint32_t i = 0; i < steps; ++i) {
+        if (step(user, i) != MOKSHA_OK) { kv_.disarm_capture(); return 0; }
+    }
+    kv_.disarm_capture();
+    if (kv_.capture_count() < 2) return 0;
+
+    const uint32_t span = kv_.capture_count();
+    uint32_t sized = 0;
+    for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+        float* row = kv_autotune_scratch_;
+        const uint32_t n = kv_.capture_take_head(h, row, band_planner_.kMaxPositions);
+        if (n < 2) continue;
+        for (uint32_t i = 0; i < n / 2u; ++i) {   // newest-first -> oldest-first
+            const float t = row[i];
+            row[i] = row[n - 1u - i];
+            row[n - 1u - i] = t;
+        }
+        band_planner_.reset();
+        band_planner_.observe(row, n);
+        const uint32_t near_w = band_planner_.suggest_near_window(0.90f, n);
+        uint32_t budget = band_planner_.suggest_far_budget(0.95f, near_w, n);
+        if (budget > KvCache::kMaxRecall()) budget = KvCache::kMaxRecall();
+        head_budget_[layer * hp_.n_heads + h] = budget;
+        head_sweep_.budget = budget;
+        head_sweep_.near_w = near_w;
+        head_sweep_.near_mass = band_planner_.near_mass_fraction(near_w);
+        sized++;
+    }
+    if (span) { /* keep span for callers that log it */ }
+    head_sweep_.done += sized ? 1u : 0u;
+    head_sweep_.sized += sized;
+    return sized;
+}
+
+void MokshaEngine::kv_calib_end() noexcept { kv_.disarm_capture(); }
+
+uint32_t MokshaEngine::kv_calib_apply() noexcept {
+    if (!head_budget_) return 0;
+    uint32_t applied = 0;
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+            const uint32_t b = head_budget_[static_cast<size_t>(l) * hp_.n_heads + h];
+            if (b == 0) continue;
+            kv_.set_head_top_m(l, h, b);
+            applied++;
+        }
+    }
+    return applied;
+}
+
+// ============================================================================
 // Dynamic depth / early exit (v1.8)
 //
 // WHAT THIS IS. A measured convergence criterion on the residual stream: after each
@@ -4332,6 +4522,10 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_count              = 1;
     cfg->loop_mid_layers         = 0;
     cfg->loop_renorm             = false;
+    cfg->loop_start              = 0;
+    cfg->loop_end                = 0;
+    cfg->loop_layer_mode         = 0;
+    cfg->loop_replay_kv          = 0;
     cfg->loop_reinject           = false;
     cfg->loop_reinject_alpha     = 0.5f;
     cfg->loop_last_weight        = nullptr;
@@ -4669,6 +4863,32 @@ uint32_t moksha_early_exit_depth(const moksha_context_t* ctx) {
 moksha_status_t moksha_kv_autotune_begin(moksha_context_t* ctx, uint32_t steps) {
     if (!ctx) return MOKSHA_ERR_INVALID_ARG;
     return ctx->impl.kv_autotune_begin(steps);
+}
+
+uint32_t moksha_kv_calib_layer(moksha_context_t* ctx, uint32_t layer, uint32_t steps,
+                               void* user, moksha_kv_step_fn step) {
+    if (!ctx) return 0;
+    return ctx->impl.kv_calib_size_layer(layer, steps, user, step);
+}
+
+uint32_t moksha_kv_calib_apply(moksha_context_t* ctx) {
+    if (!ctx) return 0;
+    return ctx->impl.kv_calib_apply();
+}
+
+uint32_t moksha_kv_head_top_m(const moksha_context_t* ctx, uint32_t layer, uint32_t head) {
+    if (!ctx) return 0;
+    const uint32_t* b = ctx->impl.kv_calib_budgets();
+    if (!b) return 0;
+    // Bounds come from the live cache, which already knows the model's shape.
+    if (layer >= ctx->impl.kv_debug().hparams().n_layers) return 0;
+    if (head >= ctx->impl.kv_debug().hparams().n_heads) return 0;
+    return b[static_cast<size_t>(layer) * ctx->impl.kv_debug().hparams().n_heads + head];
+}
+
+bool moksha_kv_head_budgets_active(const moksha_context_t* ctx) {
+    if (!ctx) return false;
+    return ctx->impl.kv_debug().head_top_m_set();
 }
 
 moksha_status_t moksha_set_kv_top_m(moksha_context_t* ctx, uint32_t top_m) {

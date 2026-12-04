@@ -99,6 +99,38 @@ typedef struct moksha_config {
     // ------------------------------------------------------------------------
     uint32_t           loop_count;             // 1 (default) = standard non-looped execution
     uint32_t           loop_mid_layers;        // 0 = whole stack; >0 = loop only first N layers
+    // ------------------------------------------------------------------------
+    // WHERE the recurrence goes (v1.8). `loop_mid_layers` could only ever loop a
+    // PREFIX (layers 0..N-1), which is the one placement the literature says is worst:
+    // the first layers read tokens into representations and the last layers write
+    // representations back out to a prediction, and re-running either of those is
+    // re-doing work that is already finished. The middle is the part that refines.
+    //
+    //   loop_start / loop_end : inclusive layer window [start, end] that is re-executed.
+    //                           loop_end = 0 means "to the last layer". Both 0 = whole
+    //                           stack (previous behaviour, unchanged).
+    //   loop_layer_mode       : 0 block  (L_a..L_b applied K times as a unit)
+    //                           1 layer  (each layer L_i applied K times before L_i+1)
+    //                           Block is the default for dense models. Layer mode is what
+    //                           MoE checkpoints need: in block mode every MoE layer in the
+    //                           window re-routes from a perturbed hidden state each pass,
+    //                           and the accumulated routing noise swamps the refinement.
+    //                           Layer mode computes the gating decision once per layer and
+    //                           applies that mixture K times.
+    //   loop_replay_kv        : 1 = the recurrence re-reads the K/V written on its first
+    //                           pass instead of overwriting the cache with recomputed
+    //                           ones. Without this, looping an attention layer at a
+    //                           position it has already visited rewrites that position's
+    //                           key/value, so every earlier token's cache entry is
+    //                           replaced by a value that was never attended over. Off by
+    //                           default because it costs a snapshot of every looped
+    //                           layer's K/V row; when it is off the overwrite still
+    //                           happens and the result is measured, not assumed benign.
+    // ------------------------------------------------------------------------
+    uint32_t           loop_start;
+    uint32_t           loop_end;               // inclusive; 0 = through the last layer
+    uint32_t           loop_layer_mode;        // 0 = block, 1 = per-layer
+    uint32_t           loop_replay_kv;
     bool               loop_renorm;
     // LOOM-style input re-injection (arXiv 2610.01153). Between loop passes, add the
     // token embedding back into the residual stream weighted by `loop_reinject_alpha`.
@@ -357,6 +389,11 @@ typedef struct moksha_early_exit_config {
 
 void moksha_early_exit_default(moksha_early_exit_config_t* out);
 
+// Callback for one decode step during a per-head calibration sweep. `user` is the
+// caller's opaque pointer, `step_index` counts from 0 within the current window.
+// Returning anything other than MOKSHA_OK aborts the window with no budgets written.
+typedef moksha_status_t (*moksha_kv_step_fn)(void* user, uint32_t step_index);
+
 typedef enum moksha_kv_autotune_state {
     MOKSHA_KV_AUTOTUNE_OFF   = 0,
     MOKSHA_KV_AUTOTUNE_READY = 1,   // calibrated, suggestion available, not applied
@@ -383,6 +420,32 @@ uint32_t         moksha_kv_autotune_suggest(const moksha_context_t* ctx);
 float            moksha_kv_autotune_near_mass(const moksha_context_t* ctx);
 moksha_kv_autotune_state_t moksha_kv_autotune_state(const moksha_context_t* ctx);
 uint32_t         moksha_kv_bytes(const moksha_context_t* ctx);      // Live KV cache footprint
+
+// ---------------------------------------------------------------------------
+// Per-head recall budgets (v1.8)
+//
+// Why this exists: `moksha_kv_autotune_*` above calibrates ONE head and writes ONE
+// number, because the planner was fed from a single capture slot. Attention heads are
+// not interchangeable -- retrieval heads carry most of the non-local mass and local
+// heads carry almost none -- so a single budget is simultaneously too generous for one
+// and too thin for the other. These calls keep the answer per (layer, head).
+//
+// The sweep runs the caller's decode step once per LAYER (every head of that layer is
+// captured in the same pass), sizes each head from its own row, and writes nothing
+// until `moksha_kv_calib_apply`. Applying changes which far positions attention sees,
+// therefore it changes logits -- same contract as the global path, and the same reason
+// nothing here is automatic.
+// ---------------------------------------------------------------------------
+// Size every head of `layer`: runs `steps` decode steps via `step`, then stores one
+// budget per head. Returns the number of heads sized (0 = nothing observed).
+uint32_t         moksha_kv_calib_layer(moksha_context_t* ctx, uint32_t layer, uint32_t steps,
+                                       void* user, moksha_kv_step_fn step);
+// Publish the measured per-head budgets to the live cache. Returns heads applied.
+uint32_t         moksha_kv_calib_apply(moksha_context_t* ctx);
+// Budget measured for one head (0 if that head never went through a sweep).
+uint32_t         moksha_kv_head_top_m(const moksha_context_t* ctx, uint32_t layer, uint32_t head);
+// True once any per-head budget is live, i.e. attention no longer uses one global number.
+bool             moksha_kv_head_budgets_active(const moksha_context_t* ctx);
 
 // Tokenize UTF-8 text into out_tokens (returns token count, or negative status on error)
 int32_t          moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t text_len,

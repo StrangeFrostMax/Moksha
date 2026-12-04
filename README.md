@@ -128,7 +128,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`22/22` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`24/24` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -354,3 +354,5 @@ effective passes per token.
 8. **[`docs/DENSE_STREAMING_SPEC.md`](docs/DENSE_STREAMING_SPEC.md)** — Unified Information-Proportional MoE & Dense Execution (`DensePingPongStore`, Split-Plane Bitplanes & `RAM-Spine`).
 9. **[`docs/LARGE_MODEL_FEASIBILITY.md`](docs/LARGE_MODEL_FEASIBILITY.md)** — **Can a 100 GB dense or 400 GB MoE run on a 16 GB laptop?** Measured bandwidth, the arithmetic that answers it, and what actually binds (spoiler: bytes read per token, not RAM).
 10. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
+11. **[`docs/LOOP_PLACEMENT.md`](docs/LOOP_PLACEMENT.md)** — Where the recurrence goes: why a mid-band window is the placement the literature supports, block vs per-layer iteration for MoE, and K/V replay. Includes what is measured and what is not.
+12. **[`docs/KV_PER_HEAD_BUDGETS.md`](docs/KV_PER_HEAD_BUDGETS.md)** — Per-head KV recall budgets: why one scalar for the whole model was wrong, and what the sweep measures.

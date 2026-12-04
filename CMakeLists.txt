@@ -181,6 +181,8 @@ foreach(t
     test_gateR_dynamic_depth
     test_gateS_checkpoint_contract
     test_gateT_forward_eviction
+    test_gateU_per_head_kv
+    test_gateV_loop_placement
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
