@@ -170,6 +170,7 @@ foreach(t
     test_gateN_expert_substitution
     test_gateO_policy_liveness
     test_gateP_dualband_wiring
+    test_gateQ_sidecar_planes
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

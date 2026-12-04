@@ -118,7 +118,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateM_batched_moe \
 	$(BIN_DIR)/test_gateN_expert_substitution \
 	$(BIN_DIR)/test_gateO_policy_liveness \
-	$(BIN_DIR)/test_gateP_dualband_wiring
+	$(BIN_DIR)/test_gateP_dualband_wiring \
+	$(BIN_DIR)/test_gateQ_sidecar_planes
 
 .PHONY: all tools tests check check-asan clean
 
@@ -192,6 +193,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateN_expert_substitution
 	$(BIN_DIR)/test_gateO_policy_liveness
 	$(BIN_DIR)/test_gateP_dualband_wiring
+	$(BIN_DIR)/test_gateQ_sidecar_planes
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
