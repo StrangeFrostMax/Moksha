@@ -13,6 +13,7 @@
 #include "src/gguf/gguf_reader.h"
 #include "src/kernels/dispatch.h"
 #include "src/kernels/vulkan/vk_loader.h"
+#include "src/kv/dual_band.h"
 #include "src/kv/kv_cache.h"
 #include "src/moe/dense_pingpong_store.h"
 #include "src/moe/expert_index.h"
@@ -122,6 +123,16 @@ public:
     uint64_t        trim_memory(uint64_t target_free_bytes) noexcept;
     void            reset_kv() noexcept;
     void            get_stats(moksha_stats_t* out_stats) const noexcept;
+
+    // Adaptive KV recall budget. See include/moksha.h for the contract.
+    moksha_status_t kv_autotune_begin(uint32_t steps) noexcept;
+    void            kv_autotune_arm() noexcept;      // before the forward pass
+    void            kv_autotune_collect() noexcept;  // after it
+    uint32_t        kv_autotune_suggest() const noexcept { return kv_autotune_.suggest; }
+    float           kv_autotune_near_mass() const noexcept { return kv_autotune_.near_mass; }
+    moksha_kv_autotune_state_t kv_autotune_state() const noexcept { return kv_autotune_.state; }
+    void            set_kv_top_m(uint32_t top_m) noexcept { kv_.set_sparse_top_m(top_m); }
+    uint32_t        kv_top_m() const noexcept { return kv_.sparse_top_m(); }
     uint32_t        preview_draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept {
         return draft_tokens(cur_token, max_k, out_draft);
     }
@@ -319,6 +330,17 @@ private:
     float* h_norm_batch_ = nullptr;
 
     KvCache           kv_;
+    // Adaptive KV recall budget (v1.7). The planner is a pure offline estimator; the
+    // engine owns one and runs it only inside an explicit calibration window.
+    DualBandPlanner   band_planner_;
+    struct KvAutotune {
+        uint32_t steps_left = 0;      // decode steps still to observe; 0 = not running
+        uint32_t suggest    = 0;      // last sizing decision (0 = none yet)
+        uint32_t observed   = 0;      // queries fed to the planner this pass
+        float    near_mass  = 0.0f;   // fraction of mass in the near band (diagnostic)
+        moksha_kv_autotune_state_t state = MOKSHA_KV_AUTOTUNE_OFF;
+    } kv_autotune_;
+    bool              band_planner_ready_ = false;
 
 public:
     /// Read-only view of the KV cache for tests (Gate G9 slot isolation/layout).

@@ -85,7 +85,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
 | K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
 | K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
-| K10 | **DualBandPlanner → `--kv-top-m` wiring** | **DARK** | `src/kv/dual_band.*` is complete and `Gate J3`-tested, but no call site calls `observe()` and `KvCache::set_sparse_top_m()` has zero callers after `init()`. README §v1.6 implied the engine sizes recall from data; it does not | A calibration pass + a post-open setter. Until then `--kv-top-m` is a hand-set constant |
+| K10 | DualBandPlanner → `--kv-top-m` wiring | **SHIPPED** (API) | `moksha_kv_autotune_begin()` runs a bounded calibration window that feeds real attention rows to the planner; `moksha_set_kv_top_m()` is the post-open setter that did not exist. **Measured**: 91.5% of attention mass sat in the last 49 of 55 positions, so the planner suggested a far budget of **1** — a correct answer, and one the hand-set default would never have produced | Nothing applies the suggestion automatically, deliberately: moving the recall budget changes logits. `--kv-autotune` CLI flag is not wired yet (see below) |
 
 ### 1.4 MoE levers
 
@@ -246,6 +246,26 @@ GSQ's Gumbel-Softmax learned grid, which does need a real optimiser. The former 
 reachable under the no-training constraint; the latter is not.
 
 This is why W3/GSQ stays out of scope while a calibration pass does not.
+
+---
+
+### K10 follow-up — what is wired and what is not
+
+`DualBandPlanner` now has a production caller, which is what the audit asked for. Be precise about
+how far it goes:
+
+* **Wired:** calibration (`moksha_kv_autotune_begin`) → measurement → sizing → a readable
+  suggestion, plus a post-open budget setter (`moksha_set_kv_top_m`). `Gate P` holds all of it.
+* **Not wired:** no CLI flag invokes an autotune window, and nothing applies the suggestion
+  automatically. That second part is a deliberate design choice, not an omission: changing the
+  recall budget changes which far positions attention sees, so it moves logits. It must be an
+  explicit act by the caller, exactly like substitution.
+* **Why the suggestion is small here:** the measurement is real (91.5% of mass in 49 of 55
+  positions), and the planner correctly concludes almost nothing needs recalling. On a synthetic
+  fixture that is expected — the honest test of the sizing logic is the fabricated-profile case in
+  `Gate P4`, which returns far budget **3** for a concentrated profile and **8** for a spread one.
+  A real checkpoint is where the number becomes interesting, and that remains **BLOCKED** on model
+  transport.
 
 ---
 
