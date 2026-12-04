@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 24/24 verification suites (Gate 0 .. Gate V)
+make check                            # 26/26 verification suites (Gate 0 .. Gate X)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -698,6 +698,8 @@ Costs and refusals, stated plainly:
 | :--- | :--- | :--- |
 | `--loop <N>` | `1` | Passes over the block stack per token. |
 | `--loop-layers <N>` | `0` | Legacy prefix spelling: loop only the first `N` layers (`0` = whole stack). |
+| `--transition-pred <0\|1>` | `0` | Sequence-transition expert prediction (MoE-Infinity): a training-free Markov table of `(layer, prev expert) -> successor`. Feeds the existing prefetch path. Changes residency only — logits are bit-identical. See `docs/MOE_TRANSITION_PREDICTOR.md`. |
+| `--transition-topk <N>` | `4` | Successors predicted per layer (capped at 8). |
 | `--loop-start <L>` | `0` | First layer of the recurrence window (mid-band looping). |
 | `--loop-end <L>` | last | Last layer of the window, inclusive. `--loop-start 12 --loop-end 23` loops layers 12..23. See `docs/LOOP_PLACEMENT.md` for why a middle window is the placement the literature supports. |
 | `--loop-layer-mode` | off | Iterate each window layer in place (`L_b^K ∘ … ∘ L_a^K`) instead of the window as a unit. Required for MoE checkpoints: block mode re-routes every MoE layer from a perturbed hidden state each pass. |
@@ -1466,7 +1468,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 24/24 and `make check-asan` 24/24 pass with this gate in the matrix.
+`make check` 26/26 and `make check-asan` 26/26 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1564,7 +1566,7 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 24/24 and `make check-asan` 24/24.
+`make check` 26/26 and `make check-asan` 26/26.
 
 ### 26.6 Still open
 

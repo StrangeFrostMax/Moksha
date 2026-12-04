@@ -375,6 +375,14 @@ private:
     KvCache           kv_;
     // Adaptive KV recall budget (v1.7). The planner is a pure offline estimator; the
     // engine owns one and runs it only inside an explicit calibration window.
+    // Sequence-transition expert prediction (MoE-Infinity). Off unless
+    // cfg.expert_transition_pred is set; allocated at open when it is.
+    TransitionPredictor transition_pred_;
+    bool                transition_pred_on_ = false;
+    uint32_t            transition_topk_    = 4;
+    uint64_t            transition_preds_   = 0;   // predictions issued (diagnostic)
+    uint64_t            transition_hits_    = 0;   // predicted experts that were selected
+
     DualBandPlanner   band_planner_;
     struct KvAutotune {
         uint32_t steps_left = 0;      // decode steps still to observe; 0 = not running

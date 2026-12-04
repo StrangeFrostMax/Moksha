@@ -296,6 +296,10 @@ int main(int argc, char** argv) {
             if (cfg.loop_count == 0) cfg.loop_count = 1;
         } else if (!std::strcmp(a, "--loop-layers") && i + 1 < argc) {
             cfg.loop_mid_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--transition-pred") && i + 1 < argc) {
+            cfg.expert_transition_pred = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--transition-topk") && i + 1 < argc) {
+            cfg.expert_transition_topk = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--loop-start") && i + 1 < argc) {
             cfg.loop_start = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--loop-end") && i + 1 < argc) {

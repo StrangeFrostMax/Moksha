@@ -62,4 +62,122 @@ uint32_t FatePredictor::predict_layer_experts(const ModelHParams& hp, const Kern
     return top_n;
 }
 
+
+// ============================================================================
+// TransitionPredictor
+//
+// A bounded first-order Markov table. The bounds matter more than the algorithm: the
+// table is walked on every expert selection, so it must stay small enough to sit in L2
+// and it must never allocate. `counts_` saturates instead of growing without limit, so
+// an hours-long sequence cannot turn a uint16 into a wrong ordering.
+// ============================================================================
+
+bool TransitionPredictor::init(uint32_t n_layers, uint32_t n_experts,
+                               StaticArena& arena) noexcept {
+    if (n_layers == 0 || n_experts == 0) return false;
+    // 64 layers x 256 experts x 8 successors: ~160 KiB of counters. Nothing here is
+    // per-token, so it is allocated once at open.
+    if (static_cast<uint64_t>(n_layers) * n_experts * kMaxPredicted > (1u << 22)) return false;
+    n_layers_  = n_layers;
+    n_experts_ = n_experts;
+    const size_t cells = static_cast<size_t>(n_layers) * n_experts;
+    counts_      = arena.alloc_array<uint16_t>(cells * kMaxPredicted);
+    n_filled_    = arena.alloc_array<uint8_t>(cells);
+    slot_expert_ = arena.alloc_array<uint8_t>(cells * kMaxPredicted);
+    prev_expert_ = arena.alloc_array<uint32_t>(n_layers);
+    has_prev_l_  = arena.alloc_array<bool>(n_layers);
+    if (!counts_ || !n_filled_ || !slot_expert_ || !prev_expert_ || !has_prev_l_) return false;
+    reset();
+    return true;
+}
+
+void TransitionPredictor::reset() noexcept {
+    if (!counts_) return;
+    const size_t cells = static_cast<size_t>(n_layers_) * n_experts_;
+    for (size_t i = 0; i < cells * kMaxPredicted; ++i) counts_[i] = 0;
+    for (size_t i = 0; i < cells; ++i) { n_filled_[i] = 0; slot_expert_[i] = 0; }
+    for (uint32_t l = 0; l < n_layers_; ++l) { prev_expert_[l] = 0; has_prev_l_[l] = false; }
+    has_prev_ = false;
+    n_observations_ = 0;
+    epoch_          = 0;
+}
+
+void TransitionPredictor::observe(uint32_t layer, uint32_t prev, uint32_t expert) noexcept {
+    if (!counts_ || layer >= n_layers_ || prev >= n_experts_ || expert >= n_experts_) return;
+    const size_t cell = static_cast<size_t>(layer) * n_experts_ + prev;
+    uint16_t* c       = counts_ + cell * kMaxPredicted;
+    uint8_t&  nf      = n_filled_[cell];
+    uint8_t*  se      = slot_expert_ + cell * kMaxPredicted;
+
+    for (uint32_t i = 0; i < nf; ++i) {
+        if (se[i] == expert) {
+            // Saturate: a saturated counter stops moving the ordering but never wraps to
+            // zero, which would silently invert the predictor after ~65k observations.
+            if (c[i] < 0xFFFFu) c[i] = static_cast<uint16_t>(c[i] + 1u);
+            n_observations_++;
+            return;
+        }
+    }
+    uint32_t slot = kMaxPredicted;
+    if (nf < kMaxPredicted) {
+        slot = nf++;
+    } else {
+        // Full: replace the weakest successor. Losing the least-supported transition is
+        // what keeps the table bounded without a rehash or a second allocation.
+        uint32_t weakest = 0;
+        for (uint32_t i = 1; i < kMaxPredicted; ++i) {
+            if (c[i] < c[weakest] || (c[i] == c[weakest] && se[i] > se[weakest])) weakest = i;
+        }
+        slot = weakest;
+    }
+    se[slot] = static_cast<uint8_t>(expert);
+    c[slot]  = 1;
+    n_observations_++;
+}
+
+uint32_t TransitionPredictor::predict(uint32_t layer, uint32_t prev, uint32_t k,
+                                      uint32_t* out) const noexcept {
+    if (!counts_ || !out || layer >= n_layers_ || prev >= n_experts_ || k == 0) return 0;
+    const size_t cell = static_cast<size_t>(layer) * n_experts_ + prev;
+    const uint16_t* c = counts_ + cell * kMaxPredicted;
+    const uint8_t*  se = slot_expert_ + cell * kMaxPredicted;
+    const uint32_t nf = n_filled_[cell];
+    if (nf == 0) return 0;
+
+    // Selection sort over <= 8 entries: no scratch, no allocation, deterministic.
+    bool used[kMaxPredicted] = {};
+    uint32_t got = 0;
+    while (got < k && got < nf) {
+        uint32_t best = kMaxPredicted;
+        for (uint32_t i = 0; i < nf; ++i) {
+            if (used[i]) continue;
+            if (best == kMaxPredicted) { best = i; continue; }
+            if (c[i] > c[best] || (c[i] == c[best] && se[i] < se[best])) best = i;
+        }
+        if (best == kMaxPredicted) break;
+        used[best]   = true;
+        out[got++]   = se[best];
+    }
+    return got;
+}
+
+void TransitionPredictor::observe_decision(uint32_t layer, const uint32_t* experts,
+                                           uint32_t count) noexcept {
+    if (!counts_ || !experts || layer >= n_layers_) return;
+    // Every selected expert was "next" for the previous decision's experts. With a single
+    // predecessor we keep the last one, which is the first-order approximation the paper
+    // uses; a full set-to-set update would need a much larger table for a second-order
+    // effect this fixture cannot measure anyway.
+    const bool had = has_prev_l_[layer];
+    const uint32_t prev = prev_expert_[layer];
+    if (had) {
+        for (uint32_t i = 0; i < count; ++i) observe(layer, prev, experts[i]);
+    }
+    if (count > 0) {
+        prev_expert_[layer] = experts[count - 1];
+        has_prev_l_[layer]  = true;
+        has_prev_           = true;
+    }
+}
+
 } // namespace moksha

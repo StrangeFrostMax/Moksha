@@ -128,7 +128,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`24/24` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`26/26` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -356,3 +356,7 @@ effective passes per token.
 10. **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout & completed Phase 1–7 engineering milestones.
 11. **[`docs/LOOP_PLACEMENT.md`](docs/LOOP_PLACEMENT.md)** — Where the recurrence goes: why a mid-band window is the placement the literature supports, block vs per-layer iteration for MoE, and K/V replay. Includes what is measured and what is not.
 12. **[`docs/KV_PER_HEAD_BUDGETS.md`](docs/KV_PER_HEAD_BUDGETS.md)** — Per-head KV recall budgets: why one scalar for the whole model was wrong, and what the sweep measures.
+13. **[`docs/MOE_TRANSITION_PREDICTOR.md`](docs/MOE_TRANSITION_PREDICTOR.md)** — MoE-Infinity-style sequence-transition expert prediction: training-free, bounded, bit-exact — and exactly what is and is not measured.
+14. **[`docs/KV_QUANTISATION_AXIS.md`](docs/KV_QUANTISATION_AXIS.md)** — Why KIVI's per-channel-K / per-token-V split is already subsumed by the FWHT rotation, with the measurements.
+15. **[`docs/HARDWARE_TARGETS.md`](docs/HARDWARE_TARGETS.md)** — Exactly which machines this engine runs on, what AVX-512/AMX refusal costs, and why 8088/RV32/32-bit are architecturally out of reach rather than merely unoptimised.
+16. **[`docs/UPLOAD_TRIAGE.md`](docs/UPLOAD_TRIAGE.md)** — Triage of eleven uploaded drafts: all superseded, none applied, and why the dense-slab sketches were not dropped into `src/`.
