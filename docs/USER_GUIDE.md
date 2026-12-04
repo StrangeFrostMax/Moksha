@@ -1412,13 +1412,17 @@ divergence. `moksha-ee-probe` reports the reference first:
 == reference (full depth) ==
   decode 1279.5 ms / 64 tok = 50.02 tok/s | layer passes 1584
 
-thr          exits   mean|dL|    max|dL|  cos_min   top1_agr  depth/tok     tok/s
-------------------------------------------------------------------------------------
-0.2              4     0.0363     0.6561  0.99608      98.4%      23.92     39.06
-0.25            64     1.3192     2.0288  0.96851      73.4%      17.58     53.04
-0.3             64     1.8328     2.4379  0.96115      57.8%      14.11     53.68
-0.5             64     1.8490     2.4379  0.96115      56.2%      14.00     58.20
+thr    exits  mean|dL|  max|dL|  cos_min  cos_mean  top1_agr  depth/tok  layer passes
+0.2        4   0.0363   0.6561  0.99608  0.99986     98.4%      23.92   1579 (99.7%)
+0.25      64   1.3192   2.0288  0.96851  0.98393     73.4%      17.58   1173 (74.1%)
+0.3       64   1.8328   2.4379  0.96115  0.97019     57.8%      14.11    951 (60.0%)
+0.5       64   1.8490   2.4379  0.96115  0.97019     56.2%      14.00    944 (59.6%)
 ```
+
+`cos_mean` is reported next to `cos_min` on purpose: 0.984 vs 0.969 at threshold 0.25 says the
+degradation is spread across steps rather than concentrated in a few, which neither number shows
+alone. The tok/s column is omitted here because it is single-shot and noisy; §25.4 point 3 has the
+paired measurement, which is the one to trust.
 
 Read this as three separate results, because they say different things:
 
@@ -1434,9 +1438,9 @@ Read this as three separate results, because they say different things:
    because a skipped layer still pays its Q/K-V projection to keep the KV row, so the saving is
    the attention read-out plus the FFN — not the whole layer.
 
-The tok/s column above is single-shot and therefore noisy on this host; an earlier single-shot
-reading suggested *no* speedup at all, which a paired measurement refuted. **Use paired
-measurements for any claim about this feature.** The same caution applies to
+An earlier single-shot reading of this same configuration suggested *no* speedup at all; the
+paired measurement above refuted it, because this host drifts ~20 % run to run on identical work.
+**Use paired measurements for any speed claim about this feature.** The same caution applies to
 `layer_passes_executed`: it counts *full* layer passes and deliberately does not count the
 Q/K-V work a skipped layer still does, so it understates the cost of a shallow token.
 
