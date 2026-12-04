@@ -671,6 +671,23 @@ int main() {
                     static_cast<unsigned long long>(base_noise),
                     static_cast<unsigned long long>(allowance),
                     (long long)cold_adm - (long long)cold_base);
+        // When this bound trips, the numbers that decide it must reach the failure
+        // annotation. A bare "[FAIL] line 674" leaves the next reader guessing whether
+        // the cause was noise, a router flip, or a real churn loop -- and on ARM64 the
+        // job log is not always retrievable. Diagnose at the assertion, not in the log.
+        if (cold_adm > cold_base + allowance) {
+            std::fprintf(stderr,
+                         "  [J7c] DIAGNOSIS: base=%llu adm=%llu rank=%llu lr=%llu pins=%llu "
+                         "noise=%llu slot=%llu allowance=%llu vetoes=%llu bypasses=%llu "
+                         "misses(base=%llu adm=%llu)\n",
+                         (unsigned long long)cold_base, (unsigned long long)cold_adm,
+                         (unsigned long long)cold_rank, (unsigned long long)cold_lr,
+                         (unsigned long long)cold_pins, (unsigned long long)base_noise,
+                         (unsigned long long)kSlotBytes, (unsigned long long)allowance,
+                         (unsigned long long)st_adm.policy_admission_vetoed,
+                         (unsigned long long)st_adm.policy_admission_bypass,
+                         (unsigned long long)miss_base, (unsigned long long)miss_adm);
+        }
         CHECK(cold_adm <= cold_base + allowance,
               "admission veto raised cold traffic beyond the measured host noise plus "
               "three slot reads (bypass must never churn)");
