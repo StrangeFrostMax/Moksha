@@ -128,7 +128,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`26/26` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`27/27` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -359,5 +359,6 @@ effective passes per token.
 13. **[`docs/MOE_TRANSITION_PREDICTOR.md`](docs/MOE_TRANSITION_PREDICTOR.md)** — MoE-Infinity-style sequence-transition expert prediction: training-free, bounded, bit-exact — and exactly what is and is not measured.
 14. **[`docs/KV_QUANTISATION_AXIS.md`](docs/KV_QUANTISATION_AXIS.md)** — Why KIVI's per-channel-K / per-token-V split is already subsumed by the FWHT rotation, with the measurements.
 15. **[`docs/HARDWARE_TARGETS.md`](docs/HARDWARE_TARGETS.md)** — Exactly which machines this engine runs on, what AVX-512/AMX refusal costs, and why 8088/RV32/32-bit are architecturally out of reach rather than merely unoptimised.
-16. **[`docs/KRAKEN_X_REVIEW.md`](docs/KRAKEN_X_REVIEW.md)** — What Kraken-x's "RISC-V CPU thingy" actually is (an interpreter, not a target), why `expert_cpu` is already our Regime A, and the TQ1_0 ternary kernel it exposed here: 2.8×, bit-faithful, mutant-tested.
-17. **[`docs/UPLOAD_TRIAGE.md`](docs/UPLOAD_TRIAGE.md)** — Triage of eleven uploaded drafts: all superseded, none applied, and why the dense-slab sketches were not dropped into `src/`.
+16. **[`docs/STRATA_REVIEW.md`](docs/STRATA_REVIEW.md)** — The two unrelated things called Strata: a KV-cache I/O paper that does not apply here, and the C++ engine whose code exposed a real defect — our lookahead was predicting each layer from a residual its router never sees.
+17. **[`docs/KRAKEN_X_REVIEW.md`](docs/KRAKEN_X_REVIEW.md)** — What Kraken-x's "RISC-V CPU thingy" actually is (an interpreter, not a target), why `expert_cpu` is already our Regime A, and the TQ1_0 ternary kernel it exposed here: 2.8×, bit-faithful, mutant-tested.
+18. **[`docs/UPLOAD_TRIAGE.md`](docs/UPLOAD_TRIAGE.md)** — Triage of eleven uploaded drafts: all superseded, none applied, and why the dense-slab sketches were not dropped into `src/`.

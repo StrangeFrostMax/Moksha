@@ -243,6 +243,11 @@ typedef struct moksha_stats {
                                          // lookahead predicted them within the horizon
     uint64_t transition_preds;           // MoE-Infinity: sequence-transition predictions issued
     uint64_t transition_hits;            // ... and how many of those experts were actually selected
+    // Prefetch usefulness (dense streaming): of the slots read ahead, how many a demand read
+    // then found resident. Ratio = used/issued is the signal Strata's read-ahead gate closes
+    // on. Measured and published only -- nothing gates on it, see docs/STRATA_REVIEW.md.
+    uint64_t prefetch_slots_issued;
+    uint64_t prefetch_slots_used;
     uint64_t policy_forward_scanned;     // M5: victim-scan steps where a forward filter was active
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert

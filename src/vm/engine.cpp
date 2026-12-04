@@ -1973,6 +1973,10 @@ void MokshaEngine::forward_nextn_step(const float* h_trunk_pre_norm, int32_t nex
 
 void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state,
                                         bool freeze_l) noexcept {
+    // CAREFUL: `h_cur_state` must already be h_attn + shared_out. The correctness of the
+    // prediction depends on WHERE this is called, not on anything computed here -- see the
+    // call sites, which sit after execute_shared_expert() rather than after attention.
+    const float* h_pred = h_cur_state;
     for (uint32_t delta = 1; delta <= 2; ++delta) {
         const uint32_t fl = cur_layer + delta;
         if (fl >= hp_.n_layers) break;
@@ -1983,7 +1987,7 @@ void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_s
         const uint32_t want = (hp_.n_experts_used < 8) ? hp_.n_experts_used : 8u;
         const uint32_t got  = FatePredictor::predict_layer_experts(
             hp_, kernels_, flb.w_router.type, flb.w_router.ptr, flb.ffn_norm_f32,
-            h_cur_state, want, pred_ids, flb.w_router.hadamard_fwd, flb.router_bias_f32);
+            h_pred, want, pred_ids, flb.w_router.hadamard_fwd, flb.router_bias_f32);
         if (got > 0) {
             if (!freeze_l) {
                 logical_cache_.admit_lookahead(fl, pred_ids, got);
@@ -2061,10 +2065,6 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             }
             execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
-
-            if (hp_.is_moe()) {
-                issue_fate_lookahead(lb.layer_idx, h_cur_, !policy_votes);
-            }
             continue;
         }
 
@@ -2177,6 +2177,12 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             }
 
             execute_shared_expert(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, h_cur_);
+            // Lookahead AFTER the shared expert, not after attention: `h_cur_` now holds
+            // h_attn + shared_out, which is the vector the next layer's routed gate is
+            // actually applied to. Predicting from h_attn alone drops a term of the same
+            // order as the signal being predicted (Strata's router_lookahead_v2.hpp makes
+            // the same correction). Purely a prefetch hint: nothing below reads it back.
+            issue_fate_lookahead(lb.layer_idx, h_cur_, !policy_votes);
 
             const float* x_moe = h_norm_;
             if (lb.ffn_exps_in_hadamard && hp_.hadamard.enabled) {
@@ -2251,9 +2257,8 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
             float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
             execute_layer_attention(lb, base_pos + b, hb, proj_out_);
             for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
-            if (hp_.is_moe()) {
-                issue_fate_lookahead(l, hb, /*freeze_l=*/false);
-            }
+            // The lookahead moved below, after the shared expert, for the same reason as
+            // the decode path: it must see h_attn + shared_out.
         }
 
         if (!lb.is_moe) {
@@ -2379,6 +2384,15 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                 gen_steps_ = saved_gs + b;
                 execute_shared_expert(l, base_pos + b, /*is_prefill=*/false, lb, x_in, h_l2, hb);
                 gen_steps_ = saved_gs;
+
+                // Lookahead from h_attn + shared_out -- the residual the next layer's routed
+                // gate sees -- and once per layer, not once per batch element: every element
+                // of this batch asks the same layer the same question, and the last write
+                // would otherwise win arbitrarily. Batching only ever widened PSR's lookahead,
+                // never narrowed it, so this is not a loss.
+                if (b + 1 == B) {
+                    issue_fate_lookahead(l, hb, /*freeze_l=*/false);
+                }
 
                 if (lb.ffn_exps_in_hadamard && hp_.hadamard.enabled) {
                     prism_fwht_forward(x_in, had_buf_, hp_.d_model, hp_.hadamard.block_size,
@@ -4125,6 +4139,8 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_forward_scanned     = physical_store_.forward_victim_scanned();
     out_stats->transition_preds           = transition_preds_;
     out_stats->transition_hits            = transition_hits_;
+    out_stats->prefetch_slots_issued      = dense_store_.prefetch_slots_issued();
+    out_stats->prefetch_slots_used        = dense_store_.prefetch_slots_used();
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }

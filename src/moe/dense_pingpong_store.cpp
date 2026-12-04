@@ -578,6 +578,7 @@ void DensePingPongStore::dispatch_ord(uint32_t ord, bool is_prefetch) noexcept {
     sl.pending_reqs   = n_req;
     sl.ready          = false;
     sl.was_prefetched = is_prefetch;
+    if (is_prefetch) ++prefetch_issued_;
     sl.needs_unpack   = bp_active_;
     sl.is_plane0_only = p0_only;
     sl.epoch          = ep;
@@ -632,6 +633,7 @@ bool DensePingPongStore::acquire_layer(uint32_t layer, const void** out_gate, co
         if (sl.was_prefetched) {
             if (io_cold_bytes) *io_cold_bytes += cold_bytes_for_slot();
             sl.was_prefetched = false;
+            ++prefetch_used_;   // the read-ahead paid: a demand read found it resident
         }
     } else {
         if (io_misses) (*io_misses)++;
