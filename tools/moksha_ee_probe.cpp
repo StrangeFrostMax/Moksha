@@ -32,6 +32,7 @@
 // ============================================================================
 #include "include/moksha.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -216,10 +217,12 @@ int main(int argc, char** argv) {
                 ref.decode_ms, (unsigned long long)ref.decode_tokens, ref_tps,
                 (unsigned long long)ref.stats.layer_passes_executed);
 
-    std::printf("\n%-7s %10s %10s %10s %8s %10s %10s %9s\n",
-                "thr", "exits", "mean|dL|", "max|dL|", "cos_min", "top1_agr",
-                "depth/tok", "tok/s");
-    std::printf("%s\n", std::string(84, '-').c_str());
+    // cos_mean next to cos_min: the pair distinguishes "a few steps went bad" from
+    // "every step degraded a little", which a single number cannot show.
+    std::printf("\n%-7s %10s %10s %10s %8s %8s %10s %10s %9s\n",
+                "thr", "exits", "mean|dL|", "max|dL|", "cos_min", "cos_mean",
+                "top1_agr", "depth/tok", "tok/s");
+    std::printf("%s\n", std::string(93, '-').c_str());
 
     for (float t : thresholds) {
         RunResult r;
@@ -248,10 +251,11 @@ int main(int argc, char** argv) {
         const double tps = (r.decode_ms > 0.0)
                                ? 1000.0 * (double)r.decode_tokens / r.decode_ms
                                : 0.0;
-        std::printf("%-7.3g %10llu %10.4f %10.4f %8.5f %9.1f%% %10.2f %9.2f\n",
+        std::printf("%-7.3g %10llu %10.4f %10.4f %8.5f %8.5f %9.1f%% %10.2f %9.2f\n",
                     (double)t,
                     (unsigned long long)r.stats.early_exit_steps,
                     n ? sum_max / (double)n : 0.0, worst, cos_min,
+                    n ? cos_sum / (double)n : 0.0,
                     n ? 100.0 * (double)top1_hits / (double)n : 0.0,
                     n ? (double)depth_sum / (double)n : 0.0, tps);
         std::printf("        layer passes %llu (%.1f%% of full) | saved %llu\n",
