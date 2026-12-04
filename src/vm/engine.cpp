@@ -3847,6 +3847,15 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_balanced_picks     = ep.stats().balanced_picks;
     out_stats->policy_admission_bypass   = ep.stats().admission_bypass;
     out_stats->policy_pinned_experts     = physical_store_.policy_pins();
+    out_stats->policy_temporal_asked     = ep.stats().temporal_asked;
+    out_stats->policy_balancing_asked    = ep.stats().balancing_asked;
+    out_stats->policy_admission_asked    = ep.stats().admission_asked;
+    out_stats->policy_admission_vetoed   = ep.stats().admission_vetoed;
+    out_stats->policy_substitution_asked = ep.stats().substitution_asked;
+    out_stats->policy_pins_asked         = ep.stats().pins_asked;
+    out_stats->policy_victim_scan_evals  = ep.stats().victim_scan_evals;
+    out_stats->policy_temporal_denied    = ep.stats().temporal_denied;
+    out_stats->policy_balancing_no_victim = ep.stats().balancing_no_victim;
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }

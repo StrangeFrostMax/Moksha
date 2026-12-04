@@ -115,6 +115,31 @@ struct ExpertPolicyStats {
     uint64_t substitution_hits;   // cold miss served by a resident similar expert
     uint64_t substitution_checked;// misses that ran the similarity scan
     uint64_t substitution_rejects;// misses whose best candidate was below the floor
+
+    // ------------------------------------------------------------------
+    // OPPORTUNITY COUNTERS (v1.7 audit, finding T3)
+    //
+    // The counters above only record a rule *succeeding*. That makes "enabled but
+    // structurally unable to fire" indistinguishable from "enabled, simply had no
+    // occasion" -- both read zero. Three rules in this engine were dead in exactly
+    // that way and each was found only by manually reasoning about the code:
+    //   * the admission veto keyed on policy_votes, which the executor hardcoded true;
+    //   * enable_substitution was missing from the init condition;
+    //   * the prefill path passed a self-referential importance reference.
+    // In every case the success counter was zero and nothing noticed.
+    //
+    // These count the rule being *asked* to decide. A gate that is enabled, was
+    // asked at least once, and never decided is provably dead, and Gate O fails on it
+    // without anyone having to read the code.
+    // ------------------------------------------------------------------
+    uint64_t temporal_asked;      // (B) times the lease rule evaluated an expert
+    uint64_t temporal_denied;     // (B) of those, times heat was below admission_floor
+    uint64_t balancing_asked;     // (C) victim selections run under activation ranking
+    uint64_t balancing_no_victim; // (C) of those, scans that found no evictable slot
+    uint64_t admission_asked;     // (D) misses that reached the admission veto
+    uint64_t admission_vetoed;    // (D) of those, vetoed (incoming heat < victim heat)
+    uint64_t substitution_asked;  // (E) cold misses that reached the substitution rule
+    uint64_t pins_asked;          //   pin checks performed (policy with pins enabled)
 };
 
 class ExpertPolicy {
@@ -174,6 +199,15 @@ public:
     void note_admit(uint32_t layer, uint32_t expert_id) noexcept;
     void note_balanced_pick() noexcept { stats_.balanced_picks++; }
     void note_victim_scan(uint32_t count) noexcept { stats_.victim_scan_evals += count; }
+
+    // Opportunity counters (finding T3). Each records that a rule was *asked* to
+    // decide, independently of what it decided. See the comment on ExpertPolicyStats.
+    void note_balancing_asked() noexcept { stats_.balancing_asked++; }
+    void note_balancing_no_victim() noexcept { stats_.balancing_no_victim++; }
+    void note_admission_asked() noexcept { stats_.admission_asked++; }
+    void note_admission_vetoed() noexcept { stats_.admission_vetoed++; }
+    void note_substitution_asked() noexcept { stats_.substitution_asked++; }
+    void note_pin_asked() noexcept { stats_.pins_asked++; }
 
     // (E) Resident substitution ------------------------------------------------
     //

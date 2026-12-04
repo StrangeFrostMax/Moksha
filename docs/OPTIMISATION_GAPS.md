@@ -182,8 +182,37 @@ asking of each assertion *"what code change would turn this red?"* and then maki
 
 The common failure mode: **an assertion whose message names a behaviour while its expression
 tests a proxy for that behaviour.** `grep` for `CHECK(..._ms ...)` now finds no wall-clock
-assertions in the 16 suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
+assertions in the suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
 linearity) compare deterministic byte and miss counters, not time.
+
+### T4 — dead *policy rules*, now detected mechanically (Gate O)
+
+The T1–T3 fixes above were each found by a human asking "what would make this red?". The same
+question applied to the residency policy found that **success counters cannot distinguish a dead
+rule from an idle one**: both read zero.
+
+Each rule now also counts being *asked*:
+
+| Rule | opportunity counter | acts when |
+|---|---|---|
+| temporal lease | `temporal_asked` | `policy_lease_reuse > 0` |
+| activation-ranked victims | `balancing_asked` | `policy_balanced_picks > 0` |
+| admission veto | `admission_asked` | `admission_vetoed + admission_bypass > 0` |
+| substitution | `substitution_asked` | `policy_substitution_hits > 0` |
+| pins | `pins_asked` | pin actually applied |
+
+`Gate O` asserts, for each: **disabled ⇒ never asked** (a rule firing while off is equally a bug),
+and **enabled ⇒ asked ≥ 1 and acted ≥ 1**. Verified against both historical bug shapes by
+re-introducing them: making the admission veto unreachable fails with
+`DEAD RULE -- this is the exact shape of the policy_votes bug`, and making the lease rule
+unreachable fails with `O1 temporal leases ... never asked`. Both were previously invisible.
+
+**A cap that looks like a bug, and is not.** Gate O's first run reported pins `asked=0 pinned=0`
+with `expert_policy_pins=4`. That is the deliberate `n_hot_slots_/8` safety cap (pins under
+pressure *raised* misses 411 → 534), which clamps pins to zero below ~256 hot slots. The gate now
+asserts both directions: pins must NOT fire in a pool too small to afford them, and MUST fire once
+the pool can pay — which needs both a large pool *and* eviction pressure, since a fully resident
+pool never runs victim selection at all.
 
 ---
 

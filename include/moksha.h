@@ -175,6 +175,19 @@ typedef struct moksha_stats {
     uint64_t policy_balanced_picks;   // slot victims chosen by activation heat instead of read age
     uint64_t policy_admission_bypass; // cold misses streamed transiently instead of evicting a hot slot
     uint64_t policy_pinned_experts;   // experts currently protected by --expert-pins (per MoE layer)
+    // v1.7 opportunity counters: how often each rule was ASKED to decide, regardless
+    // of the verdict. A rule that is enabled, was asked, and never acted is provably
+    // dead; Gate O fails on exactly that. Success counters alone cannot tell that
+    // apart from "enabled, but this workload never gave it an occasion".
+    uint64_t policy_temporal_asked;
+    uint64_t policy_balancing_asked;
+    uint64_t policy_admission_asked;
+    uint64_t policy_admission_vetoed;
+    uint64_t policy_substitution_asked;
+    uint64_t policy_pins_asked;
+    uint64_t policy_victim_scan_evals;   // slot comparisons spent ordering victims
+    uint64_t policy_temporal_denied;     // lease evaluations where heat was below the floor
+    uint64_t policy_balancing_no_victim; // activation-ranked scans that found no evictable slot
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
