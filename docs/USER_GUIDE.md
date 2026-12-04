@@ -41,6 +41,7 @@ MLA / SWA) LLMs.
 24. [Activation-aware residency, dual-band planning & route digests (v1.6)](#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16)
 25. [Dynamic depth / early exit (v1.8)](#25-dynamic-depth--early-exit-v18)
 26. [Checkpoint contracts: refused or executed (v1.9)](#26-checkpoint-contracts-refused-or-executed--never-silently-half-run-v19)
+27. [Falcon-H1 and Bitnet vs the reference implementation (v1.10)](#27-falcon-h1-and-bitnet-re-examined-against-the-reference-implementation-v110)
 
 ---
 
@@ -1483,9 +1484,11 @@ set `ArchFamily::MIXTRAL`. Consequences, all silent:
 
 * `layer_is_gdn()` was false on all 24 layers, so the GDN binder block never ran and the
   `ssm_*` tensors were backed into the arena and never executed;
-* the file has no `attn_output` (its output projection is `ssm_out`), and the binder falls back
-  from `attn_output` to `ssm_out` *unconditionally* — so the SSM output projection was used as
-  the attention output matrix.
+* ~~the file has no `attn_output`, so `ssm_out` was bound as the attention output~~
+  **CORRECTION (v1.10): this was wrong.** The file *does* contain `blk.N.attn_output.weight`
+  `[512, 512]` as a proper attention output projection, distinct from `blk.N.ssm_out.weight`
+  `[768, 512]`. The `attn_output` -> `ssm_out` fallback is real code, but it was **not
+  triggered by this file**. See §27 for the corrected account.
 
 Measured proof, not inference: **zeroing the payload of all 168 `ssm_*` tensors produced
 byte-identical output** on two different prompts (`md5` identical). The model was answering
@@ -1565,3 +1568,138 @@ or a malformed fixture reads as a pass.
 * The contract table covers the two shapes seen so far. A novel hybrid (e.g. one whose recurrent
   part is not triggered by `ssm_in.weight`) would still slip through; the general defence is
   refusing unknown architectures, which is now in place.
+
+---
+
+## 27. Falcon-H1 and Bitnet, re-examined against the reference implementation (v1.10)
+
+§26 said the Falcon-H1 file could not be supported without a reference implementation to
+validate against. tiiuae publishes one: `github.com/tiiuae/llama.cpp-Falcon-H1`. It was cloned
+and built here (cmake+ninja, `libllama.so`, no GPU). Three findings, one of which corrects §26.
+
+### 27.1 CORRECTION: the `ssm_out` claim in §26 was wrong
+
+§26 stated the file "has no `attn_output` (its output projection is `ssm_out`), and the binder
+falls back from `attn_output` to `ssm_out` *unconditionally* — so the SSM output projection was
+used as the attention output matrix." **That is false.** The file contains, on every one of 24
+layers:
+
+```
+blk.0.attn_output.weight   [512, 512]   Q4_K
+blk.0.ssm_out.weight       [768, 512]   Q4_K
+```
+
+`attn_output.weight` is present and correctly dimensioned. The `attn_output` -> `ssm_out`
+fallback is real code in `bytecode.cpp`, but **it was not triggered by this file**. The
+consequence of the misclassification was narrower than §26 claimed: attention ran normally; the
+SSM branch did not run at all.
+
+What remains true: `layer_is_gdn()` was false on all 24 layers, the 168 `ssm_*` tensors were
+mapped and never executed, and the output was therefore attention-only. The zeroed-payload
+experiment that showed byte-identical output is still the evidence for that, and is unaffected.
+
+### 27.2 The file is non-conforming: the official fork refuses it too
+
+`convert_hf_to_gguf.py`'s `FalconH1Model.set_gguf_parameters()` writes **29** `falcon-h1.*`
+keys. This file has **9**. The 20 missing:
+
+```
+falcon-h1.ssm.head_dim              falcon-h1.ssm.mamba_d_ssm
+falcon-h1.attention.head_dim        falcon-h1.ssm.mamba_chunk_size
+falcon-h1.num_attention_heads       falcon-h1.num_key_value_heads
+falcon-h1.key_multiplier            falcon-h1.lm_head_multiplier
+falcon-h1.embedding_multiplier      falcon-h1.attention_in_multiplier
+falcon-h1.attention_out_multiplier  falcon-h1.ssm_in_multiplier
+falcon-h1.ssm_out_multiplier        falcon-h1.mlp_gate_multiplier
+falcon-h1.mlp_down_multiplier       falcon-h1.ssm.has_mup
+falcon-h1.mamba_use_mlp             falcon-h1.mamba_norm_before_gate
+falcon-h1.mamba_rms_norm            falcon-h1.rope_theta
+```
+
+The official fork fails on the first of these:
+
+```
+error loading model hyperparameters: key not found in model: falcon-h1.ssm.mamba_d_ssm
+```
+
+So this is **not** a Moksha limitation. A file this engine cannot run is a file the reference
+implementation cannot run either. The `mradermacher.quantize_*` metadata confirms it was
+re-quantized from an HF source by a tool that dropped most of the architecture keys.
+
+### 27.3 Reconstructing the metadata is not enough
+
+The structural values are recoverable from tensor shapes, so a test copy was built with the 20
+keys restored (derived: `d_inner=768` from `ssm.inner_size`, `ssm.head_dim = 768/24 = 32`,
+`attn.head_dim = 128/2 = 64`; multipliers left at 1.0; chunk size 256). That copy then failed
+on a **naming** incompatibility:
+
+```
+missing tensor 'blk.0.ffn_pre_norm'
+```
+
+The fork calls the pre-FFN norm `blk.N.ffn_pre_norm`; this file calls it `blk.N.ffn_norm`.
+After renaming that as well the model **loaded** — 386 tensors, KV cache allocated, hybrid
+layout accepted — and then **segfaulted** on the first decode.
+
+That is the end of the road. The reconstruction reached the point where the reference
+implementation was willing to try, and the result is a crash, not a number. A reconstructed
+file that crashes the reference gives **no ground truth**, which is the one thing a port needs.
+An earlier hand-compiled build of the fork was first shown to be faulty (it segfaults on plain
+Tiny-LLM), so this result was only accepted after rebuilding with cmake and re-running the
+Tiny-LLM control, which passes: `VOCAB 32000`, `ARGMAX 278 '▁the'`.
+
+### 27.4 Why the architecture is still a real job
+
+From the fork's `LLM_ARCH_FALCON_H1` tensor table, each block is genuinely parallel:
+
+| Path | Tensors | Shapes (this model) |
+| :--- | :--- | :--- |
+| attention | `attn_norm`, `attn_q/k/v/output`, `attn_output` | q `[512,512]`, k/v `[512,128]` -> 2 KV heads x 64 |
+| SSM | `ssm_in`, `ssm_conv1d(.bias)`, `ssm_dt.bias`, `ssm_a`, `ssm_d`, `ssm_norm`, `ssm_out` | `ssm_in` `[512,1688]`, `ssm_out` `[768,512]` |
+| FFN | `ffn_norm`(=pre_norm), `ffn_gate/up/down` | 768 |
+
+The two paths are **added**, not alternated, and their head dimensions differ (64 vs 32). The
+SSM needs Mamba2 chunked selective scan, a causal conv1d, `ssm_d` as a skip term, a gated RMS
+norm, and per-path scalar multipliers. Moksha has a Gated DeltaNet recurrence, which is a
+different recurrence with a different state update. Porting this is building Mamba2, not
+registering a name.
+
+`ssm_a` and `ssm_d` are `[1, 24]` — one scalar per SSM head, not matrices, exactly as the fork
+declares them. §26's note that the `D` term was "missing from the kernel" stands; it is still
+missing, and it is now confirmed against a reference rather than inferred from a grep.
+
+### 27.5 Bitnet-SmolLM: the handbook does not change the verdict
+
+A widely-shared four-point Bitnet implementation guide (register as LLaMA, swap in BitLinear,
+unpack 1.58-bit ternary + absmax-INT8 activations, use LUT kernels) is correct **for a Bitnet
+checkpoint**. It does not apply to this file, for two independent reasons:
+
+1. **There are no norms in the file to apply it to.** §26 still holds: 8 tensors per block,
+   `attn_norm` absent, zero occurrences of the string in the file, payload contiguous. Step 1
+   of the guide — "register as a standard LLaMA decoder with RMSNorm" — is exactly the part
+   that cannot be done, because the RMSNorm vectors are not in the artefact. The guide tells you
+   how to *compute* a Bitnet model; it cannot supply data the converter dropped.
+2. **This file is not 1.58-bit.** Its tensors are `Q3_K` (24), `Q4_K` (16), `Q5_K` (2), `Q6_K`
+   (1) — ordinary k-quants, 5.04 bit/weight overall. `TQ1_0`/`PTQ1_0` occur **zero** times.
+   Ternary unpacking has nothing to unpack. The filename says "Bitnet"; the payload is a
+   k-quantized SmolLM.
+
+On the guide's point 4: Moksha **already has** ternary LUT kernels — `TQ1_0` and `PTQ1_0` are
+handled in `ref_scalar.cpp`, `quant_act.cpp`, `gemv_lut_pshufb.cpp` and the AVX2/VNNI dispatch.
+What it lacks is a genuine ternary checkpoint to run them on. That is a data gap, not a code gap.
+
+**Verdicts unchanged: Bitnet unrecoverable from this artefact; Falcon-H1 blocked on a
+non-conforming file and on Mamba2.** Both refusals remain correct. The difference from §26 is
+that §27 rests on the reference implementation rather than on inference alone.
+
+### 27.6 What would unblock Falcon-H1
+
+In order of size:
+
+1. **A conforming checkpoint.** `tiiuae/Falcon-H1-Tiny-Coder-90M` converted with the official
+   `convert_hf_to_gguf.py` from the fork — not a third-party re-quant. This alone would not
+   make it run, but it would make a port *testable*, which is the blocker.
+2. Then Mamba2: chunked scan, conv1d, `ssm_d` skip, gated RMS norm, per-path multipliers.
+3. Then logit-level comparison against the reference on a fixed token sequence.
+
+Step 1 is the gate. Without it step 2 produces unverifiable code.
