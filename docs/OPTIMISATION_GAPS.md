@@ -270,6 +270,33 @@ how far it goes:
 
 ---
 
+## 4b-bis. Checkpoint contracts (finding T6)
+
+**REFUSED, not run.** Two real Drive checkpoints exposed one failure mode from both sides.
+
+`falcon-h1` was not in the architecture registry and fell through to the MIXTRAL default. Every
+layer therefore reported `layer_is_gdn() == false`, its 168 `ssm_*` tensors were bound and never
+executed, and its `ssm_out` was used as the attention output projection. Measured proof: zeroing
+all 168 SSM payloads produced **byte-identical output** (`md5` equal, two prompts). Fluent, fast,
+and missing every layer's sequence mixing.
+
+`Bitnet-SmolLM-135M-Q3_K_M` has 8 tensors per block against llama's 9 — no `attn_norm` at all.
+The string occurs zero times in the file, and the payload is contiguous with no unexplained
+gaps, so the data is not present under another name. **Unrecoverable from this artefact**; it
+needs re-exporting. Attention over an un-normalised residual is a different function, not a
+degraded one.
+
+Fixed: unknown architectures are refused (`arch_registry.cpp`), with `mixtral` named explicitly so
+the fallthrough removal does not break it; a structural contract table refuses a half-populated
+block on any architecture and names the missing tensor; `blk.N.ffn_norm` is accepted as a synonym
+for `.weight` (bit-identical, `max |Δlogit| = 0.0`). Gate S covers all of it.
+
+Not fixed: Falcon-H1 is still not runnable. Its SSM has a `D` skip term (`ssm_d`) that
+`gdn_step_and_query` does not implement, so registering the name would have produced a different
+wrong answer. Marked **BLOCKED: architecture unsupported**, not "in progress".
+
+---
+
 ## 4c. Keeping this document honest (finding T5)
 
 Every stale entry this audit fixed had the same biography: it was true when written, the code

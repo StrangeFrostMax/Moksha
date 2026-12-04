@@ -231,6 +231,11 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
         lb.o_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
     }
 
+    // Three spellings are in circulation for the same vector. The bare `blk.N.ffn_norm`
+    // form is not a typo we are tolerating: it is what the Falcon-H1 GGUFs actually
+    // contain, while every sibling tensor in those files does carry `.weight`
+    // (`attn_norm.weight`, `ssm_conv1d.weight`, `ssm_dt.bias`). Requiring the suffix
+    // rejected an otherwise well-formed hybrid checkpoint over a naming inconsistency.
     std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
     lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
     if (!lb.ffn_norm_f32) {
@@ -238,7 +243,15 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
         lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
     }
     if (!lb.ffn_norm_f32) {
-        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing ffn_norm/post_attention_norm on layer %u", l);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_norm", l);
+        lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    }
+    if (!lb.ffn_norm_f32) {
+        if (err_buf && err_cap) {
+            std::snprintf(err_buf, err_cap,
+                          "Missing ffn_norm.weight / post_attention_norm.weight / ffn_norm "
+                          "on layer %u", l);
+        }
         return false;
     }
 

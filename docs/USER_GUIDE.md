@@ -40,6 +40,7 @@ MLA / SWA) LLMs.
 23. [OpenAI-compatible server (`moksha-serve`)](#23-openai-compatible-server-moksha-serve)
 24. [Activation-aware residency, dual-band planning & route digests (v1.6)](#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16)
 25. [Dynamic depth / early exit (v1.8)](#25-dynamic-depth--early-exit-v18)
+26. [Checkpoint contracts: refused or executed (v1.9)](#26-checkpoint-contracts-refused-or-executed--never-silently-half-run-v19)
 
 ---
 
@@ -48,7 +49,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 20/20 verification suites (Gate 0 .. Gate R)
+make check                            # 21/21 verification suites (Gate 0 .. Gate S)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -1458,8 +1459,109 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 20/20 and `make check-asan` 20/20 pass with this gate in the matrix.
+`make check` 21/21 and `make check-asan` 21/21 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
 which is the only configuration where the papers' result would be meaningful.
+
+---
+
+## 26. Checkpoint contracts: refused, or executed — never silently half-run (v1.9)
+
+Two checkpoints from a real model collection exposed a failure mode this engine could not
+previously see: **a file that loads, runs at full speed, produces fluent output, and does not
+use a large fraction of its own weights.**
+
+### 26.1 The case that prompted this
+
+`Falcon-H1-Tiny-Coder-90M` is a *parallel hybrid*: every block runs Mamba2/SSM state mixing
+**and** attention, adds them, then the FFN. Its GGUF is keyed `general.architecture = falcon-h1`.
+
+That string was not in the architecture registry. It fell through to the final `else`, which
+set `ArchFamily::MIXTRAL`. Consequences, all silent:
+
+* `layer_is_gdn()` was false on all 24 layers, so the GDN binder block never ran and the
+  `ssm_*` tensors were backed into the arena and never executed;
+* the file has no `attn_output` (its output projection is `ssm_out`), and the binder falls back
+  from `attn_output` to `ssm_out` *unconditionally* — so the SSM output projection was used as
+  the attention output matrix.
+
+Measured proof, not inference: **zeroing the payload of all 168 `ssm_*` tensors produced
+byte-identical output** on two different prompts (`md5` identical). The model was answering
+with every layer's sequence mixing removed.
+
+The engine also cannot host this architecture even in principle yet: Falcon-H1's SSM carries a
+`D` skip term (`ssm_d`, shape `[1, 24]`) and Moksha's `gdn_step_and_query` has no such term
+(`grep ssm_d` finds only `ssm_dt`/`ssm_d_state`). Registering the name alone would have produced
+a *different* wrong answer.
+
+### 26.2 What was changed
+
+| Change | Where | Why |
+| :--- | :--- | :--- |
+| Unknown architecture **refused** instead of defaulting to Mixtral | `arch_registry.cpp` | A refused load is recoverable; a confident wrong answer is not |
+| `mixtral` named explicitly | `arch_registry.cpp` | It was previously reached only through the fallthrough, so removing the fallthrough would have broken it |
+| Structural contract check | `arch_registry.cpp` `kLayerContracts` | Architecture-independent: *attention present without `attn_norm`* and *recurrent block present but incomplete* are refused on every layer |
+| Refusal names the tensor | `ModelHParams::contract_error` → engine `last_err_` | A diagnosis, not just a failure |
+| `blk.N.ffn_norm` accepted | `bytecode.cpp` | Falcon-H1 GGUFs use the bare spelling while every sibling tensor carries `.weight` |
+
+Refusals now read:
+
+```
+Unsupported model architecture (layer 0: attention present without attn_norm.weight
+  (missing blk.0.attn_norm.weight))
+Unsupported model architecture (layer 0: recurrent block present but incomplete
+  (missing blk.0.ssm_conv1d.weight))
+```
+
+### 26.3 The `ffn_norm` alias is bit-identical
+
+`blk.N.ffn_norm` is accepted as a synonym for `blk.N.ffn_norm.weight`. Verified by renaming the
+tensor in a real checkpoint and comparing: **max |Δlogit| = 0.0**. Same bytes, same arithmetic.
+
+### 26.4 What could NOT be fixed
+
+`Bitnet-SmolLM-135M-Q3_K_M.gguf` is **unrecoverable**, and the refusal is permanent by design.
+
+It has 8 tensors per block — `attn_q/k/v/output`, `ffn_gate/up/down`, `ffn_norm` — where a llama
+block needs 9. `attn_norm` (the pre-attention norm) is absent. This is not a naming variant:
+
+* the string `attn_norm` occurs **zero times anywhere in the file**, including inside the
+  tokenizer vocabulary blob, as does `post_attention_norm`, `ln_1` and `input_layernorm`;
+* the payload is **contiguous with no unexplained gaps** — each tensor offset follows exactly
+  from the previous tensor's size — so the data is not present under another name;
+* the omission is uniform across all 6 layers, the signature of a converter template bug rather
+  than a damaged block.
+
+Attention over an un-normalised residual is not a degraded answer, it is a different function.
+No correct running of this file exists from this artefact; it needs re-exporting from the
+original weights. If Moksha "made it work", it would be inventing the missing norm.
+
+### 26.5 Verified
+
+`Gate S` (`tests/test_gateS_checkpoint_contract.cpp`), 6 checks:
+
+* **S1** an unregistered architecture is refused, not defaulted;
+* **S2** attention presenting without `attn_norm` is refused;
+* **S3** an incomplete recurrent group is refused;
+* **S4** the refusal names the offending tensor;
+* **S5** the bare `ffn_norm` spelling is accepted and is **bit-identical** (`max |Δlogit| = 0.0`);
+* **S6** a complete, registered checkpoint still loads — no over-rejection.
+
+Two bugs were found in the gate itself while writing it, both of which would have made it pass
+for the wrong reason: a GGUF string rename that changed the byte length (silently corrupting the
+header, so the file was refused as *unparseable* rather than by the contract), and a kv walker
+that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
+or a malformed fixture reads as a pass.
+
+`make check` 21/21 and `make check-asan` 21/21.
+
+### 26.6 Still open
+
+* **Falcon-H1 is not runnable.** It is now refused with a clear message instead of being run
+  incorrectly. Supporting it needs the parallel SSM+attention block and the `D` skip term, and
+  cannot be validated without a reference implementation.
+* The contract table covers the two shapes seen so far. A novel hybrid (e.g. one whose recurrent
+  part is not triggered by `ssm_in.weight`) would still slip through; the general defence is
+  refusing unknown architectures, which is now in place.
