@@ -135,6 +135,26 @@ sub-allocation overruns. Bounds are now asserted arithmetically.
   the proportional bound kept as a second limit.
 - **`-Wmismatched-tags`** on Android NDK: `class` vs `struct` forward-declaration mismatches.
   Hit twice (`ExpertEntry`, `KernelTable`). Only clang/NDK enforces it.
+- **Windows `Gate H7`** ("loop x3 must cost more compute than loop x1"). This one was **not** a
+  flake to be re-tolerated; the assertion was wrong twice over:
+  1. It compared wall clock (`st3.prefill_ms > st1.prefill_ms`). On the Windows runner both
+     prefills finished inside one clock tick and printed `0.00`/`0.00` ms, so the check was
+     `0.00 > 0.00`. On a slow machine the same check would pass on noise alone.
+  2. The line directly above it, `CHECK(moksha_effective_layers(c1) == 4, "loop=1 must execute
+     4 layer passes")`, **could never fail for the reason its message claims**.
+     `moksha_effective_layers()` returns `loop_unroll_ ? loop_unroll_ : loop_count_ * loop_span_`
+     (`engine.h:115`) — pure arithmetic over the configuration. It returns 12 whether or not a
+     single layer body ran. The gate did not check that loops do work; it checked that a
+     multiplication works.
+
+  Fixed by counting the work instead of timing it: `moksha_stats_t.layer_passes_executed` is
+  incremented once inside each layer loop body (both the prefill and the verify-batch path), and
+  H7 now asserts `st3.layer_passes_executed == 3 * st1.layer_passes_executed`. That is exact,
+  deterministic and platform-independent. Verified to have teeth by making the increment
+  unconditional-but-dead (`if (false)`), which fails with
+  `loop=1 executed no layer passes at all`. Wall clock remains printed as a diagnostic and is no
+  longer asserted. This is the only wall-clock assertion in the 16 suites (`grep` for
+  `CHECK(..._ms ...)` finds no others).
 
 ---
 

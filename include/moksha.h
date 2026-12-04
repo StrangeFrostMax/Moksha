@@ -179,6 +179,10 @@ typedef struct moksha_stats {
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
     uint64_t policy_substitution_rejects; // scans whose best similarity was below the floor
+    // Layer passes actually executed, counted inside the layer loop. Distinct from
+    // moksha_effective_layers(), which is pure arithmetic over the configuration and
+    // therefore says nothing about whether the loop bodies ran.
+    uint64_t layer_passes_executed;
 } moksha_stats_t;
 
 // ============================================================================

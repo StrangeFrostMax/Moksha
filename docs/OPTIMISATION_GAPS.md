@@ -78,7 +78,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 |---|---|---|---|---|
 | K1 | Compressed KV, default on | **SHIPPED** | `roto4` 198.01→61.69 MiB (**3.21×**); `roto3` 49.69 | — |
 | K2 | Sparse KV recall (`--kv-top-m`) | **SHIPPED** | `kv_cache.cpp:517` bounded recall index | — |
-| K3 | Dual-band planner | **SHIPPED** | reports near/far mass split, sizes K2 from data | Learned bands need training |
+| K3 | Dual-band planner | **LIBRARY ONLY** | `DualBandPlanner` reports the near/far mass split and `Gate J3` exercises it directly, but it has **no production caller** — it does not size K2. See K10 | Learned bands need training |
 | K4 | **SealKV per-channel offset** | **MISSING** | KV codec has per-block scale/RMS only, no subtractable channel offset | The paper's +32 pts claim; cheapest remaining win |
 | K5 | **Prefix/prompt cache in server** | **MISSING** | `--slot-count` now exists and batching works, but each request still resets its own KV: the same 30-token prompt reports `prompt_tokens: 30` on the second call, i.e. no cross-request reuse | A prefix hash → slot map. Per-slot addressing already exists (S1). |
 | K6 | AlignKV block-granular eviction | **MISSING** | no block scorer | Only matters once eviction ships |
@@ -165,6 +165,25 @@ Recording these because each one costs a week if someone re-derives it:
 * **`--kv-top-m`** — wired and used by the recall index. Not dead.
 * **`--expert-pins`** — wired; the field is `expert_policy_pins`, which is why a
   grep for the flag name returns zero and makes it look dead. It is not.
+
+---
+
+## 4a. Gates that could not fail (test integrity)
+
+A gate that cannot fail for the reason it claims is worse than a missing gate: it converts "we
+never checked" into "this is checked and green". Three were found during the v1.7 audit, all by
+asking of each assertion *"what code change would turn this red?"* and then making that change.
+
+| # | Gate | The assertion | Why it could not fail | Fix |
+|---|---|---|---|---|
+| T1 | N6b *(added)* | prefill consults the importance gate | The gate was only ever exercised on the decode path. Prefill passed its own per-expert max as the reference, so `w > ratio*w` held for every weight and the gate rejected 100% of prefill misses — silently, while decode substituted normally. Nothing measured prefill, so nothing failed | `N6b` runs prefill **only**; fails on revert with `the reference weight is self-referential` |
+| T2 | H7 | `loop x3 must cost more compute than loop x1` | Compared wall clock. On Windows both prefills landed inside one tick, printing `0.00`/`0.00` ms, so the check was `0.00 > 0.00`. On a slow machine it would pass on noise | Counted instead of timed: `layer_passes_executed` incremented in the loop body; H7 asserts exactly `3x`. Verified to fail via a dead increment |
+| T3 | H7 | `loop=1 must execute 4 layer passes` | `moksha_effective_layers()` is `loop_count_ * loop_span_` (`engine.h:115`) — pure configuration arithmetic. It returns 12 whether or not a layer body ever runs. The message describes work the assertion never observes | Same counter as T2; the config check is kept but relabelled as what it is |
+
+The common failure mode: **an assertion whose message names a behaviour while its expression
+tests a proxy for that behaviour.** `grep` for `CHECK(..._ms ...)` now finds no wall-clock
+assertions in the 16 suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
+linearity) compare deterministic byte and miss counters, not time.
 
 ---
 
