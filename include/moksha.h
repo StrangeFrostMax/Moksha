@@ -99,7 +99,16 @@ typedef struct moksha_config {
     // ------------------------------------------------------------------------
     uint32_t           loop_count;             // 1 (default) = standard non-looped execution
     uint32_t           loop_mid_layers;        // 0 = whole stack; >0 = loop only first N layers
-    bool               loop_renorm;            // Renorm between loops (default false)
+    bool               loop_renorm;
+    // LOOM-style input re-injection (arXiv 2610.01153). Between loop passes, add the
+    // token embedding back into the residual stream weighted by `loop_reinject_alpha`.
+    // LOOM's two stabilisers are "scale residual updates" and "re-inject the input
+    // embedding every loop"; the engine had a *trained-vector* form of the first
+    // (loop_mid_w, which a stock GGUF does not carry) and none of the second. This one
+    // needs no trained parameters, so it is the only part of the recipe a stock
+    // checkpoint can use. Off by default; whether it helps is measured, not assumed.
+    bool               loop_reinject;
+    float              loop_reinject_alpha;   // weight of the re-injected embedding (0.5 typical)
     const char*        loop_last_weight;       // Optional GGUF tensor name (final-loop scale)
     const char*        loop_mid_weight;        // Optional GGUF tensor name (mid-loop scale)
     // ------------------------------------------------------------------------

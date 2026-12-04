@@ -451,6 +451,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
     loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
     loop_renorm_ = bindings_.loop_renorm;
+    loop_reinject_ = cfg_.loop_reinject;
+    loop_reinject_alpha_ = (cfg_.loop_reinject_alpha > 0.0f) ? cfg_.loop_reinject_alpha : 0.5f;
     loop_mid_w_   = bindings_.loop_mid_w_f32;
     loop_final_w_ = bindings_.loop_final_w_f32;
     // Effective depth per token = looped passes + trailing layers that run exactly once.
@@ -789,6 +791,9 @@ void MokshaEngine::close() noexcept {
     expert_idx_.close_sidecar();
     shutdown_vulkan_uma(&vk_ctx_);
     gguf_.close();
+    std::free(loop_emb_);
+    loop_emb_     = nullptr;
+    loop_emb_cap_ = 0;
     arena_.release();
     tok_hist_len_ = 0;
     tok_hist_len_ = 0;
@@ -1913,6 +1918,10 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
+            // LOOM re-injection needs the input the recurrence started from. Captured
+            // here because this is the only place the embedding exists on its own; by the
+            // first loop boundary h_cur_ has already accumulated a full pass of updates.
+            if (loop_reinject_) note_loop_input_embedding(h_cur_);
             physical_store_.advance_policy_tick();
             // `policy_votes` is true only for a decode step: prefill and speculative replay
             // pass false. The gate must respect that, because prefill and batched prefill
@@ -1960,6 +1969,12 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                                     inst.op == OpCode::LAYER_MOE_FFN)) {
             loop_pass_ = inst.loop_idx;
             apply_loop_boundary(h_cur_, /*is_final=*/false);
+            if (loop_reinject_ && loop_emb_) {
+                // LOOM's second stabiliser, in the only form a stock checkpoint admits:
+                // h <- h + alpha * embedding. Parameter-free, so it needs no training.
+                const float a = loop_reinject_alpha_;
+                for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += a * loop_emb_[i];
+            }
         }
         if (loop_count_ > 1u && ((inst.flags & kInstFlagFinalLoop) != 0u) &&
             (inst.op == OpCode::FINAL_LOGITS)) {
@@ -2683,6 +2698,17 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     trace_token_done();
     return MOKSHA_OK;
+}
+
+void MokshaEngine::note_loop_input_embedding(const float* emb) noexcept {
+    if (!emb) return;
+    if (loop_emb_ == nullptr || loop_emb_cap_ < hp_.d_model) {
+        // Allocated once and kept: the residual width never changes for a context.
+        loop_emb_ = static_cast<float*>(std::malloc(sizeof(float) * hp_.d_model));
+        if (loop_emb_ == nullptr) { loop_emb_cap_ = 0; return; }
+        loop_emb_cap_ = hp_.d_model;
+    }
+    std::memcpy(loop_emb_, emb, sizeof(float) * hp_.d_model);
 }
 
 void MokshaEngine::apply_loop_boundary(float* h, bool is_final) const noexcept {
@@ -4303,6 +4329,8 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_count              = 1;
     cfg->loop_mid_layers         = 0;
     cfg->loop_renorm             = false;
+    cfg->loop_reinject           = false;
+    cfg->loop_reinject_alpha     = 0.5f;
     cfg->loop_last_weight        = nullptr;
     cfg->loop_mid_weight         = nullptr;
     cfg->expert_policy_pins      = 0;

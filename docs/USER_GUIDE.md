@@ -699,6 +699,8 @@ Costs and refusals, stated plainly:
 | `--loop <N>` | `1` | Passes over the block stack per token. |
 | `--loop-layers <N>` | `0` | Loop only the first `N` layers (`0` = whole stack). |
 | `--loop-renorm` | off | `output_norm` at non-final loop boundaries. |
+| `--loop-reinject` | off | Add the token embedding back at each loop boundary (LOOM-style). **Measured: does not help** — see `docs/LOOP_STABILISERS.md`. |
+| `--loop-reinject-alpha` | 0.5 | Weight of the re-injected embedding. |
 | `--loop-mid <tensor>` | — | GGUF `[d_model]` F32 scale for non-final boundaries. |
 | `--loop-last <tensor>` | — | GGUF `[d_model]` F32 scale after the final loop. |
 

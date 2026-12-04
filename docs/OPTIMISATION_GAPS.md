@@ -85,7 +85,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | K6 | AlignKV block-granular eviction | **MISSING** | no block scorer | Only matters once eviction ships |
 | K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
 | K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
-| K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
+| K9 | DLA for looped models | **MISSING — and now deliberately blocked** | We have `--loop`. Measured on held-out text: loop x2 takes Tiny-Moe from ppl **259 to 15199 (58x worse)**; `--loop-renorm` only gets to 10979. LOOM-style input re-injection recovers 1-2% (`docs/LOOP_STABILISERS.md`) | Compressing the KV of a loop that degrades output by 58x saves memory on work that should not be done. Needs a loop-trained checkpoint first |
 | K10 | DualBandPlanner → `--kv-top-m` wiring | **SHIPPED** (API) | `moksha_kv_autotune_begin()` runs a bounded calibration window that feeds real attention rows to the planner; `moksha_set_kv_top_m()` is the post-open setter that did not exist. **Measured**: 91.5% of attention mass sat in the last 49 of 55 positions, so the planner suggested a far budget of **1** — a correct answer, and one the hand-set default would never have produced | Nothing applies the suggestion automatically, deliberately: moving the recall budget changes logits. `--kv-autotune` CLI flag is not wired yet (see below) |
 
 ### 1.4 MoE levers
