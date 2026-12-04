@@ -289,7 +289,10 @@ private:
     void run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32_t B,
                                    uint32_t base_pos) noexcept;
 
-    void issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state, bool freeze_l) noexcept;
+    // `h_cur_state` must be h_attn + shared_out: the routed gate at layer l+1 is applied to
+    // that sum, so the call sites sit AFTER execute_shared_expert(), not after attention.
+    void issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_state,
+                              bool freeze_l) noexcept;
 
     void forward_single_token_internal(int32_t token, uint32_t seq_pos,
                                        bool policy_votes, float* out_logits) noexcept;

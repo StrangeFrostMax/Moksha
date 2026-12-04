@@ -185,6 +185,7 @@ foreach(t
     test_gateV_loop_placement
     test_gateW_transition_prediction
     test_gateX_kv_axis
+    test_gateY_lookahead_input
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

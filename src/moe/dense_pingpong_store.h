@@ -63,6 +63,15 @@ public:
     bool     enabled() const noexcept { return active_; }
     bool     has_sidecar() const noexcept { return bp_active_; }
     uint64_t plane0_reads() const noexcept { return plane0_reads_; }
+
+    // Prefetch usefulness: of the slots this store prefetched ahead of demand, how many
+    // were actually reused before being displaced. The ratio is the signal Strata's
+    // `gate_capacity()` closes its read-ahead on (STRATA_IO_PF_GATE_USEFUL, default 0.10):
+    // read-ahead that is never used costs I/O and cache occupancy for nothing. Here it is
+    // MEASURED AND PUBLISHED ONLY -- nothing gates on it yet, because a gate needs a
+    // measured crossover on a real model and there is none here. See docs/STRATA_REVIEW.md.
+    uint64_t prefetch_slots_issued() const noexcept { return prefetch_issued_; }
+    uint64_t prefetch_slots_used()   const noexcept { return prefetch_used_; }
     uint32_t total_dense_layers() const noexcept { return n_dense_layers_; }
     uint32_t pinned_count() const noexcept { return n_pinned_; }
     uint32_t streamed_count() const noexcept { return n_streamed_; }
@@ -152,6 +161,8 @@ private:
     size_t             bp_raw_stride_  = 0;
     uint32_t           epoch_counter_  = 1;
     uint64_t           plane0_reads_   = 0;
+    uint64_t           prefetch_issued_ = 0;   // slots dispatched with is_prefetch = true
+    uint64_t           prefetch_used_   = 0;   // ...that a demand hit then found ready
 
     const GgufReader*  gguf_           = nullptr;
     pal::FileHandle    bp_file_{};

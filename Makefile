@@ -127,7 +127,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateU_per_head_kv \
 	$(BIN_DIR)/test_gateV_loop_placement \
 	$(BIN_DIR)/test_gateW_transition_prediction \
-	$(BIN_DIR)/test_gateX_kv_axis
+	$(BIN_DIR)/test_gateX_kv_axis \
+	$(BIN_DIR)/test_gateY_lookahead_input
 
 .PHONY: all tools tests check check-asan clean
 
@@ -212,7 +213,8 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateU_per_head_kv \
 	$(BIN_DIR)/test_gateV_loop_placement \
 	$(BIN_DIR)/test_gateW_transition_prediction \
-	$(BIN_DIR)/test_gateX_kv_axis
+	$(BIN_DIR)/test_gateX_kv_axis \
+	$(BIN_DIR)/test_gateY_lookahead_input
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
