@@ -156,6 +156,16 @@ typedef struct moksha_config {
     //   expert_policy_mask: bit0 temporal leases, bit1 heat-ranked victims,
     //   bit2 admission veto. 0 = everything off == v1.5.0 behaviour.
     // ------------------------------------------------------------------------
+    // Sequence-transition expert prediction (MoE-Infinity, arXiv:2401.14361).
+    //   0 = off (default). 1 = maintain a first-order Markov table of
+    //   (layer, previous expert) -> successor counts from observed routing and feed its
+    //   top-k into the same prefetch/lookahead admission the spatial predictor uses.
+    //   Training-free, no extra weights, ~160 KiB of counters at 64x256x8, allocated once
+    //   at open. Its hit rate on a trained model is a MEASUREMENT this repository cannot
+    //   make (no trained checkpoint); on a random-weight fixture the transition matrix is
+    //   flat by construction, so Gate W asserts the machinery, not a hit rate.
+    uint32_t           expert_transition_pred;
+    uint32_t           expert_transition_topk;  // successors predicted per layer (0 = 4)
     uint32_t           expert_policy_pins;     // 0 = off; K = pinned hottest experts per MoE layer
     uint32_t           expert_policy_mask;     // 0 = off; bitmask of policy mechanisms (see above)
     // ------------------------------------------------------------------------
@@ -231,6 +241,8 @@ typedef struct moksha_stats {
     uint64_t policy_balancing_no_victim; // activation-ranked scans that found no evictable slot
     uint64_t policy_forward_protected;   // M5: slots skipped as victims because the router
                                          // lookahead predicted them within the horizon
+    uint64_t transition_preds;           // MoE-Infinity: sequence-transition predictions issued
+    uint64_t transition_hits;            // ... and how many of those experts were actually selected
     uint64_t policy_forward_scanned;     // M5: victim-scan steps where a forward filter was active
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert

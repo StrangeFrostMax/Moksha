@@ -183,6 +183,8 @@ foreach(t
     test_gateT_forward_eviction
     test_gateU_per_head_kv
     test_gateV_loop_placement
+    test_gateW_transition_prediction
+    test_gateX_kv_axis
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

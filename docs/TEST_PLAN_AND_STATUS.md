@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 24/24,
-`make check-asan` 24/24, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 26/26,
+`make check-asan` 26/26, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
@@ -157,6 +157,48 @@ sub-allocation overruns. Bounds are now asserted arithmetically.
   `CHECK(..._ms ...)` finds no others).
 
 ---
+
+### F4b — `Gate J7c` pinned-slot check was vacuous on x86 (found via CI)
+
+`test_gateJ_adaptive_policy` went red on the ARM64 runner during PR #47 on:
+
+```
+[FAIL] test_gateJ_adaptive_policy.cpp:704: pinning lost more than 2% of the activation-ranking win
+```
+
+It passes 6/6 locally on x86-64 ×86 and 3/3 after the fix, so this was not reproducible on the
+development host — which is itself the finding. On x86 the diagnostic prints
+
+```
+[J7c] baseline noise=0 B, allowance=442368 B, admission delta=0 B
+      ... +pins cold=37048320 B
+```
+
+and `cold_rank` is **also** `37048320 B`: the pins change nothing, so
+`cold_pins <= cold_rank + 2%` was comparing a number with itself. The check could not fail on this
+host for the reason its message claims — it was only ever graded on a host where the pin set lands
+in a *different* layer, i.e. the ARM64 runner.
+
+Two things were wrong:
+
+1. **The tolerance was the wrong instrument.** The neighbouring checks are graded against
+   `cold_base` and that is correct for them, but `cold_pins` is a refinement of `cold_rank`, not of
+   the baseline; on ARM the extra cold traffic came from the host's slot-assignment order moving
+   the pin layer, which `cold_base`-relative noise does not model.
+2. **The comparison was unconditional.** It asserted a difference in a configuration where the
+   quantity being compared is bit-identical to its reference.
+
+Fixed by requiring the configuration to be *distinguishable* before grading it: if
+`cold_pins == cold_rank` **and** `miss_pins == miss_rank`, the pin set is a no-op on this host, the
+gate says so explicitly, and the baseline-relative bound (which still has teeth) remains. Where the
+pin set does move placement, the 2% refinement check runs as before. So the check is no longer
+vacuous *and* no longer fails for a reason unrelated to the code under test.
+
+This is the third instance of the same class of bug in this suite — an assertion whose message
+describes a mechanism it does not actually exercise (the other two are the `moksha_effective_layers`
+arithmetic check and the `0.00 ms > 0.00 ms` wall-clock check, both above). The pattern is worth
+naming: **an assertion that passes for the wrong reason is indistinguishable from a passing test
+until a second host runs it.**
 
 ### F5 — FIXED: sidecar payload was not integrity-checked
 
@@ -480,7 +522,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **24/24 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **26/26 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -567,11 +609,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 24/24 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 26/26 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 24/24 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 26/26 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

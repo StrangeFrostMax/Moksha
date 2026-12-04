@@ -524,6 +524,21 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     // autotune window is opened.
     band_planner_.init(arena_);
     band_planner_ready_ = true;
+
+    // Sequence-transition expert prediction (MoE-Infinity). Allocated only when asked,
+    // because it costs ~160 KiB at 64x256x8 and a model that never enables it should not
+    // pay for the table.
+    transition_pred_on_ = (cfg_.expert_transition_pred != 0u) && hp_.is_moe();
+    if (transition_pred_on_) {
+        transition_topk_ = cfg_.expert_transition_topk ? cfg_.expert_transition_topk : 4u;
+        if (transition_topk_ > TransitionPredictor::kMaxPredicted) {
+            transition_topk_ = TransitionPredictor::kMaxPredicted;
+        }
+        if (!transition_pred_.init(hp_.n_layers, hp_.n_experts + hp_.n_null_experts, arena_)) {
+            return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+
+    }
     kv_autotune_scratch_ = arena_.alloc_array<float>(DualBandPlanner::kMaxPositions, kCacheLine);
     head_budget_ = arena_.alloc_array<uint32_t>(
         static_cast<size_t>(hp_.n_layers ? hp_.n_layers : 1u) * (hp_.n_heads ? hp_.n_heads : 1u));
@@ -2127,6 +2142,39 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                                   selected, /*freeze_state=*/!policy_votes,
                                                   &stats_.logical_cache_hits, &stats_.logical_cache_lookups);
             record_route_trace(selected, hp_.n_experts_used);
+
+            if (transition_pred_on_) {
+                // MoE-Infinity, inference-time half. Two things happen here and they are
+                // deliberately separate from the spatial `FatePredictor` above:
+                //   observe : record what this layer actually routed to, so the table
+                //             learns (layer, prev) -> next from real decisions.
+                //   predict : ask what it expects NEXT TOKEN at this same layer, which
+                //             the spatial predictor structurally cannot answer, and hand
+                //             that to the same prefetch path.
+                // Routing, arithmetic and logits are untouched: this only changes which
+                // experts are resident when the next token asks for them.
+                uint32_t ids[LogicalCache::kMaxTopK];
+                for (uint32_t i = 0; i < hp_.n_experts_used && i < LogicalCache::kMaxTopK; ++i) {
+                    ids[i] = selected[i].expert_id;
+                }
+                transition_pred_.observe_decision(lb.layer_idx, ids, hp_.n_experts_used);
+
+                uint32_t pred[TransitionPredictor::kMaxPredicted];
+                const uint32_t prev = ids[hp_.n_experts_used > 0 ? hp_.n_experts_used - 1u : 0u];
+                const uint32_t got  = transition_pred_.predict(lb.layer_idx, prev,
+                                                               transition_topk_, pred);
+                if (got > 0) {
+                    transition_preds_ += got;
+                    for (uint32_t i = 0; i < got; ++i) {
+                        for (uint32_t j = 0; j < hp_.n_experts_used; ++j) {
+                            if (pred[i] == ids[j]) { transition_hits_++; break; }
+                        }
+                    }
+                    physical_store_.record_prediction(lb.layer_idx, pred, got,
+                                                      physical_store_.policy_tick());
+                    physical_store_.prefetch_experts_async(lb.layer_idx, pred, got);
+                }
+            }
 
             execute_shared_expert(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, h_cur_);
 
@@ -4036,6 +4084,9 @@ void MokshaEngine::reset_kv() noexcept {
     ard_.reset();
     logical_cache_.reset();
     physical_store_.reset_policy();
+    // A new sequence must not inherit the previous prompt's last expert as its
+    // predecessor, or the first token of every prompt is predicted from the wrong state.
+    if (transition_pred_on_) transition_pred_.new_sequence();
     std::memset(secant_head_, 0, sizeof(secant_head_));
     std::memset(secant_cnt_, 0, sizeof(secant_cnt_));
     tok_hist_len_ = 0;
@@ -4072,6 +4123,8 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_balancing_no_victim = ep.stats().balancing_no_victim;
     out_stats->policy_forward_protected   = physical_store_.forward_victim_protected();
     out_stats->policy_forward_scanned     = physical_store_.forward_victim_scanned();
+    out_stats->transition_preds           = transition_preds_;
+    out_stats->transition_hits            = transition_hits_;
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }
@@ -4530,6 +4583,8 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_reinject_alpha     = 0.5f;
     cfg->loop_last_weight        = nullptr;
     cfg->loop_mid_weight         = nullptr;
+    cfg->expert_transition_pred  = 0;
+    cfg->expert_transition_topk  = 4;
     cfg->expert_policy_pins      = 0;
     cfg->expert_policy_mask      = 0;
     cfg->expert_substitution_floor      = 0.0f;  // off: substitution changes logits
