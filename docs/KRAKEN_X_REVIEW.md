@@ -81,8 +81,11 @@ multiply in the inner loop.
   applied once per block as a subtraction of `sum(x)`, because `maddubs` takes an
   **unsigned** first operand — so the 0..2 magnitude rides there and `x` is never negated,
   which keeps `x = -128` exact.
-- **ARM64 NEON** (`gemv_dotprod.cpp`): the same algorithm with `vmulq_u8` /
-  `vmull_u8`+`vshrn_n_u16` and `vdotq_s32`. *This port has not been executed* — see §4.
+- **ARM64 NEON — written, failed CI, and removed.** The port was implemented with
+  `vmulq_u8` / `vmull_u8`+`vshrn_n_u16` / `vdotq_s32` and is **not in the tree**. See §4: it
+  failed Gate A on the ARM64 runner and there is no aarch64 toolchain here to debug it, so
+  shipping it would have meant shipping a kernel nobody could execute. ARM keeps the base
+  fallback, which is correct.
 
 The decode is the reference expression, not a second algorithm: the trit of digit `n` of
 byte `b` is `((uint16_t)(uint8_t)(b * 3^n) * 3u) >> 8`, evaluated identically. A kernel
@@ -117,19 +120,47 @@ Gate J7c, so three things were checked explicitly:
 All three mutants were caught, and all three were re-run after the SIMD-unpack rewrite
 (which initially introduced a real bug — see §4).
 
-## 4. One bug worth recording
+## 4. Two bugs worth recording, and one thing not shipped
 
-The first SIMD unpack wrote 16 trits where 32 were needed, because `_mm_cvtepu8_epi16`
-widens **eight** bytes to eight i16 lanes, not sixteen. Gate A caught it immediately
-(cosine **−0.016**, i.e. the output was unrelated to the input). Fixed by four 8-byte
-loads packed into two 32-byte stores.
+**Bug 1 — the x86 SIMD unpack (caught locally).** The first version wrote 16 trits where 32
+were needed, because `_mm_cvtepu8_epi16` widens **eight** bytes to eight i16 lanes, not
+sixteen. Gate A caught it immediately (cosine **−0.016**, i.e. output unrelated to input).
+Fixed by four 8-byte loads packed into two 32-byte stores.
 
-The NEON port was written from the same template but **cannot be compiled or run on this
-x86 host** — there is no aarch64 cross-toolchain or qemu here. It is therefore
-**unverified**; the ARM64 CI target is its first real execution. What *is* verified is the
-fallback: an unhandled type in `arm_dotprod_gemv_rows` drops to `neon_base_gemv_rows`
-(line 415), so a broken NEON path cannot silently corrupt results — it either computes
-correctly or Gate A fails on ARM.
+**Bug 2 — the NEON port (caught by CI, not fixed).** The port was written from the same
+template and **failed Gate A on the ARM64 runner**:
+
+```
+[FAIL] tests/test_gateA_kernels.cpp:96: SIMD GEMV diverged from FP64 reference oracle!
+```
+
+Getting that far took more work than the bug itself:
+
+- The CI step prints only the `[FAIL]` line, not the per-format table, and the job-log
+  endpoint (Azure blob) is unreachable from this environment, so the failing *format* was
+  not visible. A temporary step was added to re-emit the table as `::error::` annotations,
+  which are readable through the check-runs API.
+- The first read of that output said `IQ4_NL` failed — an **existing** branch, not the new
+  one. That was a misreading: annotations are returned newest-first, and the table is
+  **reverse-chronological**, so the last row shown (`Q8_0`) is not where it stopped. The
+  genuine signal was an **isolation test**: with the NEON TQ1_0 branch removed, the ARM64
+  job goes green (`41s`, all six targets pass). Re-running with only comment changes
+  restored the failure, so it is deterministic and attributable to this port.
+- The NEON algorithm was also modelled portably (aarch64 intrinsics reproduced in scalar
+  C++) against `ref_scalar`'s row expander: **0 mismatches**. So the *algorithm* is right
+  and something about the intrinsic codegen on that runner is not. Without an aarch64
+  toolchain here that is where it has to stop.
+
+**Therefore the port was removed.** A kernel that cannot be compiled or run on the machine
+that writes it, and that fails CI, is not shippable — and ARM correctness is unaffected,
+because an unhandled type in `arm_dotprod_gemv_rows` already falls through to
+`neon_base_gemv_rows` (line 415). The cost is speed on ARM, not correctness.
+
+**What to do next, if ARM throughput for TQ1_0 matters:** reproduce locally with
+`docker run --platform linux/arm64` + qemu, or take the PTQ1_0 branch (line 279) as a
+template and diff the generated assembly. The two branches are one line of `qd`/`qh`
+indexing apart in intent and should not behave differently, which is what makes this
+worth one more attempt rather than a rewrite.
 
 ## 5. What was not taken, and why
 

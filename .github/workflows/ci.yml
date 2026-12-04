@@ -387,13 +387,6 @@ jobs:
           cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release
           cmake --build build-arm64 -j$(nproc)
 
-      - name: TEMPORARY TQ1_0 arm diagnostic (remove before merge)
-        run: |
-          set +e
-          ./build-arm64/bin/test_gateA_kernels 2>&1 | grep -E 'Gate A\]|FAIL' | head -30 | while IFS= read -r line; do
-            echo "::error::$line"
-          done
-
       - name: Run Native ARM64 Gate 0..Gate E & Synthetic Roofline Bench
         run: |
           set +e
