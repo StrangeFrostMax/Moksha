@@ -682,12 +682,17 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         // stream it once. Previously this keyed on policy_votes, which the MoE
         // executor hardcodes to true, so the veto could never fire -- a silently dead
         // code path, caught only because the gate measured a zero delta.
-        if (policy_.enabled() && policy_.admission_enabled() && bypass_buf_ && !has_free_hot_slot()) {
-            policy_.note_admission_asked();
-        }
+        //
+        // has_free_hot_slot() is an O(n_slots) scan, so it is evaluated ONCE here and
+        // the result reused for both the opportunity counter and the verdict. Calling it
+        // twice per miss (as an earlier version of this instrumentation did) doubles a
+        // real cost on the miss path for no benefit.
+        const bool admission_live =
+            policy_.enabled() && policy_.admission_enabled() && bypass_buf_ &&
+            !has_free_hot_slot();
+        if (admission_live) policy_.note_admission_asked();
         const bool admission_candidate =
-            policy_.enabled() && policy_.admission_enabled() && bypass_buf_ && !has_free_hot_slot() &&
-            policy_.should_bypass_admission(layer, e);
+            admission_live && policy_.should_bypass_admission(layer, e);
         if (admission_candidate) {
             const uint32_t incoming = static_cast<uint32_t>(policy_.heat_of(layer, e) * 65536.0f);
             const uint32_t victim   = min_evictable_heat();
