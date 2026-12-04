@@ -142,6 +142,7 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
                 if (!index.sidecar_file().direct_io_active) {
                     pal::file_drop_cache(&index.sidecar_file(), ent.bp_offset, ent.bp_slot_bytes);
                 }
+                slots_[s].flags &= ~16u;   // full planes present: no longer p0-only
                 slots_[s].flags |= 4u;
                 unpack_sidecar_slot_if_needed(dst, ent, false);
             } else {
@@ -498,6 +499,7 @@ void PhysicalStore::prefetch_experts_async(uint32_t layer, const uint32_t* exper
 
         if (index_->has_sidecar()) {
             slots_[s].pending_reads = 1;
+            slots_[s].flags &= ~16u;   // full planes present: no longer p0-only
             slots_[s].flags |= 4u;
             reqs[n_reqs++] = {dst, ent.bp_offset, ent.bp_slot_bytes, static_cast<uint64_t>(s)};
         } else {
@@ -787,7 +789,19 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             if (allow_p0_only) plane0_reads_++;
             if (io_cold_bytes) (*io_cold_bytes) += sb;
             slots_[s].pending_reads = 1;
-            slots_[s].flags |= allow_p0_only ? 8u : 4u;
+            // b2 full_unpack / b3 p0_unpack record how the bytes on disk were laid out.
+            // b4 is_p0_only records that this CACHED slot holds only Plane-0, which is a
+            // different fact: the unpack above reconstructs the slot wholesale from
+            // whatever planes it was given, but the slot stays resident afterwards and a
+            // later routing decision may make the same expert a high-weight pick. That is
+            // what the demand-upgrade path at `flags & 16u` exists to handle.
+            //
+            // b4 was never set anywhere, so that upgrade path was dead by construction:
+            // `Plane-1 upgrades` could not increment on any input, and a tail expert that
+            // later became a primary one would have been computed from Plane-0 alone.
+            // Same class of defect as the admission veto and the prefill gate (T1-T3).
+            slots_[s].flags &= ~(4u | 8u | 16u);
+            slots_[s].flags |= allow_p0_only ? (8u | 16u) : 4u;
             if (n_miss_reqs < 96) {
                 miss_reqs[n_miss_reqs++] = {dst, ent.bp_offset, sb, static_cast<uint64_t>(s)};
             } else {

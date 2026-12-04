@@ -59,6 +59,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | D7 | Weight-free secant drafter | **SHIPPED (narrow)** | `eval_dense_secant` at `engine.cpp:3011`, `kSecantRank=4` | Fires only on *streamed interior* layers; **acceptance never measured on a trained model** |
 | D8 | MTP / n-gram drafters | **SHIPPED** | `draft_tokens` steps 1a/1b/2 | — |
 | D9 | **Drafter trained on compressed states (SpecZip)** | **MISSING** | — | Needs a training loop. Not an engine change. |
+| D10 | Dynamic depth / early exit (LayerSkip / CALM) | **SHIPPED (mechanism)** | `--early-exit`; Gate R 6 checks; `engine.cpp` `gate_skips_layer`. Measured on `dense-large` (24L): thr 0.3 runs 60.0% of layer passes and keeps **57.8%** top-1 agreement vs full depth; paired speedup **1.30×** median (1.13–1.36×). Thr 0.2 keeps 98.4% agreement but saves 5 of 1584 passes | **The win itself.** Both papers are *training* methods (early-exit heads + intermediate predictiveness); a stock GGUF has neither, so the layers being skipped were doing work. This entry is the mechanism plus an honest cost table, **not** a reproduction. A skipped layer still pays its Q/K-V projection to keep the KV row (see `execute_layer_qkv_only`); a "skip" that omits that write is measurably worse (top-1 91.0% → 87.5% at thr 0.22) and latently corrupt, see `USER_GUIDE.md` §25.3 |
 
 ### 1.2 Weight-byte levers
 

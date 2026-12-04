@@ -125,10 +125,16 @@ budget.
 
 - **"Shrink the KV cache"** — already done, already wired in, and not the binding constraint at
   16 GB. Was a bad priority.
-- **"Make Plane-0 the sidecar default"** — low value. It cuts bytes read by 42–44%, but it is
-  **latency-neutral** (2.1 vs 2.2 tok/s on moe-2g; 10.2 vs 9.6 on dense-large). Bytes read per token
-  turned out not to be the bottleneck on this host because the reads are page-cache hits, not real
-  I/O. It is worth having as a default for cold storage, but it will not make anything feel faster.
+- **"Make Plane-0 the sidecar default"** — low value, and now measurably **not free**. It cuts
+  bytes read by 42–44%, and it is **latency-neutral** (2.1 vs 2.2 tok/s on moe-2g; 10.2 vs 9.6 on
+  dense-large) because the reads are page-cache hits rather than real I/O. But it is also **lossy**:
+  Plane-0-only reconstruction substitutes a checkerboard midpoint for the 2-bit LSBs, so the expert
+  weights change and the logits move (measured max |Δlogit| = 1.474 against full 4-bit, `Gate Q`).
+  That makes it an accuracy/precision trade, not a re-layout, and it is why it should **not** be
+  anybody's default — the sentence above originally said "worth having as a default for cold
+  storage", which would have silently degraded every cold-storage user. Full 4-bit
+  (`--bp-tail-thresh 0.0`) *is* bit-exact against running with no sidecar; only the sub-1.0 modes
+  trade accuracy for bytes.
 
 The honest ranking for "make large models work on a 16 GB laptop" is:
 

@@ -146,10 +146,29 @@ if [[ -f $REG ]]; then
     [[ $fail -eq $prev ]] && ok "every SHIPPED register row names a symbol that exists"
 fi
 
-# --- 5. no doc may claim more gates than exist, by name ----------------------
-for g in "${GATES[@]}"; do
-    : # placeholder: presence is covered by the range/count checks above
-done
+# --- 5. the two build systems must agree on the gate list -------------------
+# `make check` and `ctest` are separate recipes and drifted apart silently: Gate Q was
+# wired into the Makefile and not into CMakeLists.txt, so the CMake CI leg would have run
+# 18 suites while the Makefile leg ran 19 and both reported success. The doc-count check
+# could not see this because it counts one Makefile.
+if [[ -f CMakeLists.txt ]]; then
+    mapfile -t CMAKE_GATES < <(grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' CMakeLists.txt | sort -u)
+    missing_in_cmake=""
+    for g in "${GATES[@]}"; do
+        printf '%s\n' "${CMAKE_GATES[@]}" | grep -qx "$g" || missing_in_cmake="$missing_in_cmake $g"
+    done
+    extra_in_cmake=""
+    for g in "${CMAKE_GATES[@]}"; do
+        printf '%s\n' "${GATES[@]}" | grep -qx "$g" || extra_in_cmake="$extra_in_cmake $g"
+    done
+    if [[ -n "$missing_in_cmake" ]]; then
+        err "CMakeLists.txt is missing gate(s) that the Makefile builds:$missing_in_cmake"
+    fi
+    if [[ -n "$extra_in_cmake" ]]; then
+        err "CMakeLists.txt builds gate(s) that the Makefile does not:$extra_in_cmake"
+    fi
+    [[ $fail -eq $prev ]] && ok "Makefile and CMake agree on the gate list (${#CMAKE_GATES[@]} gates)"
+fi
 
 if (( fail )); then
     echo "doc claims: CONTRADICTED" >&2

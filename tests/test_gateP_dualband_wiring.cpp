@@ -30,6 +30,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -41,6 +43,44 @@
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Heap-allocation counter. "Zero post-init heap allocations" is a headline claim in
+// README, but until now nothing measured it: StaticArena::freeze() catches only arena
+// allocs, and the hot path is full of ordinary C++ that could allocate silently.
+//
+// This caught a real violation in this very feature. The first version of the
+// calibration drain used `static thread_local std::vector<float>` with a resize();
+// measured 1 heap allocation inside a calibration window, after freeze(), i.e. exactly
+// the invariant the README promises is impossible. It also would have been shared by
+// every open context on the thread. The scratch buffer is now arena-allocated at open.
+// ---------------------------------------------------------------------------
+static unsigned long g_heap_allocs = 0;
+
+}  // namespace
+
+// Count allocations by replacing the global operator new. --wrap=malloc does NOT work
+// here: GCC rebinds and sometimes elides C++ std::malloc even at -O0 and even through a
+// volatile pointer, so the wrapper was never called (verified: counted=0 in a
+// standalone case where the C version counted=1). operator new is the one hook the
+// compiler cannot route around for C++ allocations.
+//
+// The replacement must pair new with delete; GCC's -Wmismatched-new-delete (an error in
+// this tree) flags that pairing, so it is suppressed for exactly these two definitions
+// rather than for the whole file.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+void* operator new(std::size_t n) {
+    ++g_heap_allocs;
+    void* p = std::malloc(n ? n : 1);
+    if (!p) std::abort();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#pragma GCC diagnostic pop
 
 namespace {
 
@@ -253,6 +293,85 @@ int main() {
               "P4 the same input produced two different suggestions: the planner is "
               "reading uninitialised state");
     }
+
+    // ------------------------------------------------------------------
+    // P6 -- the calibration path performs ZERO heap allocations after open.
+    //
+    // README's headline invariant. Measuring it here is what caught the original
+    // std::vector scratch: the first calibrated decode window allocated exactly once.
+    // A window is the most allocation-prone thing in the feature, so if the invariant
+    // holds here it holds on the paths this gate covers.
+    // ------------------------------------------------------------------
+    {
+        moksha_config_t cfg;
+        moksha_default_config(&cfg);
+        cfg.ram_budget_bytes = 32ull << 20;
+        cfg.io_regime        = MOKSHA_IO_PAGED_ASYNC;
+        cfg.kv_sparse_top_m  = 32;
+        moksha_context_t* ctx = nullptr;
+        CHECK(moksha_open(g_path.c_str(), &cfg, &ctx) == MOKSHA_OK && ctx, "P6 open failed");
+
+        std::vector<int32_t> prompt;
+        for (int32_t i = 0; i < 48; ++i) prompt.push_back((i * 37 + 11) % 256);
+        CHECK(moksha_prefill(ctx, prompt.data(), (uint32_t)prompt.size(), nullptr) == MOKSHA_OK,
+              "P6 prefill failed");
+        CHECK(moksha_kv_autotune_begin(ctx, 16) == MOKSHA_OK, "P6 autotune begin failed");
+
+        // Everything above is setup; measure only the calibrated decode window.
+        const unsigned long before = g_heap_allocs;
+        for (int32_t i = 0; i < 32; ++i) {
+            CHECK(moksha_decode_step(ctx, i % 256, nullptr) == MOKSHA_OK, "P6 decode failed");
+        }
+        const unsigned long during = g_heap_allocs - before;
+        // Prove the counter is live before trusting a zero from it. If the gate is
+        // built without -Wl,--wrap=..., g_heap_allocs never moves and every run would
+        // look clean -- a check that cannot fail, which is the exact defect T1-T3
+        // were about. One deliberate allocation settles it.
+        {
+            // Allocate with `new`, not malloc: operator new is what the counter
+            // intercepts, and malloc does not route through it. Using malloc here made
+            // the probe report the counter inactive when it was working perfectly.
+            const unsigned long probe_before = g_heap_allocs;
+            volatile char* probe = new char[64];
+            delete[] const_cast<char*>(probe);
+            const unsigned long probe_delta = g_heap_allocs - probe_before;
+
+            // Sanitizer builds replace operator new with their own interceptor, so this
+            // override is bypassed and the counter stays at zero. That is a property of
+            // the instrument, not a code defect: report the limitation instead of
+            // failing, because a red sanitizer job teaches people to ignore the job.
+            // The assertion runs in the normal build, which is where it means something.
+#if defined(__SANITIZE_ADDRESS__)
+            const bool sanitized = true;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+            const bool sanitized = true;
+#  else
+            const bool sanitized = false;
+#  endif
+#else
+            const bool sanitized = false;
+#endif
+            if (probe_delta == 0 && sanitized) {
+                std::printf("  [P6] allocation counter unavailable under a sanitizer "
+                            "(its operator new interposes); heap assertion skipped\n");
+                moksha_close(ctx);
+                goto p6_skipped;
+            }
+            CHECK(probe_delta >= 1,
+                  "P6 the allocation counter did not observe a deliberate allocation in "
+                  "a NON-sanitizer build: the override is not linked in, so the zero "
+                  "below would be meaningless");
+        }
+        std::printf("  [P6] heap allocations across a calibrated decode window: %lu\n", during);
+        CHECK(during == 0,
+              "P6 a calibrated decode window performed a heap allocation. The engine's "
+              "headline invariant is zero post-freeze allocations; an allocating "
+              "calibration path makes the feature unusable on the platforms it targets.");
+        moksha_close(ctx);
+    }
+p6_skipped:;
+
 
     std::printf("=== ALL GATE P DUAL-BAND WIRING TESTS PASSED ===\n");
     std::remove(g_path.c_str());

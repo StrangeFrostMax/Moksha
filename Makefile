@@ -93,6 +93,7 @@ TOOLS := \
 	$(BIN_DIR)/moksha-pack \
 	$(BIN_DIR)/moksha-genmodel \
 	$(BIN_DIR)/moksha-locality-probe \
+	$(BIN_DIR)/moksha-ee-probe \
 	$(BIN_DIR)/moksha-batch-bench
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
@@ -118,7 +119,9 @@ TESTS := \
 	$(BIN_DIR)/test_gateM_batched_moe \
 	$(BIN_DIR)/test_gateN_expert_substitution \
 	$(BIN_DIR)/test_gateO_policy_liveness \
-	$(BIN_DIR)/test_gateP_dualband_wiring
+	$(BIN_DIR)/test_gateP_dualband_wiring \
+	$(BIN_DIR)/test_gateQ_sidecar_planes \
+	$(BIN_DIR)/test_gateR_dynamic_depth
 
 .PHONY: all tools tests check check-asan clean
 
@@ -146,6 +149,10 @@ $(BIN_DIR)/moksha-bench: tools/moksha_bench.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
+$(BIN_DIR)/moksha-ee-probe: tools/moksha_ee_probe.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
 $(BIN_DIR)/moksha-batch-bench: tools/moksha_batch_bench.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $(OPT_FLAGS) $(EXTRA_CXXFLAGS) -o $@ $< $(LIB_MOKSHA) $(LDFLAGS) $(EXTRA_LDFLAGS)
 
@@ -169,6 +176,10 @@ $(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
+# Gate P's P6 replaces global operator new to count heap allocations. No extra link
+# flags are needed; the override lives in the test. (--wrap=malloc was tried first and
+# does not work: GCC rebinds C++ std::malloc and never calls the wrapper.)
+
 check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gate0_tokenizer
 	$(BIN_DIR)/test_gateA_kernels
@@ -188,6 +199,8 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateN_expert_substitution
 	$(BIN_DIR)/test_gateO_policy_liveness
 	$(BIN_DIR)/test_gateP_dualband_wiring
+	$(BIN_DIR)/test_gateQ_sidecar_planes
+	$(BIN_DIR)/test_gateR_dynamic_depth
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

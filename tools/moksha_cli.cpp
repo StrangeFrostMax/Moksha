@@ -71,6 +71,11 @@ void print_usage(const char* prog) {
         "Files & logging\n"
         "  --sidecar <file.bp>   Stream coalesced/bitplane experts from a .moksha.bp sidecar\n"
         "  --bp-tail-thresh <f>  Plane-0 2-bit MSB cold-tail routing threshold (default: 0 = full 4-bit)\n"
+        "  --early-exit <f>      Dynamic depth: stop walking layers once the residual\n"
+        "                        stream stops moving (relative threshold, 0 = off).\n"
+        "                        NOT LayerSkip/CALM: those need a trained checkpoint.\n"
+        "  --early-exit-min <n>  Never exit before n layers (default: half the stack)\n"
+        "  --early-exit-patience <n>  Consecutive converged layers required (default 2)\n"
         "  --drafter-log <dir>   Enable Discard-Driven Drafter Refresh v3.1 capture\n"
         "  --no-log              Privacy override: never capture drafter segments\n"
         "  --telemetry <file>    Append self-describing JSONL telemetry\n",
@@ -195,6 +200,8 @@ int main(int argc, char** argv) {
 
     moksha_config_t cfg;
     moksha_default_config(&cfg);
+    moksha_early_exit_config_t ee_cfg;
+    moksha_early_exit_default(&ee_cfg);
     moksha_sample_params_t sp;
     moksha_default_sample_params(&sp);
 
@@ -319,6 +326,13 @@ int main(int argc, char** argv) {
             cfg.bitplane_sidecar_path = argv[++i];
         } else if (!std::strcmp(a, "--bp-tail-thresh") && i + 1 < argc) {
             cfg.bitplane_tail_threshold = std::strtof(argv[++i], nullptr);
+        } else if (!std::strcmp(a, "--early-exit") && i + 1 < argc) {
+            ee_cfg.mode      = 1;
+            ee_cfg.threshold = std::strtof(argv[++i], nullptr);
+        } else if (!std::strcmp(a, "--early-exit-min") && i + 1 < argc) {
+            ee_cfg.min_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--early-exit-patience") && i + 1 < argc) {
+            ee_cfg.patience = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--kv-top-m") && i + 1 < argc) {
             const uint32_t requested = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
             cfg.kv_sparse_top_m = requested;
@@ -408,6 +422,15 @@ int main(int argc, char** argv) {
 
     moksha_context_t* ctx = nullptr;
     const moksha_status_t open_st = moksha_open(model_path, &cfg, &ctx);
+    if (open_st == MOKSHA_OK && ctx && ee_cfg.mode != 0) {
+        const moksha_status_t es = moksha_set_early_exit(ctx, &ee_cfg);
+        if (es != MOKSHA_OK) {
+            std::fprintf(stderr, "[moksha] --early-exit rejected: %s\n",
+                         moksha_status_string(es));
+            moksha_close(ctx);
+            return 1;
+        }
+    }
     if (open_st != MOKSHA_OK) {
         const char* detail = moksha_last_error(nullptr);
         std::fprintf(stderr, "[moksha] Failed to open '%s': %s (%s)\n",
@@ -652,6 +675,8 @@ int main(int argc, char** argv) {
         "admission bypass %llu | pins %llu\n"
         "  Substitution    : hits %llu / scanned %llu | rejected %llu  "
         "(NOT bit-exact when hits > 0)\n"
+        "  Dynamic Depth   : %llu exits / %llu steps | %llu layer passes saved | "
+        "%llu evals | depth now %u | prefill at full depth %llu\n"
         "  Route Digest    : %s\n",
         max_seq, double(moksha_kv_bytes(ctx)) / (1024.0 * 1024.0),
         moksha_effective_layers(ctx), cfg.loop_count ? cfg.loop_count : 1u,
@@ -677,6 +702,12 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(st.policy_substitution_hits),
         static_cast<unsigned long long>(st.policy_substitution_checked),
         static_cast<unsigned long long>(st.policy_substitution_rejects),
+        static_cast<unsigned long long>(st.early_exit_steps),
+        static_cast<unsigned long long>(st.decode_tokens),
+        static_cast<unsigned long long>(st.early_exit_layers_saved),
+        static_cast<unsigned long long>(st.early_exit_evaluations),
+        moksha_early_exit_depth(ctx),
+        static_cast<unsigned long long>(st.early_exit_prefill_bypasses),
         route_hex);
 
     std::free(logits);

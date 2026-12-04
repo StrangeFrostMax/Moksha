@@ -128,6 +128,13 @@ if(MSVC)
     target_compile_options(moksha-bench PRIVATE /EHsc)
 endif()
 
+# Dynamic-depth measurement: logits agreement + wall clock, per threshold.
+add_executable(moksha-ee-probe tools/moksha_ee_probe.cpp)
+target_link_libraries(moksha-ee-probe PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-ee-probe PRIVATE /EHsc)
+endif()
+
 # Dense locality probe: measures whether panel-granular FFN reuse exists at all.
 # Builds on every platform so the CI matrix proves it, not just the Linux build.
 add_executable(moksha-locality-probe tools/moksha_locality_probe.cpp)
@@ -170,6 +177,8 @@ foreach(t
     test_gateN_expert_substitution
     test_gateO_policy_liveness
     test_gateP_dualband_wiring
+    test_gateQ_sidecar_planes
+    test_gateR_dynamic_depth
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

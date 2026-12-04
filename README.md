@@ -27,10 +27,12 @@ logits and the expert route trace stay **0-byte identical** (`Gate J`).
   reproducibility commitment any third party checks with `sha256sum`. Integrity, not attestation
   (stated plainly — see [§24.3](docs/USER_GUIDE.md#243-verifiable-route-digest-moksha_route_digest)).
 * `DualBandPlanner` — measures where attention mass actually lives (near-window fraction, far
-  budget, block sparsity, span). **Library-only today:** it is unit-tested (`Gate J3`) and answers
-  all the questions `--kv-top-m` leaves to guesswork, but no call site feeds its output into the
-  recall index — `KvCache::set_sparse_top_m()` exists with zero callers outside `init()`. Wiring it
-  needs a calibration pass plus a post-open setter; until then `--kv-top-m` is set by hand.
+  budget, block sparsity, span) and now **feeds the recall index**: `moksha_kv_autotune_begin()`
+  opens a bounded calibration window, `moksha_kv_autotune_suggest()` reports the sized far budget,
+  and `moksha_set_kv_top_m()` applies it after open. **Nothing applies it automatically** — moving
+  the budget changes logits, so it stays an explicit act like `--expert-substitute`. There is no
+  CLI flag for it yet, so from a user's point of view `--kv-top-m` is still hand-set; `Gate P`
+  holds the API contract.
 
 New gate: **`Gate J`**. Details: [§24 of the guide](docs/USER_GUIDE.md#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16).
 
@@ -126,7 +128,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`18/18` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`20/20` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
