@@ -291,6 +291,17 @@ the fallthrough removal does not break it; a structural contract table refuses a
 block on any architecture and names the missing tensor; `blk.N.ffn_norm` is accepted as a synonym
 for `.weight` (bit-identical, `max |Δlogit| = 0.0`). Gate S covers all of it.
 
+**Correction (v1.10):** the claim above that "`ssm_out` was used as the attention output
+projection" is **wrong**. The file has a proper `blk.N.attn_output.weight` `[512,512]` on all 24
+layers, distinct from `ssm_out.weight` `[768,512]`; the fallback exists but was not triggered.
+What was lost is the SSM branch only. See USER_GUIDE §27.1.
+
+Also measured against the reference implementation (`tiiuae/llama.cpp-Falcon-H1`, built here):
+**the official fork refuses this file too** — `key not found: falcon-h1.ssm.mamba_d_ssm`. The
+converter writes 29 `falcon-h1.*` keys; the file has 9. Restoring all 20 missing keys plus the
+`ffn_pre_norm` rename makes it *load* and then **segfault** on decode, so it yields no ground
+truth for a port. This is a non-conforming artefact, not solely an engine limitation.
+
 Not fixed: Falcon-H1 is still not runnable. Its SSM has a `D` skip term (`ssm_d`) that
 `gdn_step_and_query` does not implement, so registering the name would have produced a different
 wrong answer. Marked **BLOCKED: architecture unsupported**, not "in progress".
