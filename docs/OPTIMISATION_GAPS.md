@@ -51,10 +51,10 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | # | Optimisation | State | Evidence | What is missing |
 |---|---|---|---|---|
 | D1 | Batched decode (dense) | **SHIPPED** | 3.30× / 3.57× at B=4; Gate G9 `0.00e+00` | — |
-| D2 | Batched decode (**MoE**) | **MISSING** | `engine.cpp` `case OpCode::LAYER_MOE_FFN: return 0;` | Per-slot expert state + union-of-routes per layer. Explicitly refused, not silently wrong. |
+| D2 | Batched decode (**MoE**) | **SHIPPED** | `engine.cpp:3130` `LAYER_MOE_FFN` handles a batch: per-slot routing plus ONE union acquire per layer; Gate M `M2` is bit-identical to the serial path, `M4` proves the workspace is slot-indexed. Measured gain only **1.14× at B=2** (`docs/BATCHED_MOE.md`) | — |
 | D3 | Batched decode (**GDN/hybrid**) | **MISSING** | `batch_supported()` returns false if any `layer_is_gdn` | Recurrent state is per-sequence; needs B recurrent states, not B KV slots |
 | D4 | Speculative decode in CLI | **SHIPPED** | `decode_speculative`; 0.70×–1.11× on real checkpoints | — |
-| D5 | Speculation in the server | **SHIPPED** (this branch) | `--spec auto|on|off`, `moksha_has_drafter()`; A/B on the fixture is token-identical | — |
+| D5 | Speculation in the server | **SHIPPED** | `--spec auto|on|off`, `moksha_has_drafter()`; A/B on the fixture is token-identical | — |
 | D6 | **Cross-sequence surrogate drafting (CSDV)** | **MISSING** | no call site combines draft + batch | The §7 mechanism from `docs/ULTRA_LOW_MEMORY_ANALYSIS.md`. Gate C1 is unrun. |
 | D7 | Weight-free secant drafter | **SHIPPED (narrow)** | `eval_dense_secant` at `engine.cpp:3011`, `kSecantRank=4` | Fires only on *streamed interior* layers; **acceptance never measured on a trained model** |
 | D8 | MTP / n-gram drafters | **SHIPPED** | `draft_tokens` steps 1a/1b/2 | — |
@@ -78,13 +78,14 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 |---|---|---|---|---|
 | K1 | Compressed KV, default on | **SHIPPED** | `roto4` 198.01→61.69 MiB (**3.21×**); `roto3` 49.69 | — |
 | K2 | Sparse KV recall (`--kv-top-m`) | **SHIPPED** | `kv_cache.cpp:517` bounded recall index | — |
-| K3 | Dual-band planner | **SHIPPED** | reports near/far mass split, sizes K2 from data | Learned bands need training |
+| K3 | Dual-band planner | **LIBRARY ONLY** | `DualBandPlanner` reports the near/far mass split and `Gate J3` exercises it directly, but it has **no production caller** — it does not size K2. See K10 | Learned bands need training |
 | K4 | **SealKV per-channel offset** | **MISSING** | KV codec has per-block scale/RMS only, no subtractable channel offset | The paper's +32 pts claim; cheapest remaining win |
-| K5 | **Prefix/prompt cache in server** | **MISSING** | `openai_server.cpp:356` resets KV per request; no `--slot-count` in `moksha-serve` | KV would need per-slot addressing wired into the server |
+| K5 | **Prefix/prompt cache in server** | **MISSING** | `--slot-count` now exists and batching works, but each request still resets its own KV: the same 30-token prompt reports `prompt_tokens: 30` on the second call, i.e. no cross-request reuse | A prefix hash → slot map. Per-slot addressing already exists (S1). |
 | K6 | AlignKV block-granular eviction | **MISSING** | no block scorer | Only matters once eviction ships |
 | K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
 | K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
 | K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
+| K10 | **DualBandPlanner → `--kv-top-m` wiring** | **DARK** | `src/kv/dual_band.*` is complete and `Gate J3`-tested, but no call site calls `observe()` and `KvCache::set_sparse_top_m()` has zero callers after `init()`. README §v1.6 implied the engine sizes recall from data; it does not | A calibration pass + a post-open setter. Until then `--kv-top-m` is a hand-set constant |
 
 ### 1.4 MoE levers
 
@@ -105,10 +106,10 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 
 | # | Item | State | Evidence |
 |---|---|---|---|
-| S1 | `--slot-count` in `moksha-serve` | **MISSING** | not in `moksha-serve --help` |
+| S1 | `--slot-count` in `moksha-serve` | **SHIPPED** | `--slot-count <N>` present in `moksha-serve --help`; sets `n_decode_slots` and `opts.slot_count` |
 | S2 | Speculation in server | **SHIPPED** | D5; `--spec` |
-| S3 | Prompt cache / KV reuse | **MISSING** | K5 |
-| S4 | Concurrent requests | **MISSING** | single-threaded accept loop; serialized by design |
+| S3 | Prompt cache / KV reuse | **MISSING** | duplicate of K5 — one gap, tracked once |
+| S4 | Concurrent requests | **SHIPPED** | Measured on `moe_large`, `--slot-count 4`: 4 concurrent requests 618/663 ms vs 4 sequential 2525/2425 ms (**≈3.8×**, n=2 after warm-up) |
 | S5 | `/v1/responses` | **MISSING** | `route_not_implemented` (501) |
 | S6 | `/v1/embeddings` | **MISSING** | `route_not_implemented` |
 | S7 | Model downloader / tokenizer fetch | **MISSING** | by design |
@@ -164,6 +165,25 @@ Recording these because each one costs a week if someone re-derives it:
 * **`--kv-top-m`** — wired and used by the recall index. Not dead.
 * **`--expert-pins`** — wired; the field is `expert_policy_pins`, which is why a
   grep for the flag name returns zero and makes it look dead. It is not.
+
+---
+
+## 4a. Gates that could not fail (test integrity)
+
+A gate that cannot fail for the reason it claims is worse than a missing gate: it converts "we
+never checked" into "this is checked and green". Three were found during the v1.7 audit, all by
+asking of each assertion *"what code change would turn this red?"* and then making that change.
+
+| # | Gate | The assertion | Why it could not fail | Fix |
+|---|---|---|---|---|
+| T1 | N6b *(added)* | prefill consults the importance gate | The gate was only ever exercised on the decode path. Prefill passed its own per-expert max as the reference, so `w > ratio*w` held for every weight and the gate rejected 100% of prefill misses — silently, while decode substituted normally. Nothing measured prefill, so nothing failed | `N6b` runs prefill **only**; fails on revert with `the reference weight is self-referential` |
+| T2 | H7 | `loop x3 must cost more compute than loop x1` | Compared wall clock. On Windows both prefills landed inside one tick, printing `0.00`/`0.00` ms, so the check was `0.00 > 0.00`. On a slow machine it would pass on noise | Counted instead of timed: `layer_passes_executed` incremented in the loop body; H7 asserts exactly `3x`. Verified to fail via a dead increment |
+| T3 | H7 | `loop=1 must execute 4 layer passes` | `moksha_effective_layers()` is `loop_count_ * loop_span_` (`engine.h:115`) — pure configuration arithmetic. It returns 12 whether or not a layer body ever runs. The message describes work the assertion never observes | Same counter as T2; the config check is kept but relabelled as what it is |
+
+The common failure mode: **an assertion whose message names a behaviour while its expression
+tests a proxy for that behaviour.** `grep` for `CHECK(..._ms ...)` now finds no wall-clock
+assertions in the 16 suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
+linearity) compare deterministic byte and miss counters, not time.
 
 ---
 

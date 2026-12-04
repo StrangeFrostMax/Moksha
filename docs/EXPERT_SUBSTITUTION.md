@@ -91,6 +91,7 @@ Measured, `tests/test_gateN_expert_substitution.cpp`:
 | Check | Result |
 |---|---|
 | N2 twin substitution, 24 decode steps | **44 substitutions, logits bit-identical (0.000e+00 over 259 values)** |
+| N6b twin substitution, **prefill only**, ratio 0.15 | 391 scans, **73 substitutions** — the prefill path is not exempt from the gate (see §7 bug 0) |
 | N3 physical misses | **52 → 20 (−61.5%)**, cold I/O removed by construction |
 | N4 importance gate at 0.0 | 0 substitutions, **0 scans** — gate proven live, not silently dead |
 | N5 similarity floor at 1.001 | 52 scans, **0 hits, 52 rejections** — floor proven live |
@@ -162,6 +163,27 @@ has not been reproduced here. Treat the mechanism as built and verified, and its
 unmeasured on real weights.
 
 ## 7. Bugs this work found and fixed
+
+0. **The importance gate was silently disabled on the entire prefill path** (found in a
+   post-merge audit, fixed here). `execute_moe_prefill_layer_major` acquires **one expert at a
+   time** with `count == 1`, and passed that expert's own maximum weight as the gate's reference.
+   Inside the store, `max_w` is then the max over a one-element array, i.e. `w` itself, so the
+   test `w > ratio * max_w` reduces to `w > 0.15 * w` — true for every positive weight. The gate
+   rejected **every** prefill miss while decode substituted normally, and only decode was ever
+   measured, so nothing caught it.
+
+   Measured on the twin fixture, prefill-only, at the documented default ratio 0.15:
+
+   | | scans | hits |
+   |---|---|---|
+   | before | **0** | **0** |
+   | after | 391 | **73** |
+
+   The reference is now an explicit `gate_reference_weight` argument that the prefill path
+   computes over *every token in the chunk*, because that is what "the strongest weight in this
+   routing decision" means. Gate N `N6b` locks it: it runs prefill only (no decode step) and
+   fails with the exact diagnosis if the reference goes back to being self-referential.
+
 
 1. **`PhysicalStore::init` did not admit `enable_substitution`** into its policy-init
    condition. A substitution-only configuration fell through to the `else` branch, wiped the

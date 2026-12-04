@@ -188,7 +188,7 @@ Moksha/
 ## 3. Gate Index
 
 The roadmap above uses "Gate" names as phase markers; the authoritative list of executable suites is
-the CI matrix. Current state: **13/13 suites passing** across 5 platforms.
+the CI matrix. Current state: **16/16 suites passing** across 5 CI targets.
 
 | Gate | Suite | Covers |
 | :--- | :--- | :--- |

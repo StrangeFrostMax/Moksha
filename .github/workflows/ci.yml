@@ -344,15 +344,35 @@ jobs:
         run: |
           # --output-on-failure is useless when the raw job log is unreadable, so
           # also emit one annotation naming each failing test.
-          ctest --test-dir build-cmake --output-on-failure || {
-            rc=$?
-            for t in build-cmake/Testing/Temporary/LastTest.log; do
-              [[ -f "$t" ]] || continue
-              fails="$(awk '/The following tests FAILED/{f=1;next} f&&/^[[:space:]]*[0-9]+ - /{gsub(/^[[:space:]]+/,"");printf "%s ",$0}' "$t")"
-              echo "::error title=CTest failures::${fails:-see log} (ctest rc=${rc})"
+          #
+          # Two bugs made that impossible until now:
+          #   1. the loop iterated over the log file NAME, not its contents, so the
+          #      extractor never ran at all;
+          #   2. the awk read Testing/Temporary/LastTest.log, which does NOT contain
+          #      the "The following tests FAILED" summary -- CTest writes that to
+          #      stdout only. Verified locally: grep finds 0 occurrences in the log.
+          #      So even a correct loop printed "see log", which is exactly what a
+          #      reader cannot do when the Actions log endpoint is unavailable.
+          # The summary is now captured from stdout, and each failing test is re-run
+          # so its own output lands in the annotation.
+          OUT=$(mktemp)
+          ctest --test-dir build-cmake --output-on-failure 2>&1 | tee "$OUT"
+          rc=${PIPESTATUS[0]}
+          if [[ $rc -ne 0 ]]; then
+            fails="$(awk '/The following tests FAILED/{f=1;next} f&&/^[[:space:]]*[0-9]+ - /{gsub(/^[[:space:]]+/,"");printf "%s;",$0}' "$OUT")"
+            echo "::error title=CTest failures::${fails:-unparsable; ctest rc=${rc}} (ctest rc=${rc})"
+            IFS=';' read -ra ARR <<< "$fails"
+            for entry in "${ARR[@]}"; do
+              [[ -n "$entry" ]] || continue
+              name="${entry#* - }"
+              name="${name%% *}"
+              [[ -n "$name" ]] || continue
+              detail="$(ctest --test-dir build-cmake -R "^${name}$" --output-on-failure 2>&1 | tail -25)"
+              echo "::error title=CTest detail: ${name}::$(printf '%s' "$detail" | head -c 3000)"
             done
             exit $rc
-          }
+          fi
+          rm -f "$OUT"
           ZMM_CNT=$(objdump -d build-cmake/libmoksha_lib.a build-cmake/bin/moksha | grep -cE 'zmm[0-9]|tdpbssd|tileloadd' || true)
           test "${ZMM_CNT}" -eq 0
 

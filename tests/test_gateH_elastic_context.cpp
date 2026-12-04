@@ -303,8 +303,13 @@ int main() {
         CHECK(run(1, lgt_x1b.data(), &c1b), "loop=1 repeat prefill failed");
         CHECK(run(3, lgt_x3.data(), &c3), "loop=3 prefill failed");
 
-        CHECK(moksha_effective_layers(c1) == 4, "loop=1 must execute 4 layer passes");
-        CHECK(moksha_effective_layers(c3) == 12, "loop=3 must execute 12 layer passes");
+        // moksha_effective_layers() is pure arithmetic over the configuration
+        // (loop_count_ * loop_span_ in engine.h), so on its own it cannot tell a
+        // working loop path from one that never runs a single layer body. Keep it
+        // as a cheap config check, but the work assertion below uses the counter
+        // that is incremented inside the layer loop.
+        CHECK(moksha_effective_layers(c1) == 4, "loop=1 must report 4 effective layers");
+        CHECK(moksha_effective_layers(c3) == 12, "loop=3 must report 12 effective layers");
 
         // Determinism: identical configuration yields byte-identical logits.
         CHECK(std::memcmp(lgt_x1.data(), lgt_x1b.data(), lgt_x1.size() * sizeof(float)) == 0,
@@ -324,7 +329,23 @@ int main() {
         moksha_get_stats(c3, &st3);
         std::printf("  [H7] loop x1: prefill %.2f ms | loop x3: prefill %.2f ms (%.2fx work)\n",
                     st1.prefill_ms, st3.prefill_ms, st3.prefill_ms / (st1.prefill_ms + 1e-9));
-        CHECK(st3.prefill_ms > st1.prefill_ms, "loop x3 must cost more compute than loop x1");
+        // "loop x3 must cost more compute" used to be checked against wall clock:
+        //   CHECK(st3.prefill_ms > st1.prefill_ms)
+        // That is a race, not an assertion. It failed on Windows, where both
+        // prefills finished inside one clock tick and printed 0.00/0.00 ms, so the
+        // comparison was 0.00 > 0.00. It would also pass on a machine slow enough
+        // for noise to supply the difference. Count the work instead: the counter is
+        // incremented once per executed layer body, so it is exact and deterministic.
+        std::printf("  [H7] layer passes executed: loop x1 = %llu | loop x3 = %llu\n",
+                    (unsigned long long)st1.layer_passes_executed,
+                    (unsigned long long)st3.layer_passes_executed);
+        CHECK(st1.layer_passes_executed > 0, "loop=1 executed no layer passes at all");
+        CHECK(st3.layer_passes_executed == 3 * st1.layer_passes_executed,
+              "loop=3 did not execute exactly 3x the layer passes of loop=1: the "
+              "recurrence is not re-running the stack, so depth is a no-op");
+        // Timing stays as diagnostics only -- it is informative, never asserted.
+        std::printf("  [H7] prefill wall clock: loop x1 = %.2f ms | loop x3 = %.2f ms\n",
+                    st1.prefill_ms, st3.prefill_ms);
         // Parameter RAM is unchanged: identical arena capacity for loop x1 and loop x3.
         //
         // NOTE: arena_bytes_capacity is derived from the MODEL, not the loop count, so
