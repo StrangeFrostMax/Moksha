@@ -386,6 +386,24 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         }
     }
 
+    // Chunk-wide strongest router weight, for the substitution importance gate.
+    //
+    // This MUST span every token in the chunk, not just the expert being acquired. The
+    // gate asks "is this expert's share of the gate mass small enough that reading a
+    // different expert's weights instead is defensible", and the reference point is the
+    // strongest weight the token actually gave out. Passing the per-expert maximum
+    // instead -- which is what this call site did at first, because `matched_wts` is
+    // per-expert -- makes max_w == w, so `w > ratio*w` holds for every ratio < 1 and the
+    // gate rejects unconditionally. The prefill path then scanned 0 misses even with
+    // byte-identical twins, while decode substituted normally.
+    float chunk_max_w = 0.0f;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const SelectedExpert* sel = token_routes + static_cast<size_t>(t) * top_k;
+        for (uint32_t k = 0; k < top_k; ++k) {
+            if (sel[k].weight > chunk_max_w) chunk_max_w = sel[k].weight;
+        }
+    }
+
     // Layer-Major Expert Sweep: iterate ascending expert_id 0 .. E-1 -> canonical INV-7 reduction
     // AND each active expert is loaded from SSD AT MOST ONCE across all B tokens!
     for (uint32_t e = 0; e < hp.n_experts; ++e) {
@@ -406,16 +424,16 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         }
         if (m_cnt == 0) continue;
 
-        float max_w = 0.0f;
-        for (uint32_t m = 0; m < m_cnt; ++m) {
-            if (matched_wts[m] > max_w) max_w = matched_wts[m];
-        }
-
+        // The gate's reference weight is the chunk-wide maximum (see chunk_max_w), NOT the
+        // maximum for this expert: a single-expert acquisition has count == 1, so whatever
+        // weight is passed here becomes max_w inside the store, and a self-referential
+        // maximum disables the gate entirely.
         ExpertPtrs ep;
         uint32_t   eff_e = e;
+        const float sub_w = matched_wts[0];   // this expert's weight for its first matched token
         pstore.acquire_layer_experts(layer, &e, 1, policy_votes, &ep,
-                                     io_hits, io_misses, io_cold_bytes, io_stall_ms, &max_w,
-                                     &eff_e);
+                                     io_hits, io_misses, io_cold_bytes, io_stall_ms, &sub_w,
+                                     &eff_e, &chunk_max_w);
 
         const uint32_t mid_q8k_stride = (n_ff + QK_K - 1) / QK_K;
         const uint32_t mid_q80_stride = (n_ff + QK8_0 - 1) / QK8_0;

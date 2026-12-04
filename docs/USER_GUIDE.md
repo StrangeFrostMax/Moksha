@@ -47,7 +47,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 10/10 verification suites (Gate 0 .. Gate H)
+make check                            # 16/16 verification suites (Gate 0 .. Gate N)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -120,7 +120,7 @@ adb push build-android/bin/moksha /data/local/tmp/ && adb shell /data/local/tmp/
 * **Zero `AVX-512` / `AMX`**: `objdump -d` must find no `zmm`, `tdpbssd`, `tileloadd`, `tilestored`.
 * **Zero exceptions / RTTI**: `-fno-exceptions -fno-rtti` (MSVC: `/EHs-c- /GR-`).
 * **Zero hot-path heap**: the `StaticArena` is frozen at the end of `moksha_open()`.
-* **10 gate suites** (`Gate 0` … `Gate H`) on 5 CI targets: Linux x86-64 AVX2, Linux x86-64
+* **16 gate suites** (`Gate 0` … `Gate N`) on 5 CI targets: Linux x86-64 AVX2, Linux x86-64
   AVX-VNNI (CMake/Ninja), Linux ARM64 NEON/I8MM, Windows MSVC, Android NDK.
 
 ---
@@ -1196,6 +1196,13 @@ Expert Policy   : leases reused 623 | heat-ranked victims 82 | admission bypass 
 `--kv-top-m` otherwise leaves to guesswork: how much mass the near window actually carries, how
 many far positions are needed to keep a target fraction, and whether sparse recall pays for its
 index bytes at all.
+
+> **Status: library-only, not wired to the engine.** Nothing calls `observe()` during normal
+> execution, and no call site passes `suggest_far_budget()` into `--kv-top-m`. The class is
+> complete and unit-tested (`Gate J3` recovers a planted band structure), but using it today
+> means writing the calibration loop yourself. `KvCache::set_sparse_top_m()` has no caller after
+> `init()`, so a post-open setter is the missing link. Do not read §24 as "the engine sizes its
+> own recall budget" — it does not.
 
 ```cpp
 DualBandPlanner p; p.init(arena);

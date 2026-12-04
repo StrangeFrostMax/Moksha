@@ -27,9 +27,12 @@ logits and the expert route trace stay **0-byte identical** (`Gate J`).
   reproducibility commitment any third party checks with `sha256sum`. Integrity, not attestation
   (stated plainly — see [§24.3](docs/USER_GUIDE.md#243-verifiable-route-digest-moksha_route_digest)).
 * `DualBandPlanner` — measures where attention mass actually lives (near-window fraction, far
-  budget, block sparsity, span) so `--kv-top-m` is sized from data.
+  budget, block sparsity, span). **Library-only today:** it is unit-tested (`Gate J3`) and answers
+  all the questions `--kv-top-m` leaves to guesswork, but no call site feeds its output into the
+  recall index — `KvCache::set_sparse_top_m()` exists with zero callers outside `init()`. Wiring it
+  needs a calibration pass plus a post-open setter; until then `--kv-top-m` is set by hand.
 
-New gate: **`Gate J`** (12 suites now). Details: [§24 of the guide](docs/USER_GUIDE.md#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16).
+New gate: **`Gate J`**. Details: [§24 of the guide](docs/USER_GUIDE.md#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16).
 
 **`v1.5.0` — OpenAI-compatible remote LLM server.** `moksha-serve` turns any GGUF checkpoint into
 an OpenAI API endpoint that any SDK, LangChain, or editor plugin can use unmodified:
@@ -123,7 +126,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`13/13` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`16/16` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |
@@ -140,6 +143,9 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 | **Gate I** | `test_gateI_openai_server` | Hand-written RFC 8259 JSON parser (escapes, surrogate pairs, 7 malformed bodies, depth bombs), five chat templates, real-socket HTTP parsing, every OpenAI route + status code, SSE chunk framing with JSON-valid payloads and `[DONE]`, **KV isolation across sequential requests** | **PASS** |
 | **Gate J** | `test_gateJ_adaptive_policy` | SHA-256 vs 5 NIST vectors + chunk-boundary invariant, expert-policy heat/lease/admission/pin semantics, dual-band planner recovering a planted band structure, **0-byte logits and 0-byte route-trace diff across policy off/on/pins/25%-slots**, `moksha_route_digest` == `sha256sum` of the exported trace, and the measured **70% cold-read** win under slot pressure | **PASS** |
 | **Gate K** | `test_gateK_vulkan_expert_affinity` | GPU half of activation-aware expert balancing: mirror budget math, **refusal to run approximate arithmetic without explicit opt-in**, clean disable on arena exhaustion, heat-ranked promotion with hysteresis, COPE batch crossover, CPU reference oracle vs independent naive implementation (`1.3e-11`), **expert-mirror dequantize verified bit-identical to the GGUF's own values (`K9`)**, **expert FFN geometry validated against real `ne[]` metadata (`K10`)**, forced fallback for unmirrored experts, and `--vulkan-uma on/off` **0-byte logit & route diff** with no ICD present. The device dispatch itself is tagged `MOKSHA_TODO_VULKAN_EXPERT` and **has never executed** | **PASS** |
+| **Gate L** | `test_gateL_server_batching` | Multi-request server batching: 4 concurrent requests byte-identical to serial, join-window bypass for streaming, error paths, refusal on non-multiplexable models | **PASS** |
+| **Gate M** | `test_gateM_batched_moe` | Batched MoE decode: logits bit-identical to the single-sequence path for every slot (`0.000e+00`), slot independence, width > top-k (slot-indexed workspace), dense path unaffected | **PASS** |
+| **Gate N** | `test_gateN_expert_substitution` | Resident expert substitution: exactness on byte-identical twins (`0.000e+00`), both gates proven live by counter delta, prefill path gated, no lease leak, negative result on non-redundant experts | **PASS** |
 
 - **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
 

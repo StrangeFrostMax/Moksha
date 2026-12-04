@@ -221,6 +221,43 @@ int main() {
     std::printf("  [N6] random init: %llu scans, 0 hits -- correctly refuses (negative result)\n",
                 (unsigned long long)plain.sub_checked);
 
+    // ---- N6b: the PREFILL path obeys the importance gate --------------------
+    {
+        // The prefill path acquires one expert at a time, so it cannot infer "the strongest
+        // weight in this routing decision" from its own arguments: count == 1 makes the
+        // weight and the reference the same number and `w > ratio*w` is then true for every
+        // ratio < 1. It shipped that way, and the gate rejected every prefill miss while
+        // decode substituted normally -- a whole code path silently exempt from a policy
+        // that was supposedly enforcing it. This runs prefill ONLY (no decode step) at the
+        // documented default ratio, so a regression here fails even if decode still works.
+        moksha_config_t cfg;
+        moksha_default_config(&cfg);
+        cfg.ram_budget_bytes = 24ull << 20;
+        cfg.io_regime = MOKSHA_IO_PAGED_ASYNC;
+        cfg.n_decode_slots = 1;
+        cfg.expert_substitution_floor = 0.99f;
+        cfg.expert_substitution_max_wratio = 0.15f;   // the documented default
+
+        moksha_context_t* ctx = nullptr;
+        CHECK(moksha_open(g_twin_path.c_str(), &cfg, &ctx) == MOKSHA_OK && ctx,
+              "N6b open failed");
+        int32_t toks[256];
+        for (uint32_t i = 0; i < 256; ++i) toks[i] = static_cast<int32_t>(i * 7u % 256u);
+        CHECK(moksha_prefill(ctx, toks, 256, nullptr) == MOKSHA_OK, "N6b prefill failed");
+        moksha_stats_t st;
+        moksha_get_stats(ctx, &st);
+        moksha_close(ctx);
+        CHECK(st.physical_slot_misses > 0, "N6b prefill must actually miss on a 24 MiB arena");
+        CHECK(st.policy_substitution_checked > 0,
+              "N6b prefill never consulted the gate: the reference weight is self-referential");
+        CHECK(st.policy_substitution_hits > 0,
+              "N6b prefill refused every twin at default ratio (importance gate never opens)");
+        std::printf("  [N6b] prefill-only, ratio 0.15: %llu misses, %llu scanned, %llu hits\n",
+                    (unsigned long long)st.physical_slot_misses,
+                    (unsigned long long)st.policy_substitution_checked,
+                    (unsigned long long)st.policy_substitution_hits);
+    }
+
     // ---- N7: leases are released against the substituted expert -------------
     {
         // A leaked lease makes a slot un-evictable. Over a long run on a tiny arena the

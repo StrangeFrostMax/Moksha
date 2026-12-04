@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `14f8f99` (PR #23 merged), CI 5/5, `make check` 13/13,
-`make check-asan` 13/13, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 16/16,
+`make check-asan` 16/16, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
@@ -441,7 +441,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **13/13 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **16/16 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -521,11 +521,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 13/13 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 16/16 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 13/13 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 16/16 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

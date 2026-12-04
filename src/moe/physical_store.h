@@ -85,6 +85,14 @@ public:
 
     void prefetch_experts_async(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 
+    // `gate_reference_weight`, when non-null, is the strongest router weight in the
+    // ROUTING DECISION this acquisition belongs to, and it is the reference the
+    // substitution importance gate compares against. It must be supplied by callers whose
+    // acquisition covers a subset of one decision (the prefill path acquires one expert at
+    // a time); when null, the maximum of `expert_weights` is used, which is only correct
+    // when the whole decision is passed in one call. Getting this wrong silently disables
+    // the gate.
+    //
     // `effective_ids`, when non-null, receives the expert id each output pointer
     // actually refers to. Normally that equals expert_ids[i]; under resident
     // substitution it can differ, and the executor MUST weight and accumulate with the
@@ -94,7 +102,8 @@ public:
                                uint64_t* io_hits, uint64_t* io_misses,
                                uint64_t* io_cold_bytes, double* io_stall_ms,
                                const float* expert_weights = nullptr,
-                               uint32_t* effective_ids = nullptr) noexcept;
+                               uint32_t* effective_ids = nullptr,
+                               const float* gate_reference_weight = nullptr) noexcept;
 
     void release_layer_leases(uint32_t layer, const uint32_t* expert_ids, uint32_t count) noexcept;
 

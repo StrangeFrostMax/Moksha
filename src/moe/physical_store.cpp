@@ -540,7 +540,8 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
                                           uint64_t* io_hits, uint64_t* io_misses,
                                           uint64_t* io_cold_bytes, double* io_stall_ms,
                                           const float* expert_weights,
-                                          uint32_t* effective_ids) noexcept {
+                                          uint32_t* effective_ids,
+                                          const float* gate_reference_weight) noexcept {
     if (count == 0 || layer >= n_layers_) return;
     if (count > 64) {
         for (uint32_t off = 0; off < count; off += 64) {
@@ -548,7 +549,8 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
             acquire_layer_experts(layer, expert_ids + off, sub, policy_votes, out_ptrs + off,
                                   io_hits, io_misses, io_cold_bytes, io_stall_ms,
                                   expert_weights ? (expert_weights + off) : nullptr,
-                                  effective_ids ? (effective_ids + off) : nullptr);
+                                  effective_ids ? (effective_ids + off) : nullptr,
+                                  gate_reference_weight);
         }
         return;
     }
@@ -598,9 +600,12 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
     bool     bypass[64]   = {};
     MOKSHA_ASSERT(count <= 64, "count exceeds 64 in acquire_layer_experts");
 
-    // Largest router weight in this acquisition, for the substitution importance gate.
-    float max_expert_weight = 0.0f;
-    if (expert_weights != nullptr) {
+    // Reference weight for the substitution importance gate. A caller that passes a subset
+    // of one routing decision supplies it explicitly; otherwise the max over this
+    // acquisition is the reference, which is correct only when the call carries the whole
+    // decision.
+    float max_expert_weight = gate_reference_weight ? *gate_reference_weight : 0.0f;
+    if (gate_reference_weight == nullptr && expert_weights != nullptr) {
         for (uint32_t i = 0; i < count; ++i) {
             if (expert_weights[i] > max_expert_weight) max_expert_weight = expert_weights[i];
         }
