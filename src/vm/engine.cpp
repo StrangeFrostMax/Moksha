@@ -523,6 +523,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         epc.enable_temporal  = (cfg_.expert_policy_mask & 1u) != 0;
         epc.enable_balancing = (cfg_.expert_policy_mask & 2u) != 0;
         epc.enable_admission = (cfg_.expert_policy_mask & 4u) != 0;
+        // M5 (bit3): forward/next-use victim selection. Turned on after the store is
+        // initialised, because it needs n_layers_ x n_experts_ to size its stamp table.
+        const bool want_forward_victim = (cfg_.expert_policy_mask & 8u) != 0;
         epc.pinned_experts   = cfg_.expert_policy_pins;
         // (E) Resident substitution configuration. Set BEFORE the store is initialised,
         // because init() consumes this struct by value.
@@ -540,6 +543,12 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                   cfg_.bitplane_tail_threshold,
                                   policy_on ? &epc : nullptr)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+        if (want_forward_victim) {
+            // Horizon 1 tick: the lookahead covers layers cur+1..cur+2, i.e. the next
+            // one or two MoE layers, which is at most a tick away. A longer horizon
+            // would pin slots on a prediction that has already been consumed.
+            physical_store_.enable_forward_victim(/*horizon_ticks=*/2u);
         }
 
         // ---- (E) build per-layer expert signatures ----
@@ -1876,6 +1885,12 @@ void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_s
             if (!freeze_l) {
                 logical_cache_.admit_lookahead(fl, pred_ids, got);
             }
+            // M5: the same prediction also votes on eviction. Without this the lookahead
+            // could prefetch an expert into a slot and then let that slot be evicted
+            // before the layer ran, which is the one pattern next-use eviction exists to
+            // stop. No-op unless the forward-victim policy was requested at open.
+            physical_store_.record_prediction(fl, pred_ids, got,
+                                              physical_store_.policy_tick());
             physical_store_.prefetch_experts_async(fl, pred_ids, got);
         }
     }
@@ -3925,6 +3940,8 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_victim_scan_evals  = ep.stats().victim_scan_evals;
     out_stats->policy_temporal_denied    = ep.stats().temporal_denied;
     out_stats->policy_balancing_no_victim = ep.stats().balancing_no_victim;
+    out_stats->policy_forward_protected   = physical_store_.forward_victim_protected();
+    out_stats->policy_forward_scanned     = physical_store_.forward_victim_scanned();
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }

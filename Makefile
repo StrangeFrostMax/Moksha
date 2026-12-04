@@ -122,7 +122,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateP_dualband_wiring \
 	$(BIN_DIR)/test_gateQ_sidecar_planes \
 	$(BIN_DIR)/test_gateR_dynamic_depth \
-	$(BIN_DIR)/test_gateS_checkpoint_contract
+	$(BIN_DIR)/test_gateS_checkpoint_contract \
+	$(BIN_DIR)/test_gateT_forward_eviction
 
 .PHONY: all tools tests check check-asan clean
 
@@ -202,7 +203,8 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateP_dualband_wiring
 	$(BIN_DIR)/test_gateQ_sidecar_planes
 	$(BIN_DIR)/test_gateR_dynamic_depth \
-	$(BIN_DIR)/test_gateS_checkpoint_contract
+	$(BIN_DIR)/test_gateS_checkpoint_contract \
+	$(BIN_DIR)/test_gateT_forward_eviction
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

@@ -92,11 +92,11 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 
 | # | Optimisation | State | Evidence | Missing |
 |---|---|---|---|---|
-| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED** | 30% fewer cold reads, **50.3→35.3 MiB** at 20% residency, logits bit-identical | — |
+| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED — but see caveat** | 30% fewer cold reads, **50.3→35.3 MiB** at 20% residency, logits bit-identical | **New (M5 work): heat ranking was WORSE than the v1.5 LFU\|LRU default on `moe-large` at 20% and 35% residency** (+0.9%, +8.8% misses), and better at 10% (−7.0%). The 30% headline was measured on a different fixture. Heat ranking is not a uniform win either; re-measure before treating it as the default-good choice |
 | M2 | Admission control | **SHIPPED** | cold miss streamed transiently instead of evicting | — |
 | M3 | Temporal lease | **SHIPPED** | `--expert-policy lease`, Gate J lease-reuse | — |
 | M4 | `--expert-pins K` | **SHIPPED** | `cfg.expert_policy_pins` | — |
-| M5 | **Belady / next-use eviction** | **MISSING** | `reuse_dist` is a **past** EMA (`expert_policy.cpp:134`), not a forward lookahead | A forward predictor + 16-token horizon. Paper: **2.1× fewer copies, lossless** |
+| M5 | **Forward / next-use eviction** | **SHIPPED, OFF BY DEFAULT** | Gate T (7 checks): inert when off, both counters move when on, **logits bit-identical**. Lookahead predictions now vote on eviction (`physical_store.cpp` `alloc_victim_slot`). Measured misses: **−5.5% at 20% residency**, −2.7% at 10%, **+1.7% (worse) at 35%**; synthetic fixture −32.8%. Not uniformly positive, and the paper's 2.1× is **not** reproduced -- that needs a trained MoE whose working set exceeds RAM | Nothing to build; needs the right checkpoint. See `docs/M5_FORWARD_EVICTION.md` |
 | M6 | Cache-*aware* replacement (CECAR margin-bound) | **MISSING** | USER_GUIDE §22: "cache-aware replacement beyond heat-ranked LFU-with-aging is still absent" | Margin-bounded logit perturbation inside the top-k set |
 | M7 | Ostinato static cross-layer pool | **MISSING** | per-layer policy only | Cross-layer pool |
 | M8 | HeteroMoE live CPU/GPU partition | **MISSING** | — | Needs the GPU path (V1) |

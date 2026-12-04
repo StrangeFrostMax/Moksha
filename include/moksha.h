@@ -188,6 +188,9 @@ typedef struct moksha_stats {
     uint64_t policy_victim_scan_evals;   // slot comparisons spent ordering victims
     uint64_t policy_temporal_denied;     // lease evaluations where heat was below the floor
     uint64_t policy_balancing_no_victim; // activation-ranked scans that found no evictable slot
+    uint64_t policy_forward_protected;   // M5: slots skipped as victims because the router
+                                         // lookahead predicted them within the horizon
+    uint64_t policy_forward_scanned;     // M5: victim-scan steps where a forward filter was active
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
