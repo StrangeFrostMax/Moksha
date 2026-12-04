@@ -324,6 +324,29 @@ void PhysicalStore::drain_completed_io(bool wait_at_least_one) noexcept {
     }
 }
 
+void PhysicalStore::enable_forward_victim(uint32_t horizon_ticks) noexcept {
+    if (n_layers_ == 0 || n_experts_ == 0) return;
+    if (pred_tick_ == nullptr) {
+        // One flat table, allocated once and never freed: PhysicalStore lives for the
+        // context's lifetime, and this is 4 bytes per (layer, expert) -- 3 KiB for a
+        // 24x32 model, which is nothing against an expert slot.
+        pred_tick_ = static_cast<uint32_t*>(std::calloc(
+            static_cast<size_t>(n_layers_) * n_experts_, sizeof(uint32_t)));
+        if (pred_tick_ == nullptr) return;
+    }
+    pred_horizon_ = horizon_ticks;
+}
+
+void PhysicalStore::record_prediction(uint32_t layer, const uint32_t* expert_ids,
+                                      uint32_t count, uint32_t tick) noexcept {
+    if (pred_tick_ == nullptr || layer >= n_layers_) return;
+    const size_t base = static_cast<size_t>(layer) * n_experts_;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t e = expert_ids[i];
+        if (e < n_experts_) pred_tick_[base + e] = tick;
+    }
+}
+
 uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
     if (for_stage_prefetch && n_slots_ > n_hot_slots_) {
         for (uint32_t tries = 0; tries < (n_slots_ - n_hot_slots_); ++tries) {
@@ -351,6 +374,14 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
     uint64_t best_cost = 0xFFFFFFFFFFFFFFFFULL;
     uint32_t scanned   = 0;
     const bool activation_ranked = policy_.enabled() && policy_.balancing_enabled();
+    // M5 is keyed on eviction tick and must not disturb the v1.6 key, so it is a
+    // separate filter rather than another term inside `score`.
+    const bool forward_victim = (pred_tick_ != nullptr);
+    if (forward_victim) ++m5_scanned_;
+    // Predictions and leases are both stamped with `policy_tick_`, so the horizon is
+    // compared against the same clock the lookahead used. Mixing clocks here would make
+    // the horizon eitherinstant or meaningless depending on which tick ran faster.
+    const uint32_t read_tick_now = policy_tick_;
     for (uint16_t s = 0; s < n_hot_slots_; ++s) {
         const SlotMeta& m = slots_[s];
         if (m.state != SlotState::READY || m.lease_count > 0 || (m.flags & 1u)) continue;
@@ -364,6 +395,20 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
         // eviction key is the expert's observed activation heat, so a slot that is
         // merely old but still receiving router mass outlives a recent dead one.
         // With the policy disabled this is bit-identical to the v1.5.0 LFU|LRU key.
+        // M5 -- forward (next-use) protection. A slot the router lookahead has just
+        // predicted is expected to be asked for again within `pred_horizon_` ticks, so
+        // it is a strictly worse victim than any slot with no prediction. Tracking the
+        // protected set separately and skipping the whole cost comparison keeps the
+        // v1.6 key bit-identical for unprotected slots, which matters because that key
+        // was tuned against measurements (see victim_cost's comment) and perturbing it
+        // would silently invalidate them.
+        if (forward_victim && pred_tick_ && m.layer < n_layers_ && m.expert_id < n_experts_) {
+            const uint32_t stamp = pred_tick_[static_cast<size_t>(m.layer) * n_experts_ + m.expert_id];
+            if (stamp != 0u && (read_tick_now - stamp) <= pred_horizon_) {
+                ++m5_protected_;
+                continue;
+            }
+        }
         const uint64_t score =
             activation_ranked
                 ? policy_.victim_cost(m.layer, m.expert_id, m.last_touch)

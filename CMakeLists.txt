@@ -180,6 +180,7 @@ foreach(t
     test_gateQ_sidecar_planes
     test_gateR_dynamic_depth
     test_gateS_checkpoint_contract
+    test_gateT_forward_eviction
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

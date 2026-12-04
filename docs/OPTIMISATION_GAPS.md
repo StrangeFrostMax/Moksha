@@ -80,23 +80,23 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | K1 | Compressed KV, default on | **SHIPPED** | `roto4` 198.01→61.69 MiB (**3.21×**); `roto3` 49.69 | — |
 | K2 | Sparse KV recall (`--kv-top-m`) | **SHIPPED** | `kv_cache.cpp:517` bounded recall index | — |
 | K3 | Dual-band planner | **LIBRARY ONLY** | `DualBandPlanner` reports the near/far mass split and `Gate J3` exercises it directly, but it has **no production caller** — it does not size K2. See K10 | Learned bands need training |
-| K4 | **SealKV per-channel offset** | **MISSING** | KV codec has per-block scale/RMS only, no subtractable channel offset | The paper's +32 pts claim; cheapest remaining win |
+| K4 | **SealKV per-channel offset** | **MISSING — citation unverified** | KV codec has per-block scale/RMS only, no subtractable channel offset | The +32 pts claim rests on arXiv **2612.02036**. That ID is **unverified**: arXiv is unreachable from this environment, so nobody here has opened it. (An earlier note called it *future-dated*; that was wrong — the date was misread and `2612` is a valid Dec-2026 submission number.) Treat the mechanism as plausible and unconfirmed; justify it against `kv_cache.cpp` before spending a week. See `docs/ARXIV_REVIEW.md` §1 |
 | K5 | **Prefix/prompt cache in server** | **MISSING** | `--slot-count` now exists and batching works, but each request still resets its own KV: the same 30-token prompt reports `prompt_tokens: 30` on the second call, i.e. no cross-request reuse | A prefix hash → slot map. Per-slot addressing already exists (S1). |
 | K6 | AlignKV block-granular eviction | **MISSING** | no block scorer | Only matters once eviction ships |
 | K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
 | K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
-| K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
+| K9 | DLA for looped models | **MISSING — and now deliberately blocked** | We have `--loop`. Measured on held-out text: loop x2 takes Tiny-Moe from ppl **259 to 15199 (58x worse)**; `--loop-renorm` only gets to 10979. LOOM-style input re-injection recovers 1-2% (`docs/LOOP_STABILISERS.md`) | Compressing the KV of a loop that degrades output by 58x saves memory on work that should not be done. Needs a loop-trained checkpoint first |
 | K10 | DualBandPlanner → `--kv-top-m` wiring | **SHIPPED** (API) | `moksha_kv_autotune_begin()` runs a bounded calibration window that feeds real attention rows to the planner; `moksha_set_kv_top_m()` is the post-open setter that did not exist. **Measured**: 91.5% of attention mass sat in the last 49 of 55 positions, so the planner suggested a far budget of **1** — a correct answer, and one the hand-set default would never have produced | Nothing applies the suggestion automatically, deliberately: moving the recall budget changes logits. `--kv-autotune` CLI flag is not wired yet (see below) |
 
 ### 1.4 MoE levers
 
 | # | Optimisation | State | Evidence | Missing |
 |---|---|---|---|---|
-| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED** | 30% fewer cold reads, **50.3→35.3 MiB** at 20% residency, logits bit-identical | — |
+| M1 | Heat-ranked LFU-with-aging residency | **SHIPPED — measured WORSE than v1.5** | The 30% / 50.3→35.3 MiB headline did **not** reproduce: on `moe-large` over 5–10 seeds, heat-first lost to plain LFU\|LRU at 10% (+1.3%), 20% (+4.0%) and 35% (+5.8%) residency, losing on every seed. Cause confirmed by direct call: heat sits in bits [56..40], so ordering is lexicographic by the EMA and outranks read age by 3 orders of magnitude | Mitigated only by `expert_policy_mask` defaulting to **0** — nobody gets this unless they ask. **M1b** (bit 4) is a measured alternative key (age above heat): −0.9% vs LFU at 20%, −0.2% at 35%, i.e. removes the harm without earning a feature. Kept as a separate mode because Gate J J2 asserts the opposite intent. See `docs/ARXIV_DEEP_DIVE.md` §7 |
 | M2 | Admission control | **SHIPPED** | cold miss streamed transiently instead of evicting | — |
 | M3 | Temporal lease | **SHIPPED** | `--expert-policy lease`, Gate J lease-reuse | — |
 | M4 | `--expert-pins K` | **SHIPPED** | `cfg.expert_policy_pins` | — |
-| M5 | **Belady / next-use eviction** | **MISSING** | `reuse_dist` is a **past** EMA (`expert_policy.cpp:134`), not a forward lookahead | A forward predictor + 16-token horizon. Paper: **2.1× fewer copies, lossless** |
+| M5 | **Forward / next-use eviction** | **SHIPPED, OFF BY DEFAULT** | Gate T (7 checks): inert when off, both counters move when on, **logits bit-identical**. Lookahead predictions now vote on eviction (`physical_store.cpp` `alloc_victim_slot`). Measured misses: **−5.5% at 20% residency**, −2.7% at 10%, **+1.7% (worse) at 35%**; synthetic fixture −32.8%. Not uniformly positive, and the paper's 2.1× is **not** reproduced -- that needs a trained MoE whose working set exceeds RAM | Nothing to build; needs the right checkpoint. See `docs/M5_FORWARD_EVICTION.md` |
 | M6 | Cache-*aware* replacement (CECAR margin-bound) | **MISSING** | USER_GUIDE §22: "cache-aware replacement beyond heat-ranked LFU-with-aging is still absent" | Margin-bounded logit perturbation inside the top-k set |
 | M7 | Ostinato static cross-layer pool | **MISSING** | per-layer policy only | Cross-layer pool |
 | M8 | HeteroMoE live CPU/GPU partition | **MISSING** | — | Needs the GPU path (V1) |

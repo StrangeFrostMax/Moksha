@@ -451,6 +451,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
     loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
     loop_renorm_ = bindings_.loop_renorm;
+    loop_reinject_ = cfg_.loop_reinject;
+    loop_reinject_alpha_ = (cfg_.loop_reinject_alpha > 0.0f) ? cfg_.loop_reinject_alpha : 0.5f;
     loop_mid_w_   = bindings_.loop_mid_w_f32;
     loop_final_w_ = bindings_.loop_final_w_f32;
     // Effective depth per token = looped passes + trailing layers that run exactly once.
@@ -523,6 +525,12 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         epc.enable_temporal  = (cfg_.expert_policy_mask & 1u) != 0;
         epc.enable_balancing = (cfg_.expert_policy_mask & 2u) != 0;
         epc.enable_admission = (cfg_.expert_policy_mask & 4u) != 0;
+        // M1b (bit4): alternative victim key -- read age above heat. Requires balancing
+        // to be on, because it is the same victim_cost function.
+        epc.band_heat_under_age = (cfg_.expert_policy_mask & 16u) != 0;
+        // M5 (bit3): forward/next-use victim selection. Turned on after the store is
+        // initialised, because it needs n_layers_ x n_experts_ to size its stamp table.
+        const bool want_forward_victim = (cfg_.expert_policy_mask & 8u) != 0;
         epc.pinned_experts   = cfg_.expert_policy_pins;
         // (E) Resident substitution configuration. Set BEFORE the store is initialised,
         // because init() consumes this struct by value.
@@ -540,6 +548,12 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                   cfg_.bitplane_tail_threshold,
                                   policy_on ? &epc : nullptr)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+        if (want_forward_victim) {
+            // Horizon 1 tick: the lookahead covers layers cur+1..cur+2, i.e. the next
+            // one or two MoE layers, which is at most a tick away. A longer horizon
+            // would pin slots on a prediction that has already been consumed.
+            physical_store_.enable_forward_victim(/*horizon_ticks=*/2u);
         }
 
         // ---- (E) build per-layer expert signatures ----
@@ -780,6 +794,9 @@ void MokshaEngine::close() noexcept {
     expert_idx_.close_sidecar();
     shutdown_vulkan_uma(&vk_ctx_);
     gguf_.close();
+    std::free(loop_emb_);
+    loop_emb_     = nullptr;
+    loop_emb_cap_ = 0;
     arena_.release();
     tok_hist_len_ = 0;
     tok_hist_len_ = 0;
@@ -1876,6 +1893,12 @@ void MokshaEngine::issue_fate_lookahead(uint32_t cur_layer, const float* h_cur_s
             if (!freeze_l) {
                 logical_cache_.admit_lookahead(fl, pred_ids, got);
             }
+            // M5: the same prediction also votes on eviction. Without this the lookahead
+            // could prefetch an expert into a slot and then let that slot be evicted
+            // before the layer ran, which is the one pattern next-use eviction exists to
+            // stop. No-op unless the forward-victim policy was requested at open.
+            physical_store_.record_prediction(fl, pred_ids, got,
+                                              physical_store_.policy_tick());
             physical_store_.prefetch_experts_async(fl, pred_ids, got);
         }
     }
@@ -1898,6 +1921,10 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
+            // LOOM re-injection needs the input the recurrence started from. Captured
+            // here because this is the only place the embedding exists on its own; by the
+            // first loop boundary h_cur_ has already accumulated a full pass of updates.
+            if (loop_reinject_) note_loop_input_embedding(h_cur_);
             physical_store_.advance_policy_tick();
             // `policy_votes` is true only for a decode step: prefill and speculative replay
             // pass false. The gate must respect that, because prefill and batched prefill
@@ -1945,6 +1972,12 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                                     inst.op == OpCode::LAYER_MOE_FFN)) {
             loop_pass_ = inst.loop_idx;
             apply_loop_boundary(h_cur_, /*is_final=*/false);
+            if (loop_reinject_ && loop_emb_) {
+                // LOOM's second stabiliser, in the only form a stock checkpoint admits:
+                // h <- h + alpha * embedding. Parameter-free, so it needs no training.
+                const float a = loop_reinject_alpha_;
+                for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += a * loop_emb_[i];
+            }
         }
         if (loop_count_ > 1u && ((inst.flags & kInstFlagFinalLoop) != 0u) &&
             (inst.op == OpCode::FINAL_LOGITS)) {
@@ -2668,6 +2701,17 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     trace_token_done();
     return MOKSHA_OK;
+}
+
+void MokshaEngine::note_loop_input_embedding(const float* emb) noexcept {
+    if (!emb) return;
+    if (loop_emb_ == nullptr || loop_emb_cap_ < hp_.d_model) {
+        // Allocated once and kept: the residual width never changes for a context.
+        loop_emb_ = static_cast<float*>(std::malloc(sizeof(float) * hp_.d_model));
+        if (loop_emb_ == nullptr) { loop_emb_cap_ = 0; return; }
+        loop_emb_cap_ = hp_.d_model;
+    }
+    std::memcpy(loop_emb_, emb, sizeof(float) * hp_.d_model);
 }
 
 void MokshaEngine::apply_loop_boundary(float* h, bool is_final) const noexcept {
@@ -3925,6 +3969,8 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_victim_scan_evals  = ep.stats().victim_scan_evals;
     out_stats->policy_temporal_denied    = ep.stats().temporal_denied;
     out_stats->policy_balancing_no_victim = ep.stats().balancing_no_victim;
+    out_stats->policy_forward_protected   = physical_store_.forward_victim_protected();
+    out_stats->policy_forward_scanned     = physical_store_.forward_victim_scanned();
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }
@@ -4286,6 +4332,8 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->loop_count              = 1;
     cfg->loop_mid_layers         = 0;
     cfg->loop_renorm             = false;
+    cfg->loop_reinject           = false;
+    cfg->loop_reinject_alpha     = 0.5f;
     cfg->loop_last_weight        = nullptr;
     cfg->loop_mid_weight         = nullptr;
     cfg->expert_policy_pins      = 0;

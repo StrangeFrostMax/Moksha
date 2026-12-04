@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 21/21 verification suites (Gate 0 .. Gate S)
+make check                            # 22/22 verification suites (Gate 0 .. Gate T)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -699,6 +699,8 @@ Costs and refusals, stated plainly:
 | `--loop <N>` | `1` | Passes over the block stack per token. |
 | `--loop-layers <N>` | `0` | Loop only the first `N` layers (`0` = whole stack). |
 | `--loop-renorm` | off | `output_norm` at non-final loop boundaries. |
+| `--loop-reinject` | off | Add the token embedding back at each loop boundary (LOOM-style). **Measured: does not help** — see `docs/LOOP_STABILISERS.md`. |
+| `--loop-reinject-alpha` | 0.5 | Weight of the re-injected embedding. |
 | `--loop-mid <tensor>` | — | GGUF `[d_model]` F32 scale for non-final boundaries. |
 | `--loop-last <tensor>` | — | GGUF `[d_model]` F32 scale after the final loop. |
 
@@ -1460,7 +1462,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 21/21 and `make check-asan` 21/21 pass with this gate in the matrix.
+`make check` 22/22 and `make check-asan` 22/22 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1558,7 +1560,7 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 21/21 and `make check-asan` 21/21.
+`make check` 22/22 and `make check-asan` 22/22.
 
 ### 26.6 Still open
 

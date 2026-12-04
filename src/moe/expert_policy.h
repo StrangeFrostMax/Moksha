@@ -69,6 +69,7 @@ struct ExpertPolicyConfig {
     bool     enable_temporal   = true;  // (B) recurrence-aware lease extension
     bool     enable_balancing  = true;  // (C) activation-ranked victim ordering
     bool     enable_admission  = true;  // (D) cold-miss admission veto
+    bool     band_heat_under_age = false; // (M1b) victim key: age above heat, not heat above age
     uint32_t lease_steps       = 8;     // residency granted to a hot expert, in steps
     float    heat_alpha        = 0.25f; // EMA weight for new activation mass
     float    admission_floor   = 0.02f; // normalized mass below which a miss may bypass

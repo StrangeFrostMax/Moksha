@@ -516,10 +516,22 @@ private:
     uint32_t          loop_pass_       = 0;  // Current logical pass index (for modifier selection)
     uint32_t          loop_unroll_     = 0;  // loop_count_ * loop_span_ (effective depth per token)
     bool              loop_renorm_     = false;
+    bool              loop_reinject_    = false;
+    // Copy of the token embedding the current step started from (LOOM re-injection).
+    // Sized with the scratch buffers at open; only touched when loop_reinject_ is on.
+    float*            loop_emb_        = nullptr;
+    uint32_t          loop_emb_cap_    = 0;
+    float             loop_reinject_alpha_ = 0.5f;
     const float*      loop_mid_w_      = nullptr; // [d_model] non-final loop scale or NULL
     const float*      loop_final_w_    = nullptr; // [d_model] final loop scale or NULL
     // Loop-boundary residual transform: optional [d_model] element-wise loop scale plus an
     // optional output_norm re-normalisation. `is_final` selects the last-loop scale vector.
+    // LOOM input re-injection. `tok_emb` is the residual value the pass started from,
+    // i.e. the token embedding straight out of EMBED_LOOKUP. Adding it back at each loop
+    // boundary is the parameter-free half of LOOM's stabilisation (arXiv 2610.01153):
+    // it anchors the recurrent state to the input instead of letting N passes of residual
+    // updates compound. Mutable because it is written during the walk.
+    void note_loop_input_embedding(const float* emb) noexcept;
     void apply_loop_boundary(float* h, bool is_final) const noexcept;
 
     uint32_t          gen_steps_    = 0;

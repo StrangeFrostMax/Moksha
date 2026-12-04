@@ -298,6 +298,10 @@ int main(int argc, char** argv) {
             cfg.loop_mid_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (!std::strcmp(a, "--loop-renorm")) {
             cfg.loop_renorm = true;
+        } else if (!std::strcmp(a, "--loop-reinject")) {
+            cfg.loop_reinject = true;
+        } else if (!std::strcmp(a, "--loop-reinject-alpha") && i + 1 < argc) {
+            cfg.loop_reinject_alpha = static_cast<float>(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--loop-mid") && i + 1 < argc) {
             cfg.loop_mid_weight = argv[++i];
         } else if (!std::strcmp(a, "--loop-last") && i + 1 < argc) {

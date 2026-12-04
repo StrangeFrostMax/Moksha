@@ -99,7 +99,16 @@ typedef struct moksha_config {
     // ------------------------------------------------------------------------
     uint32_t           loop_count;             // 1 (default) = standard non-looped execution
     uint32_t           loop_mid_layers;        // 0 = whole stack; >0 = loop only first N layers
-    bool               loop_renorm;            // Renorm between loops (default false)
+    bool               loop_renorm;
+    // LOOM-style input re-injection (arXiv 2610.01153). Between loop passes, add the
+    // token embedding back into the residual stream weighted by `loop_reinject_alpha`.
+    // LOOM's two stabilisers are "scale residual updates" and "re-inject the input
+    // embedding every loop"; the engine had a *trained-vector* form of the first
+    // (loop_mid_w, which a stock GGUF does not carry) and none of the second. This one
+    // needs no trained parameters, so it is the only part of the recipe a stock
+    // checkpoint can use. Off by default; whether it helps is measured, not assumed.
+    bool               loop_reinject;
+    float              loop_reinject_alpha;   // weight of the re-injected embedding (0.5 typical)
     const char*        loop_last_weight;       // Optional GGUF tensor name (final-loop scale)
     const char*        loop_mid_weight;        // Optional GGUF tensor name (mid-loop scale)
     // ------------------------------------------------------------------------
@@ -188,6 +197,9 @@ typedef struct moksha_stats {
     uint64_t policy_victim_scan_evals;   // slot comparisons spent ordering victims
     uint64_t policy_temporal_denied;     // lease evaluations where heat was below the floor
     uint64_t policy_balancing_no_victim; // activation-ranked scans that found no evictable slot
+    uint64_t policy_forward_protected;   // M5: slots skipped as victims because the router
+                                         // lookahead predicted them within the horizon
+    uint64_t policy_forward_scanned;     // M5: victim-scan steps where a forward filter was active
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
