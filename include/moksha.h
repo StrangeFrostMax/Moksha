@@ -175,6 +175,19 @@ typedef struct moksha_stats {
     uint64_t policy_balanced_picks;   // slot victims chosen by activation heat instead of read age
     uint64_t policy_admission_bypass; // cold misses streamed transiently instead of evicting a hot slot
     uint64_t policy_pinned_experts;   // experts currently protected by --expert-pins (per MoE layer)
+    // v1.7 opportunity counters: how often each rule was ASKED to decide, regardless
+    // of the verdict. A rule that is enabled, was asked, and never acted is provably
+    // dead; Gate O fails on exactly that. Success counters alone cannot tell that
+    // apart from "enabled, but this workload never gave it an occasion".
+    uint64_t policy_temporal_asked;
+    uint64_t policy_balancing_asked;
+    uint64_t policy_admission_asked;
+    uint64_t policy_admission_vetoed;
+    uint64_t policy_substitution_asked;
+    uint64_t policy_pins_asked;
+    uint64_t policy_victim_scan_evals;   // slot comparisons spent ordering victims
+    uint64_t policy_temporal_denied;     // lease evaluations where heat was below the floor
+    uint64_t policy_balancing_no_victim; // activation-ranked scans that found no evictable slot
     // v1.7 resident substitution (all zero unless --expert-substitute > 0)
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
@@ -263,6 +276,46 @@ uint32_t         moksha_max_context(const moksha_context_t* ctx);   // Configure
 // must not tax drafter-less models should gate on this.
 int              moksha_has_drafter(const moksha_context_t* ctx);
 uint32_t         moksha_effective_layers(const moksha_context_t* ctx); // loop_count x layer stack
+
+// ---------------------------------------------------------------------------
+// Adaptive KV recall budget (v1.7, DualBandPlanner wiring)
+//
+// `kv_sparse_top_m` is read once at open. Before v1.7 nothing could change it
+// afterwards and nothing could size it, so `--kv-top-m` was a hand-set constant and
+// DualBandPlanner -- a complete, tested band-mass estimator -- had no caller at all.
+//
+// These three calls close that loop:
+//   control : measure attention mass over the next N decode steps (a calibration
+//             pass), then size the recall budget from the measurement. Off by default;
+//             nothing here runs unless asked.
+//   query   : read back what the planner currently recommends, so a caller can log or
+//             assert it without reaching into internals.
+//   setter  : apply a recall budget at any time after open.
+//
+// Setting the budget changes which far positions are recalled, so it changes logits.
+// It is therefore never automatic: `moksha_kv_autotune_begin` is the only path that
+// moves it without an explicit call, and it must be ended explicitly.
+// ---------------------------------------------------------------------------
+typedef enum moksha_kv_autotune_state {
+    MOKSHA_KV_AUTOTUNE_OFF   = 0,
+    MOKSHA_KV_AUTOTUNE_READY = 1,   // calibrated, suggestion available, not applied
+    MOKSHA_KV_AUTOTUNE_DONE  = 2    // calibrated and applied
+} moksha_kv_autotune_state_t;
+
+// Begin a calibration pass of `steps` decode steps. Returns MOKSHA_OK, or
+// MOKSHA_ERR_* if the context cannot calibrate (no KV span, or already running).
+moksha_status_t  moksha_kv_autotune_begin(moksha_context_t* ctx, uint32_t steps);
+// Clamp an externally chosen recall budget to what the recall index supports.
+moksha_status_t  moksha_set_kv_top_m(moksha_context_t* ctx, uint32_t top_m);
+uint32_t         moksha_kv_top_m(const moksha_context_t* ctx);
+// Suggested recall budget from the last calibration pass (0 if none has run).
+uint32_t         moksha_kv_autotune_suggest(const moksha_context_t* ctx);
+// Fraction of attention mass the last calibration pass measured inside the near band.
+// This is the quantity the suggestion is derived from, so a caller can sanity-check
+// that the planner saw a real distribution (0 = either no pass ran, or the near
+// window covered everything).
+float            moksha_kv_autotune_near_mass(const moksha_context_t* ctx);
+moksha_kv_autotune_state_t moksha_kv_autotune_state(const moksha_context_t* ctx);
 uint32_t         moksha_kv_bytes(const moksha_context_t* ctx);      // Live KV cache footprint
 
 // Tokenize UTF-8 text into out_tokens (returns token count, or negative status on error)

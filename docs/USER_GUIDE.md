@@ -47,7 +47,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 16/16 verification suites (Gate 0 .. Gate N)
+make check                            # 18/18 verification suites (Gate 0 .. Gate P)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128

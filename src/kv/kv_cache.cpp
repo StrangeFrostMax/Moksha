@@ -196,6 +196,14 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     hp_           = hp;
     max_seq_len_  = max_seq_len ? max_seq_len : 4096u;
     set_sparse_top_m(sparse_top_m);
+    // Calibration capture buffer, sized for the largest sequence this cache can hold.
+    // Allocated unconditionally (it is max_seq_len floats, not a per-token cost) so the
+    // armed check in the hot loop is a single bool test rather than a null test.
+    cap_cap_   = max_seq_len_;
+    cap_count_ = 0;
+    cap_armed_ = false;
+    cap_buf_   = arena.alloc_array<float>(cap_cap_ ? cap_cap_ : 1u, kCacheLine);
+    if (!cap_buf_) return false;
     const uint32_t kd = hp.head_dim;
     const uint32_t vd = hp.eff_v_head_dim();
     if (kd == 0 || kd > kMaxHeadDim || vd == 0 || vd > kMaxHeadDim) return false;
@@ -399,7 +407,7 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
     }
 
     struct HeadTask {
-        const KvCache*     self;
+        KvCache*           self;   // mutable: calibration capture writes scratch
         const KernelTable* kernels;
         uint32_t           layer;
         uint32_t           seq_pos;
@@ -411,7 +419,7 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
 
     auto head_fn = [](uint32_t h, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<HeadTask*>(raw);
-        const KvCache* self   = c->self;
+        KvCache* self         = c->self;
         const uint32_t cap    = self->layer_caps_[c->layer];
         const int32_t  aslot  = self->attn_layer_slot_[c->layer];
         const uint32_t kd     = self->hp_.head_dim;
@@ -512,6 +520,19 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
 
             l_prev = l_prev * alpha + p_t;
             m_prev = m_new;
+
+            // Calibration capture (see arm_capture). Disarmed by default, so this is
+            // one predictable branch on the decode hot path. The value recorded is the
+            // unnormalised weight p_t; DualBandPlanner::observe normalises the row
+            // itself, so accumulating p_t directly is equivalent to the softmax
+            // element (the 1/l_prev factor is common to the whole row).
+            if (self->cap_armed_ && c->layer == self->cap_layer_ && h == self->cap_head_) {
+                const uint32_t from_end = c->seq_pos - t;   // 0 = newest
+                if (from_end < self->cap_cap_) {
+                    self->cap_buf_[from_end] = p_t;
+                    if (from_end + 1u > self->cap_count_) self->cap_count_ = from_end + 1u;
+                }
+            }
         };
 
         if (self->sparse_top_m_ > 0 && span > self->sparse_top_m_) {

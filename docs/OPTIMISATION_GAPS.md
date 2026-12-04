@@ -85,7 +85,7 @@ Legend: **SHIPPED** = works, gated, measured · **PARTIAL** = one half exists ·
 | K7 | GDN Ruiz scaling (48.0→12.4 MiB) | **MISSING** | — | Hybrid models only; no retraining needed |
 | K8 | GDN state compression (9.17×) | **MISSING** | USER_GUIDE §22 confirms uncompressed | Hybrid only |
 | K9 | DLA for looped models | **MISSING** | — | We have `--loop`, so this is available |
-| K10 | **DualBandPlanner → `--kv-top-m` wiring** | **DARK** | `src/kv/dual_band.*` is complete and `Gate J3`-tested, but no call site calls `observe()` and `KvCache::set_sparse_top_m()` has zero callers after `init()`. README §v1.6 implied the engine sizes recall from data; it does not | A calibration pass + a post-open setter. Until then `--kv-top-m` is a hand-set constant |
+| K10 | DualBandPlanner → `--kv-top-m` wiring | **SHIPPED** (API) | `moksha_kv_autotune_begin()` runs a bounded calibration window that feeds real attention rows to the planner; `moksha_set_kv_top_m()` is the post-open setter that did not exist. **Measured**: 91.5% of attention mass sat in the last 49 of 55 positions, so the planner suggested a far budget of **1** — a correct answer, and one the hand-set default would never have produced | Nothing applies the suggestion automatically, deliberately: moving the recall budget changes logits. `--kv-autotune` CLI flag is not wired yet (see below) |
 
 ### 1.4 MoE levers
 
@@ -182,8 +182,37 @@ asking of each assertion *"what code change would turn this red?"* and then maki
 
 The common failure mode: **an assertion whose message names a behaviour while its expression
 tests a proxy for that behaviour.** `grep` for `CHECK(..._ms ...)` now finds no wall-clock
-assertions in the 16 suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
+assertions in the suites; the remaining ratio assertions (Gate J cold-traffic bounds, Gate H KV
 linearity) compare deterministic byte and miss counters, not time.
+
+### T4 — dead *policy rules*, now detected mechanically (Gate O)
+
+The T1–T3 fixes above were each found by a human asking "what would make this red?". The same
+question applied to the residency policy found that **success counters cannot distinguish a dead
+rule from an idle one**: both read zero.
+
+Each rule now also counts being *asked*:
+
+| Rule | opportunity counter | acts when |
+|---|---|---|
+| temporal lease | `temporal_asked` | `policy_lease_reuse > 0` |
+| activation-ranked victims | `balancing_asked` | `policy_balanced_picks > 0` |
+| admission veto | `admission_asked` | `admission_vetoed + admission_bypass > 0` |
+| substitution | `substitution_asked` | `policy_substitution_hits > 0` |
+| pins | `pins_asked` | pin actually applied |
+
+`Gate O` asserts, for each: **disabled ⇒ never asked** (a rule firing while off is equally a bug),
+and **enabled ⇒ asked ≥ 1 and acted ≥ 1**. Verified against both historical bug shapes by
+re-introducing them: making the admission veto unreachable fails with
+`DEAD RULE -- this is the exact shape of the policy_votes bug`, and making the lease rule
+unreachable fails with `O1 temporal leases ... never asked`. Both were previously invisible.
+
+**A cap that looks like a bug, and is not.** Gate O's first run reported pins `asked=0 pinned=0`
+with `expert_policy_pins=4`. That is the deliberate `n_hot_slots_/8` safety cap (pins under
+pressure *raised* misses 411 → 534), which clamps pins to zero below ~256 hot slots. The gate now
+asserts both directions: pins must NOT fire in a pool too small to afford them, and MUST fire once
+the pool can pay — which needs both a large pool *and* eviction pressure, since a fully resident
+pool never runs victim selection at all.
 
 ---
 
@@ -217,6 +246,60 @@ GSQ's Gumbel-Softmax learned grid, which does need a real optimiser. The former 
 reachable under the no-training constraint; the latter is not.
 
 This is why W3/GSQ stays out of scope while a calibration pass does not.
+
+---
+
+### K10 follow-up — what is wired and what is not
+
+`DualBandPlanner` now has a production caller, which is what the audit asked for. Be precise about
+how far it goes:
+
+* **Wired:** calibration (`moksha_kv_autotune_begin`) → measurement → sizing → a readable
+  suggestion, plus a post-open budget setter (`moksha_set_kv_top_m`). `Gate P` holds all of it.
+* **Not wired:** no CLI flag invokes an autotune window, and nothing applies the suggestion
+  automatically. That second part is a deliberate design choice, not an omission: changing the
+  recall budget changes which far positions attention sees, so it moves logits. It must be an
+  explicit act by the caller, exactly like substitution.
+* **Why the suggestion is small here:** the measurement is real (91.5% of mass in 49 of 55
+  positions), and the planner correctly concludes almost nothing needs recalling. On a synthetic
+  fixture that is expected — the honest test of the sizing logic is the fabricated-profile case in
+  `Gate P4`, which returns far budget **3** for a concentrated profile and **8** for a spread one.
+  A real checkpoint is where the number becomes interesting, and that remains **BLOCKED** on model
+  transport.
+
+---
+
+## 4c. Keeping this document honest (finding T5)
+
+Every stale entry this audit fixed had the same biography: it was true when written, the code
+moved, and nothing compared the two. Prose cannot be trusted to stay correct on its own, so the
+mechanically checkable parts are now checked, in `scripts/check_doc_claims.sh`, wired into
+`make check`:
+
+| Check | What it catches |
+|---|---|
+| suite counts | prose says `16/16` while the build produces 18 (this happened to README **during this very audit**, one commit after it was corrected) |
+| gate ranges | prose says `Gate 0..K` while Gate P exists |
+| SHIPPED rows | a row claims a feature is shipped and names no symbol that exists in `src/` or `include/` |
+
+Each was verified to fail when the claim is deliberately broken: planting `16/16` in the README
+yields `README.md:129 claims 16/16 suites; the build produces 18`, and marking a MISSING row
+SHIPPED with an invented symbol yields `K6 marked SHIPPED but none of its named symbols exist`.
+
+Two rules make the script worth keeping rather than worth deleting:
+
+* **It fails closed.** A check that cannot determine an answer exits 2 and fails the build. A check
+  that silently cannot run is the same defect as a gate that cannot fail.
+* **It is deliberately narrow.** Only claims with one mechanical answer are checked. Being lenient
+  in the hard cases is fine; being *wrong* is not, because a false positive teaches people to
+  ignore the output. Two false positives were found and fixed while writing it — a `file.ext:line`
+  citation wrongly treated as a symbol, and a line carrying two different populations
+  (`18/18 suites ... real-model matrix 21/21`).
+
+**What it does not cover:** whether a claim is *true*, only whether it is *consistent* with the
+code's shape. "SHIPPED" here means "the named symbol exists", not "the feature works" — that is
+what the gates are for. A row could name a real function and still describe it wrongly. This
+narrows the window for rot; it does not close it.
 
 ---
 

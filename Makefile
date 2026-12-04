@@ -116,7 +116,9 @@ TESTS := \
 	$(BIN_DIR)/test_gateK_vulkan_expert_affinity \
 	$(BIN_DIR)/test_gateL_server_batching \
 	$(BIN_DIR)/test_gateM_batched_moe \
-	$(BIN_DIR)/test_gateN_expert_substitution
+	$(BIN_DIR)/test_gateN_expert_substitution \
+	$(BIN_DIR)/test_gateO_policy_liveness \
+	$(BIN_DIR)/test_gateP_dualband_wiring
 
 .PHONY: all tools tests check check-asan clean
 
@@ -184,6 +186,11 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateL_server_batching
 	$(BIN_DIR)/test_gateM_batched_moe
 	$(BIN_DIR)/test_gateN_expert_substitution
+	$(BIN_DIR)/test_gateO_policy_liveness
+	$(BIN_DIR)/test_gateP_dualband_wiring
+	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
+	@# claim can only rot silently while nothing runs it.
+	./scripts/check_doc_claims.sh
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \

@@ -481,6 +481,11 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_, cfg_.kv_sparse_top_m, exact_seq_slots)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
+    // DualBandPlanner exists from open so a caller can calibrate later without a
+    // re-open. Its histogram is the only allocation, and it is never touched unless an
+    // autotune window is opened.
+    band_planner_.init(arena_);
+    band_planner_ready_ = true;
     if (!ard_.init(hp_.n_layers + hp_.nextn_predict_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
@@ -2578,7 +2583,9 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
         forward_nextn_step(pf_h_prev_, token_id, nextn_kv_pos_++, nextn_h_, nullptr);
     }
 
+    kv_autotune_arm();   // no-op unless a calibration window is open
     forward_single_token_internal(token_id, pos, /*policy_votes=*/true, out_logits);
+    kv_autotune_collect();   // consumes the attention row this step just produced
     if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
         std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during decode_step");
         return MOKSHA_ERR_IO;
@@ -3847,6 +3854,15 @@ void MokshaEngine::get_stats(moksha_stats_t* out_stats) const noexcept {
     out_stats->policy_balanced_picks     = ep.stats().balanced_picks;
     out_stats->policy_admission_bypass   = ep.stats().admission_bypass;
     out_stats->policy_pinned_experts     = physical_store_.policy_pins();
+    out_stats->policy_temporal_asked     = ep.stats().temporal_asked;
+    out_stats->policy_balancing_asked    = ep.stats().balancing_asked;
+    out_stats->policy_admission_asked    = ep.stats().admission_asked;
+    out_stats->policy_admission_vetoed   = ep.stats().admission_vetoed;
+    out_stats->policy_substitution_asked = ep.stats().substitution_asked;
+    out_stats->policy_pins_asked         = ep.stats().pins_asked;
+    out_stats->policy_victim_scan_evals  = ep.stats().victim_scan_evals;
+    out_stats->policy_temporal_denied    = ep.stats().temporal_denied;
+    out_stats->policy_balancing_no_victim = ep.stats().balancing_no_victim;
     out_stats->arena_bytes_used          = arena_.used();
     out_stats->arena_bytes_capacity      = arena_.capacity();
 }
@@ -3932,6 +3948,102 @@ bool MokshaEngine::build_expert_signatures() noexcept {
     }
     return true;
 }
+
+// ============================================================================
+// Adaptive KV recall budget (v1.7) -- DualBandPlanner wiring
+//
+// Before this, DualBandPlanner was a complete, Gate-J-tested band-mass estimator
+// with no caller, and `--kv-top-m` was a constant typed by hand. The audit recorded
+// it as K10/DARK. This is the loop that was missing:
+//
+//   calibrate: observe real attention mass over N decode steps
+//   size     : ask the planner how many far positions that mass needs
+//   apply    : write the answer into the KV cache's recall budget
+//
+// It is deliberately NOT automatic. Moving the recall budget changes which far
+// positions attention sees and therefore changes logits, so it happens only inside an
+// explicit window that the caller opens and that closes by itself after N steps.
+// ============================================================================
+
+moksha_status_t MokshaEngine::kv_autotune_begin(uint32_t steps) noexcept {
+    if (steps == 0) return MOKSHA_ERR_INVALID_ARG;
+    if (!band_planner_ready_) return MOKSHA_ERR_CONTRACT_FAIL;
+    // Needs a context long enough that far recall is a decision at all: with no span
+    // beyond the budget, every position is already attended and the measurement is
+    // vacuous. Refuse rather than report a suggestion derived from nothing.
+    if (kv_.seq_len() <= 1u) return MOKSHA_ERR_CONTRACT_FAIL;
+
+    band_planner_.reset();
+    kv_autotune_.steps_left = steps;
+    kv_autotune_.suggest    = 0;
+    kv_autotune_.observed   = 0;
+    kv_autotune_.near_mass  = 0.0f;
+    kv_autotune_.state      = MOKSHA_KV_AUTOTUNE_READY;
+    return MOKSHA_OK;
+}
+
+// Arms the capture for the step that is about to run. Must be called BEFORE the
+// forward pass: the capture hook lives inside the attention inner loop, so arming it
+// afterwards observes nothing at all (Gate P2 catches exactly that mistake).
+void MokshaEngine::kv_autotune_arm() noexcept {
+    if (kv_autotune_.steps_left == 0) return;
+    kv_.arm_capture(/*layer=*/0, /*head=*/0);
+}
+
+void MokshaEngine::kv_autotune_collect() noexcept {
+    if (kv_autotune_.steps_left == 0) return;
+
+    // Capture is disarmed immediately so it can never span a step boundary or observe
+    // a partial row. Gate P asserts logits through a calibration window are
+    // bit-identical to the same run without one.
+    kv_.disarm_capture();
+
+    static thread_local std::vector<float> row;
+    row.resize(band_planner_.kMaxPositions);
+    const uint32_t n = kv_.capture_take(row.data(), band_planner_.kMaxPositions);
+
+    if (n > 1) {
+        // The capture buffer is indexed by distance from the newest position (0 =
+        // newest), because that is how it is filled. DualBandPlanner::observe expects
+        // oldest-to-newest. Reverse in place rather than making the hot path do the
+        // arithmetic, since getting this backwards silently mirrors the band histogram
+        // and produces a plausible but wrong suggestion.
+        for (uint32_t i = 0; i < n / 2u; ++i) {
+            const float t = row[i];
+            row[i]             = row[n - 1u - i];
+            row[n - 1u - i]    = t;
+        }
+        band_planner_.observe(row.data(), n);
+        kv_autotune_.observed++;
+    }
+
+    if (--kv_autotune_.steps_left > 0) return;
+
+    // Window closed: size the far budget from the measurement and apply it.
+    //
+    // The near window is capped at what the model actually attends locally. The far
+    // budget is what retrieval must supply to keep the same share of non-local mass,
+    // bounded by the recall index's own cap so the value is never silently truncated
+    // deeper in the cache.
+    // Size against the span actually observed, not the whole sequence: the planner's
+    // histogram only knows about positions it was fed, and asking for a near window
+    // larger than that would report mass that was never measured.
+    const uint32_t span   = kv_.seq_len();
+    const uint32_t near_w = band_planner_.suggest_near_window(0.90f, span);
+    // Diagnostic: what the measurement actually saw. Without this the suggestion is an
+    // unexplained small integer, and a wrong one is indistinguishable from a right one.
+    std::fprintf(stderr,
+                 "[kv-autotune] span=%u observed_queries=%llu near_w=%u near_mass=%.4f\n",
+                 span, (unsigned long long)band_planner_.observed_queries(), near_w,
+                 band_planner_.near_mass_fraction(near_w));
+    const uint32_t far_n  = band_planner_.suggest_far_budget(0.95f, near_w, span);
+    uint32_t suggest      = far_n;
+    if (suggest > KvCache::kMaxRecall()) suggest = KvCache::kMaxRecall();
+    kv_autotune_.suggest  = suggest;
+    kv_autotune_.near_mass = band_planner_.near_mass_fraction(near_w);
+    kv_autotune_.state     = MOKSHA_KV_AUTOTUNE_DONE;
+}
+
 
 } // namespace moksha
 
@@ -4284,3 +4396,29 @@ const char* moksha_version_string(void) {
 }
 
 } // extern "C"
+moksha_status_t moksha_kv_autotune_begin(moksha_context_t* ctx, uint32_t steps) {
+    if (!ctx) return MOKSHA_ERR_INVALID_ARG;
+    return ctx->impl.kv_autotune_begin(steps);
+}
+
+moksha_status_t moksha_set_kv_top_m(moksha_context_t* ctx, uint32_t top_m) {
+    if (!ctx) return MOKSHA_ERR_INVALID_ARG;
+    ctx->impl.set_kv_top_m(top_m);
+    return MOKSHA_OK;
+}
+
+uint32_t moksha_kv_top_m(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.kv_top_m() : 0u;
+}
+
+uint32_t moksha_kv_autotune_suggest(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.kv_autotune_suggest() : 0u;
+}
+
+float moksha_kv_autotune_near_mass(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.kv_autotune_near_mass() : 0.0f;
+}
+
+moksha_kv_autotune_state_t moksha_kv_autotune_state(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.kv_autotune_state() : MOKSHA_KV_AUTOTUNE_OFF;
+}

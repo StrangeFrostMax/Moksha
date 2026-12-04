@@ -45,6 +45,37 @@ public:
         sparse_top_m_ = (top_m > KvFetchIndex::kMaxRecallM) ? KvFetchIndex::kMaxRecallM : top_m;
     }
     uint32_t sparse_top_m() const noexcept { return sparse_top_m_; }
+
+    // ------------------------------------------------------------------
+    // Attention-mass capture for the DualBandPlanner (v1.7).
+    //
+    // The planner needs one head's post-softmax distribution per observed query,
+    // indexed oldest-to-newest. Capturing from the decode hot loop would be a
+    // per-token cost paid by every run including the ones that never calibrate, so
+    // the capture is a separate named entry point (`capture_next_head`), armed only
+    // during an explicit calibration pass. When disarmed the hook tests one bool
+    // and returns; the recomputation below is the same code the hot path already
+    // executes, so no divergent arithmetic is introduced.
+    //
+    // **Capture perturbs.** It rewrites the current position's softmax scratch, and
+    // it costs an extra pass over the key ring. Nothing may be captured while a
+    // result is in flight: the engine arms it only between decode steps, and
+    // Gate P asserts capture is bit-exact for the returned logits.
+    // ------------------------------------------------------------------
+    void arm_capture(uint32_t layer, uint32_t head) noexcept {
+        cap_layer_ = layer; cap_head_ = head; cap_armed_ = true;
+    }
+    void disarm_capture() noexcept { cap_armed_ = false; }
+    bool capture_armed() const noexcept { return cap_armed_; }
+    uint32_t capture_count() const noexcept { return cap_count_; }
+    // Post-softmax distribution of the last captured (layer, head, seq_pos).
+    // Valid until the next capture. Returns 0 if nothing was captured.
+    uint32_t capture_take(float* out, uint32_t cap) noexcept {
+        if (cap_count_ == 0 || !out) return 0;
+        const uint32_t n = (cap_count_ < cap) ? cap_count_ : cap;
+        for (uint32_t i = 0; i < n; ++i) out[i] = cap_buf_[i];
+        return n;
+    }
     static constexpr uint32_t kMaxRecall() noexcept { return KvFetchIndex::kMaxRecallM; }
 
     uint32_t            seq_len() const noexcept { return cur_pos_; }
@@ -256,6 +287,13 @@ private:
         return slot_ * (max_seq_len_ / n_slots_);
     }
     uint32_t         sparse_top_m_      = 0;
+    // Calibration capture (see arm_capture). Allocated once at init.
+    float*           cap_buf_           = nullptr;
+    uint32_t         cap_cap_           = 0;
+    uint32_t         cap_count_         = 0;
+    bool             cap_armed_         = false;
+    uint32_t         cap_layer_         = 0;
+    uint32_t         cap_head_          = 0;
     size_t           k_vec_bytes_       = 0;
     size_t           v_vec_bytes_       = 0;
     size_t           total_pos_slots_   = 0;

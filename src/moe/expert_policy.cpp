@@ -146,6 +146,8 @@ bool ExpertPolicy::observe(uint32_t layer, uint32_t expert_id, float norm_weight
     if (cfg_.enable_temporal && cfg_.lease_steps > 0) {
         const bool held = s->lease_until != 0 && tick_le(tick, s->lease_until);
         const bool worth = next >= cfg_.admission_floor;
+        stats_.temporal_asked++;
+        if (!worth) stats_.temporal_denied++;
         if (worth) {
             const uint32_t until = tick + cfg_.lease_steps;
             if (!held || static_cast<int32_t>(until - s->lease_until) > 0) {

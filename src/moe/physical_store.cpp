@@ -354,7 +354,10 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
         const SlotMeta& m = slots_[s];
         if (m.state != SlotState::READY || m.lease_count > 0 || (m.flags & 1u)) continue;
         // v1.6 pins: the highest-activation experts of each layer are non-evictable.
-        if (policy_.enabled() && policy_.is_pinned(m.layer, m.expert_id)) continue;
+        if (policy_.enabled() && policy_pins_ > 0) {
+            policy_.note_pin_asked();
+            if (policy_.is_pinned(m.layer, m.expert_id)) continue;
+        }
         scanned++;
         // Activation-aware victim ordering (v1.6): when the policy is enabled the
         // eviction key is the expert's observed activation heat, so a slot that is
@@ -370,8 +373,10 @@ uint16_t PhysicalStore::alloc_victim_slot(bool for_stage_prefetch) noexcept {
         }
     }
     if (activation_ranked) {
+        policy_.note_balancing_asked();
         policy_.note_victim_scan(scanned);
         if (best_s != kInvalidSlot) policy_.note_balanced_pick();
+        else                       policy_.note_balancing_no_victim();
     }
     if (best_s != kInvalidSlot) {
         evict_slot(best_s);
@@ -638,6 +643,7 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         // and counted. It is placed before admission on purpose: admission would send
         // this miss to the transient bypass buffer and still pay for the bytes.
         if (policy_.enabled() && policy_.similarity_ready()) {
+            policy_.note_substitution_asked();
             const float w = expert_weights ? expert_weights[i] : 0.0f;
             const uint32_t sub_id =
                 policy_.substitute_for(layer, e, w, max_expert_weight, &ps_is_resident, this);
@@ -676,13 +682,22 @@ void PhysicalStore::acquire_layer_experts(uint32_t layer, const uint32_t* expert
         // stream it once. Previously this keyed on policy_votes, which the MoE
         // executor hardcodes to true, so the veto could never fire -- a silently dead
         // code path, caught only because the gate measured a zero delta.
+        //
+        // has_free_hot_slot() is an O(n_slots) scan, so it is evaluated ONCE here and
+        // the result reused for both the opportunity counter and the verdict. Calling it
+        // twice per miss (as an earlier version of this instrumentation did) doubles a
+        // real cost on the miss path for no benefit.
+        const bool admission_live =
+            policy_.enabled() && policy_.admission_enabled() && bypass_buf_ &&
+            !has_free_hot_slot();
+        if (admission_live) policy_.note_admission_asked();
         const bool admission_candidate =
-            policy_.enabled() && policy_.admission_enabled() && bypass_buf_ && !has_free_hot_slot() &&
-            policy_.should_bypass_admission(layer, e);
+            admission_live && policy_.should_bypass_admission(layer, e);
         if (admission_candidate) {
             const uint32_t incoming = static_cast<uint32_t>(policy_.heat_of(layer, e) * 65536.0f);
             const uint32_t victim   = min_evictable_heat();
             if (incoming >= victim) {
+                policy_.note_admission_vetoed();
                 if (policy_votes) policy_.note_admit(layer, e);
                 goto admission_rejected;
             }
