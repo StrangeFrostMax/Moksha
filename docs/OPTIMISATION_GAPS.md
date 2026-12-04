@@ -269,6 +269,40 @@ how far it goes:
 
 ---
 
+## 4c. Keeping this document honest (finding T5)
+
+Every stale entry this audit fixed had the same biography: it was true when written, the code
+moved, and nothing compared the two. Prose cannot be trusted to stay correct on its own, so the
+mechanically checkable parts are now checked, in `scripts/check_doc_claims.sh`, wired into
+`make check`:
+
+| Check | What it catches |
+|---|---|
+| suite counts | prose says `16/16` while the build produces 18 (this happened to README **during this very audit**, one commit after it was corrected) |
+| gate ranges | prose says `Gate 0..K` while Gate P exists |
+| SHIPPED rows | a row claims a feature is shipped and names no symbol that exists in `src/` or `include/` |
+
+Each was verified to fail when the claim is deliberately broken: planting `16/16` in the README
+yields `README.md:129 claims 16/16 suites; the build produces 18`, and marking a MISSING row
+SHIPPED with an invented symbol yields `K6 marked SHIPPED but none of its named symbols exist`.
+
+Two rules make the script worth keeping rather than worth deleting:
+
+* **It fails closed.** A check that cannot determine an answer exits 2 and fails the build. A check
+  that silently cannot run is the same defect as a gate that cannot fail.
+* **It is deliberately narrow.** Only claims with one mechanical answer are checked. Being lenient
+  in the hard cases is fine; being *wrong* is not, because a false positive teaches people to
+  ignore the output. Two false positives were found and fixed while writing it — a `file.ext:line`
+  citation wrongly treated as a symbol, and a line carrying two different populations
+  (`18/18 suites ... real-model matrix 21/21`).
+
+**What it does not cover:** whether a claim is *true*, only whether it is *consistent* with the
+code's shape. "SHIPPED" here means "the named symbol exists", not "the feature works" — that is
+what the gates are for. A row could name a real function and still describe it wrongly. This
+narrows the window for rot; it does not close it.
+
+---
+
 ## 5. One-line answer
 
 Missing, in order of what it costs you today: **the server does not batch, does not

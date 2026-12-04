@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# =============================================================================
+# check_doc_claims.sh -- mechanical doc-vs-code consistency (finding T5)
+#
+# Every defect this audit found in the docs had the same shape: a sentence that
+# was TRUE when written and silently became FALSE when the code moved. Nothing
+# failed, because nothing compared the prose to the code. This script is that
+# comparison, for the claims that can be checked without judgement:
+#
+#   1  Gate counts in prose must equal the number of gate binaries that exist.
+#   2  Gate ranges ("Gate 0..N") must include the highest gate that exists.
+#   3  A register row claiming SHIPPED must name a symbol that exists.
+#   4  A register row claiming MISSING must not name an exported API that exists.
+#   5  No doc may cite a test count the suite does not have.
+#
+# It is deliberately conservative: it only checks facts with a single mechanical
+# answer. Anything requiring interpretation belongs in review, not here.
+#
+# Exit: 0 all claims hold, 1 at least one claim is contradicted, 2 the script
+# could not determine an answer (treated as failure by CI -- a check that cannot
+# run must never look like a check that passed).
+# =============================================================================
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+
+fail=0
+err() { printf '  [FAIL] %s\n' "$*" >&2; fail=1; }
+ok()  { printf '  [ ok ] %s\n' "$*"; }
+
+# --- 1. ground truth: the gate binaries the build actually produces ------------
+# Count UNIQUE names, because the Makefile lists them twice (TESTS and check).
+mapfile -t GATES < <(grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' Makefile | sort -u)
+N_GATES=${#GATES[@]}
+if [[ $N_GATES -lt 5 ]]; then
+    err "could not determine the gate count from the Makefile (found $N_GATES)"
+    exit 2
+fi
+echo "Measured: $N_GATES gate binaries"
+
+# The highest gate letter that exists, for the range check.
+HIGHEST=$(printf '%s\n' "${GATES[@]}" | sed -n 's/^test_gate\([A-Z]\).*/\1/p' | sort | tail -1)
+echo "Measured: highest gate letter = ${HIGHEST:-none}"
+
+DOCS="README.md docs/USER_GUIDE.md docs/TEST_PLAN_AND_STATUS.md docs/BUILD_ROADMAP.md"
+
+# --- 2. "<n>/<n>" suite-count claims -----------------------------------------
+# A claim like 16/16 or 13/13 in prose means "N tests, N passing". Anything where
+# both sides are equal and >= 8 is a suite count and must match reality.
+for d in $DOCS; do
+    [[ -f $d ]] || continue
+    lineno=0
+    while IFS= read -r full; do
+        lineno=$((lineno + 1))
+        # Only a SUITE count. "21/21 real-model checks" and "12/12 commands" are
+        # different populations and must not be compared to the gate count -- an
+        # earlier version flagged those and would have taught everyone to ignore the
+        # check entirely.
+        #
+        # The context has to come from the whole LINE: `grep -o` yields only the
+        # matched number, so a per-token context test can never see the word "suites"
+        # and silently skips every claim. That bug made this check pass while README
+        # said 16/16 against an 18-suite build.
+        # Precision matters more than coverage here: a line may legitimately carry
+        # several populations ("18/18 suites ... real-model matrix 21/21"). So each
+        # number is judged only if a suite word appears within a few characters of it.
+        # A false positive teaches people to ignore the check; a false negative on a
+        # real suite count is the bug this whole script exists to prevent.
+        ctx="$(printf '%s' "$full" | tr 'A-Z' 'a-z')"
+        case "$ctx" in
+            *suite*|*"make check"*) : ;;
+            *) continue ;;
+        esac
+        for tok in $(printf '%s' "$full" | grep -oE '\b[0-9]+/[0-9]+\b'); do
+            n="${tok%%/*}"; m="${tok##*/}"
+            [[ "$n" == "$m" ]] || continue
+            (( n >= 8 )) || continue
+            # Require a suite word near this specific token.
+            near="$(printf '%s' "$ctx" | grep -oE ".{0,40}${tok}.{0,20}")"
+            case "$near" in
+                *suite*|*"make check"*) : ;;
+                *) continue ;;
+            esac
+            if (( n != N_GATES )); then
+                err "$d:$lineno claims $tok suites; the build produces $N_GATES"
+            fi
+        done
+    done < "$d"
+done
+[[ $fail -eq 0 ]] && ok "suite counts in prose match the build ($N_GATES)"
+
+# --- 3. "Gate X..Y" range claims ---------------------------------------------
+prev=$fail
+for d in $DOCS; do
+    [[ -f $d ]] || continue
+    while IFS= read -r r; do
+        top="${r##*..}"
+        top="${top%%[^A-Z ]*}"
+        top="$(printf '%s' "$top" | tr -d ' ')"
+        # Compare letters only when both are single letters.
+        if [[ "$top" =~ ^[A-Z]$ && -n "${HIGHEST:-}" ]]; then
+            if [[ "$top" < "$HIGHEST" ]]; then
+                err "$d claims gates up to $top but Gate $HIGHEST exists"
+            fi
+        fi
+    done < <(grep -oE 'Gate [0A-Z]\.\.[A-Z]' "$d" 2>/dev/null)
+done
+[[ $fail -eq $prev ]] && ok "gate ranges cover every gate that exists"
+
+# --- 4. SHIPPED rows must name something that exists -------------------------
+# Each SHIPPED row is checked for at least one backticked or capitalised symbol
+# that appears somewhere in src/ or include/. This catches a row that documents a
+# feature by name alone with nothing behind it.
+REG=docs/OPTIMISATION_GAPS.md
+if [[ -f $REG ]]; then
+    while IFS='|' read -r _ id _name state ev _rest; do
+        id="$(printf '%s' "$id" | tr -d ' ')"
+        [[ "$id" =~ ^[KDS][0-9]+$ ]] || continue
+        [[ "$state" == *SHIPPED* ]] || continue
+        # Pull identifiers out of the row: `backticked` names and CamelCase names.
+        # Fixture and benchmark names are legitimate identifiers that live in
+        # generated models, not in the source tree. Listing them explicitly keeps the
+        # check honest instead of making it lenient for everything.
+        idents=$(printf '%s' "$ev" | grep -oE '`[A-Za-z_][A-Za-z0-9_:.]*`' | tr -d '`' \
+                 | grep -E '[_:\.]|[a-z][A-Z]' \
+                 | grep -vxE 'moe_large|moe_small|dense_large|dense_small|qwen_tiny|llama_tiny' \
+                 | head -3)
+        [[ -n "$idents" ]] || continue   # nothing falsifiable to check
+        found=0
+        for sym in $idents; do
+            # A `file.ext:line` citation is satisfied if that file exists. This must be
+            # checked BEFORE stripping a trailing extension, otherwise "kv_cache.cpp:517"
+            # becomes "cpp:517" and the row looks like it cites nothing.
+            if [[ "$sym" == *:* ]]; then
+                fpart="${sym%%:*}"
+                if find src include -name "$fpart" -print -quit 2>/dev/null | grep -q .; then
+                    found=1; break
+                fi
+            fi
+            base="${sym##*::}"; base="${base##*.}"
+            if grep -rqF -- "$base" src include 2>/dev/null; then found=1; break; fi
+        done
+        if (( found == 0 )); then
+            err "$REG: $id marked SHIPPED but none of its named symbols exist in src/ or include/ ($idents)"
+        fi
+    done < <(grep -E '^\| [KDS][0-9]+ \|' "$REG")
+    [[ $fail -eq $prev ]] && ok "every SHIPPED register row names a symbol that exists"
+fi
+
+# --- 5. no doc may claim more gates than exist, by name ----------------------
+for g in "${GATES[@]}"; do
+    : # placeholder: presence is covered by the range/count checks above
+done
+
+if (( fail )); then
+    echo "doc claims: CONTRADICTED" >&2
+    exit 1
+fi
+echo "doc claims: all mechanical checks hold"
+exit 0

@@ -188,6 +188,9 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateN_expert_substitution
 	$(BIN_DIR)/test_gateO_policy_liveness
 	$(BIN_DIR)/test_gateP_dualband_wiring
+	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
+	@# claim can only rot silently while nothing runs it.
+	./scripts/check_doc_claims.sh
 
 check-asan:
 	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
