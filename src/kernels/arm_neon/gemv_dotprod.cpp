@@ -237,6 +237,11 @@ MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_
                     const uint8x16_t p = vdupq_n_u8(pow3[n]);
                     const uint8x16_t a = vmulq_u8(qs0, p);
                     const uint8x16_t c = vmulq_u8(qs1, p);
+                    // vmulq_u8 above is the TRUNCATING byte multiply; the vmull_u8(x,3)
+                    // below is the WIDENING one, so the two-step is exact. Operand
+                    // order deliberately mirrors the PTQ1_0 branch directly beneath
+                    // this one, which is known good on this runner: any difference
+                    // between them would be in this code, not in the ISA.
                     const uint8x8_t alo = vshrn_n_u16(vmull_u8(vget_low_u8(a),  v3), 8);
                     const uint8x8_t ahi = vshrn_n_u16(vmull_u8(vget_high_u8(a), v3), 8);
                     const uint8x8_t clo = vshrn_n_u16(vmull_u8(vget_low_u8(c),  v3), 8);
