@@ -487,6 +487,9 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     band_planner_.init(arena_);
     band_planner_ready_ = true;
     kv_autotune_scratch_ = arena_.alloc_array<float>(DualBandPlanner::kMaxPositions, kCacheLine);
+    // Early-exit comparison buffer. Allocated unconditionally (one d_model array) so the
+    // enabled check stays a single bool and no path allocates after freeze().
+    ee_prev_h_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
     if (!kv_autotune_scratch_) return MOKSHA_ERR_OUT_OF_MEMORY;
     if (!ard_.init(hp_.n_layers + hp_.nextn_predict_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
@@ -1231,8 +1234,18 @@ void MokshaEngine::parallel_gemm_gate_up(const TensorBinding& w_gate, const Tens
     pool_.parallel_for_tiles(n_tiles, fn, &ctx);
 }
 
-void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
-                                           const float* h_in, float* out_proj) noexcept {
+// Shared body of the attention layer. `read_out` selects how far it runs:
+//   true  -- full layer: Q/K/V, KV store, attention read-out, output projection.
+//   false -- projection half only: Q/K/V and the KV store, then return. No attention is
+//            read and no output projection is applied, so the residual stream is untouched
+//            while this token's KV row still gets written.
+// Dynamic depth needs the second form: skipping a layer must not leave a hole in the KV
+// cache, because a later token's softmax would otherwise read whatever the ring slot held
+// before. The two forms are one function so the K/V path (RoPE, QK-norm, MLA up-projection,
+// optional K/V biases) cannot drift between them.
+bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_t seq_pos,
+                                                const float* h_in, float* out_proj,
+                                                bool read_out) noexcept {
     const uint32_t kd     = hp_.head_dim;
     const uint32_t vd     = hp_.eff_v_head_dim();
     const uint32_t q_dim  = hp_.n_heads * kd;
@@ -1304,6 +1317,7 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
         }
 
         kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        if (!read_out) return true;   // projection half only: KV row written, no read-out
         kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
     } else if (lb.is_gdn) {
         // ====================================================================
@@ -1404,6 +1418,10 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
             beta_ptr = beta_h;
         }
 
+        // A GDN layer's projection and its recurrence are not separable: gdn_step_and_query
+        // both advances the persistent SSM state and produces the read-out. There is no
+        // "write the KV row and stop" form, so the gate must never skip such a layer.
+        if (!read_out) return false;
         const bool use_q_l2 = (lb.ssm_alpha.ptr != nullptr || lb.ssm_conv1d_w_f32 != nullptr);
         kv_.gdn_step_and_query(lb.layer_idx, q_buf_, k_buf_, v_buf_,
                                alpha_ptr, beta_ptr, 0.92f, z_ptr, lb.ssm_norm_f32,
@@ -1457,6 +1475,7 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
         }
 
         kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
+        if (!read_out) return true;   // projection half only: KV row written, no read-out
         kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
 
         if (lb.wq_has_interleaved_gate) {
@@ -1473,6 +1492,18 @@ void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq
     if (lb.o_bias_f32) {
         for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += lb.o_bias_f32[i];
     }
+    return true;
+}
+
+void MokshaEngine::execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
+                                           const float* h_in, float* out_proj) noexcept {
+    (void)execute_layer_attention_impl(lb, seq_pos, h_in, out_proj, /*read_out=*/true);
+}
+
+bool MokshaEngine::execute_layer_qkv_only(const LayerBindings& lb, uint32_t seq_pos,
+                                          const float* h_in) noexcept {
+    return execute_layer_attention_impl(lb, seq_pos, h_in, /*out_proj=*/nullptr,
+                                        /*read_out=*/false);
 }
 
 void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_prefill,
@@ -1861,11 +1892,32 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
             physical_store_.advance_policy_tick();
+            // `policy_votes` is true only for a decode step: prefill and speculative replay
+            // pass false. The gate must respect that, because prefill and batched prefill
+            // share this walk and a prefilled prompt has to be bit-identical to full depth
+            // or the prompt's KV would be shallow while its successor tokens are not.
+            if (ee_enabled_) begin_ee_step(policy_votes);
             continue;
         }
 
         if (inst.op == OpCode::LAYER_ATTN_BLOCK) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
+            if (ee_enabled_ && gate_skips_layer(inst, seq_pos, ee_step_is_decode_))
+                continue;   // FFN skipped too
+            // Counted here, not in the batched layer loops only. `layer_passes_executed`
+            // documented itself as "counted inside the layer loop, not inferred from
+            // loop_count_", but the single-token walk never incremented it: decode runs
+            // entirely through this function, so every decode run reported a count made up
+            // of prefill weight passes alone.
+            //
+            // This counts FULL layer passes. A layer skipped by the dynamic-depth gate still
+            // runs its Q/K/V projection to keep its KV row (see gate_skips_layer), and that
+            // work is deliberately NOT counted here -- it is not a layer pass. So the
+            // difference against a full-depth run is the saving in attention read-out plus
+            // FFN work, and the true cost of a shallow token must be read from tok/s, not
+            // from this counter alone.
+            ++stats_.layer_passes_executed;
+
             if (dense_store_.enabled()) {
                 dense_store_.on_enter_layer_attn(lb.layer_idx);
             }
@@ -1892,9 +1944,10 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             apply_loop_boundary(h_cur_, /*is_final=*/true);
         }
 
-        if (inst.op == OpCode::LAYER_ATTN_BLOCK) {
-            loop_pass_ = inst.loop_idx;
-        }
+        // NOTE: the dynamic-depth gate is NOT here. Everything below this point is
+        // unreachable from the attention path -- its branch above ends in `continue` -- so a
+        // gate placed here is dead code for every attention layer, and its state must be
+        // advanced inside the attention branch instead. See gate_skips_layer().
 
         if (inst.op == OpCode::LAYER_DENSE_FFN) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
@@ -4046,6 +4099,147 @@ void MokshaEngine::kv_autotune_collect() noexcept {
 }
 
 
+// ============================================================================
+// Dynamic depth / early exit (v1.8)
+//
+// WHAT THIS IS. A measured convergence criterion on the residual stream: after each
+// layer, compare the new hidden state to the previous layer's. When the relative
+// change has been below `threshold` for `patience` consecutive layers, and at least
+// `min_layers` have run, stop walking layers and let the existing FINAL_LOGITS stage
+// read out from what we have.
+//
+// WHAT THIS IS NOT. It is not LayerSkip or CALM. Those are TRAINING methods: the
+// checkpoint carries early-exit heads and the layers are trained so that an
+// intermediate residual is already predictive. A stock GGUF has neither. So the
+// agreement rate between early-exit output and full-depth output on a real model is
+// an empirical question this engine can now answer, and must not assert in advance.
+//
+// WHY THE CRITERION IS RELATIVE. An absolute ||dh|| threshold would be model- and
+// scale-dependent; a model with large residuals would never exit and a small one would
+// always exit. Dividing by ||h|| makes the test dimensionless.
+// ============================================================================
+
+
+void MokshaEngine::ee_apply(const moksha_early_exit_config_t& c) noexcept {
+    ee_cfg_ = c;
+    // Depth is `effective_layers()` worth of work; exiting below half of it would mean
+    // reading the output head on a residual that has barely left the embedding.
+    const uint32_t depth = effective_layers() ? effective_layers() : 1u;
+    if (ee_cfg_.min_layers == 0) ee_cfg_.min_layers = depth / 2u;
+    if (ee_cfg_.min_layers < 1) ee_cfg_.min_layers = 1;
+    if (ee_cfg_.min_layers > depth) ee_cfg_.min_layers = depth;
+    if (ee_cfg_.patience < 1) ee_cfg_.patience = 1;
+    if (ee_cfg_.threshold < 0.0f) ee_cfg_.threshold = 0.0f;
+    ee_enabled_ = (ee_cfg_.mode != 0);
+    ee_reset_step();
+}
+
+void MokshaEngine::ee_reset_step() noexcept {
+    ee_layers_ran_ = 0;
+    ee_converged_  = 0;
+    ee_skip_from_  = ~0u;
+    // Must be cleared here too. Leaving it to accumulate made the second token start at
+    // `layers_done == total_layers`, which ee_should_exit rejects outright, so the
+    // criterion silently stopped being evaluated after the first token -- visible only as
+    // an evaluation count that was exactly (depth - min_layers) instead of growing with
+    // the token count.
+    ee_layer_pos_  = 0;
+}
+
+// Start of a decode step. mmap'd weight streaming is torn down and re-mapped between
+// steps, so a pointer parked in engine state across the step boundary could outlive the
+// mapping. Dropping it at the start of every step and re-taking it at every use keeps it
+// inside one mapping's lifetime; the old per-step `reset` happened at the *end* of the
+// stack, which is not the same thing.
+void MokshaEngine::begin_ee_step(bool is_decode) noexcept {
+    ee_reset_step();
+    ee_step_is_decode_ = is_decode;
+    // Depth is only meaningful for a step the gate was allowed to act on. A prefill step
+    // always runs the whole stack, so reporting the previous decode's depth there would
+    // make moksha_early_exit_depth() disagree with what ran.
+    if (!is_decode) return;
+    if (ee_prev_h_) std::memcpy(ee_prev_h_, h_cur_, hp_.d_model * sizeof(float));
+}
+
+// Called at the LAYER_ATTN_BLOCK boundary, before layer `inst.layer_idx` runs.
+// `ee_layer_pos_` layers of this token have completed (attention + FFN) at this point.
+// Returns true when this layer must be skipped.
+bool MokshaEngine::gate_skips_layer(const BytecodeInst& inst, uint32_t seq_pos,
+                                    bool is_decode) noexcept {
+    if (!ee_enabled_) return false;
+    // Prefill is never shallow. Prefill and batched prefill share this walk, and a prompt
+    // whose KV was built at reduced depth would differ from one built at full depth while
+    // its decode was identical -- a difference the caller could neither see nor opt out of.
+    if (!is_decode) {
+        ++stats_.early_exit_prefill_bypasses;
+        return false;
+    }
+    const bool gdn_layer = (inst.flags & kInstFlagGdn) != 0u;
+
+    if (ee_skip_from_ == ~0u && ee_layer_pos_ > 0 && !gdn_layer) {
+        // Layer 0 is never gated on: its "previous layer" is the embedding, whose diff
+        // says nothing about whether depth has stopped helping.
+        if (ee_should_exit(ee_layer_pos_, effective_layers())) {
+            ee_skip_from_ = inst.layer_idx;
+            // The reported depth is where the criterion first held, not where the walk
+            // happened to finish: everything after this point is KV-bookkeeping only.
+            ee_layers_ran_ = ee_layer_pos_;
+        }
+    }
+    if (ee_skip_from_ == ~0u) {
+        ++ee_layer_pos_;
+        // moksha_early_exit_depth() means "layers that actually changed the residual on the
+        // last step". Layers visited after an exit only project K/V into the cache, so
+        // counting them would report full depth for a token that exited at 14 of 24.
+        ee_layers_ran_ = ee_layer_pos_;
+        return false;
+    }
+    // Skip the rest of this layer's compute, but keep its KV row. A later token's softmax
+    // reads every row in [start_t, seq_pos] with no per-row validity bit, so a layer whose
+    // row was never written would be attending over stale ring contents.
+    if (!execute_layer_qkv_only(bindings_.layers[inst.layer_idx], seq_pos, h_cur_)) {
+        // GDN: projection and recurrence cannot be separated, so this one runs in full.
+        execute_layer_attention(bindings_.layers[inst.layer_idx], seq_pos, h_cur_, proj_out_);
+        for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
+    }
+    return true;
+}
+
+bool MokshaEngine::ee_should_exit(uint32_t layers_done, uint32_t total_layers) noexcept {
+    if (!ee_enabled_ || !ee_prev_h_) return false;
+    // The counter is advanced by the caller; this function only decides.
+    if (layers_done < ee_cfg_.min_layers) return false;
+    if (total_layers == 0 || layers_done >= total_layers) return false;
+
+    // Relative change between consecutive residual streams. Uses the step's own scratch
+    // buffer, so this costs one O(d_model) pass per layer -- two orders of magnitude below
+    // the layer's own GEMM work at any real model size.
+    double num = 0.0, den = 0.0;
+    for (uint32_t i = 0; i < hp_.d_model; ++i) {
+        const double a = static_cast<double>(h_cur_[i]);
+        const double b = static_cast<double>(ee_prev_h_[i]);
+        const double d = a - b;
+        num += d * d;
+        den += a * a;
+    }
+    stats_.early_exit_evaluations++;
+    const double rel = (den > 0.0) ? std::sqrt(num / den) : 1.0;
+
+    bool exit_now = false;
+    if (rel < static_cast<double>(ee_cfg_.threshold)) {
+        ee_converged_++;
+        if (ee_converged_ >= ee_cfg_.patience) {
+            stats_.early_exit_steps++;
+            stats_.early_exit_layers_saved += (total_layers - layers_done);
+            exit_now = true;
+        }
+    } else {
+        ee_converged_ = 0;
+    }
+    std::memcpy(ee_prev_h_, h_cur_, hp_.d_model * sizeof(float));
+    return exit_now;
+}
+
 } // namespace moksha
 
 // ============================================================================
@@ -4396,6 +4590,26 @@ const char* moksha_version_string(void) {
            MOKSHA_STR(MOKSHA_VERSION_PATCH);
 }
 
+
+void moksha_early_exit_default(moksha_early_exit_config_t* out) {
+    if (!out) return;
+    out->mode       = 0;      // off: dynamic depth changes logits, so it is opt-in
+    out->min_layers = 0;      // 0 = half the stack, resolved at open
+    out->patience   = 2;
+    out->threshold  = 0.05f;
+}
+
+moksha_status_t moksha_set_early_exit(moksha_context_t* ctx,
+                                      const moksha_early_exit_config_t* cfg) {
+    if (!ctx || !cfg) return MOKSHA_ERR_INVALID_ARG;
+    if (cfg->mode > 1u) return MOKSHA_ERR_UNSUPPORTED_ARCH;
+    ctx->impl.ee_apply(*cfg);
+    return MOKSHA_OK;
+}
+
+uint32_t moksha_early_exit_depth(const moksha_context_t* ctx) {
+    return ctx ? ctx->impl.early_exit_depth() : 0u;
+}
 } // extern "C"
 moksha_status_t moksha_kv_autotune_begin(moksha_context_t* ctx, uint32_t steps) {
     if (!ctx) return MOKSHA_ERR_INVALID_ARG;

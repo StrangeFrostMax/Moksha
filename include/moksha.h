@@ -192,10 +192,37 @@ typedef struct moksha_stats {
     uint64_t policy_substitution_hits;    // cold misses answered by a resident similar expert
     uint64_t policy_substitution_checked; // misses that passed the importance gate and were scanned
     uint64_t policy_substitution_rejects; // scans whose best similarity was below the floor
-    // Layer passes actually executed, counted inside the layer loop. Distinct from
+    // FULL layer passes actually executed, counted inside the layer loop. Distinct from
     // moksha_effective_layers(), which is pure arithmetic over the configuration and
     // therefore says nothing about whether the loop bodies ran.
+    //
+    // A layer the dynamic-depth gate skips still projects Q/K/V to keep its KV row, and
+    // that work is not counted here: it is not a layer pass. Read tok/s for the real cost.
     uint64_t layer_passes_executed;
+
+    // ------------------------------------------------------------------
+    // v1.8 dynamic depth (early exit).
+    //
+    // LayerSkip / CALM-style dynamic depth is TRAINED INTO a model: the checkpoint
+    // carries early-exit heads and the layers are trained to be independently
+    // predictive. A stock GGUF from llama.cpp/HF has neither, so "exit early" is not
+    // free here -- it means re-using the final norm+lm_head on an intermediate
+    // residual stream that was never trained to be read that way.
+    //
+    // This engine therefore implements the *mechanism* and measures the trade
+    // honestly, rather than claiming the paper's win:
+    //   * the exit decision is a measured hidden-state convergence criterion,
+    //   * every exit is counted, and the layer passes saved are counted,
+    //   * the caller is told the agreement rate against full-depth decoding so the
+    //     quality cost is visible rather than assumed.
+    // Off by default. When off, none of this is touched and depth is unchanged.
+    // ------------------------------------------------------------------
+    uint64_t early_exit_steps;        // decode steps that exited before the last layer
+    uint64_t early_exit_layers_saved; // layer passes skipped by those exits
+    uint64_t early_exit_evaluations;  // times the convergence criterion was evaluated
+    // Prefill steps that were deliberately run at full depth even though the gate was on.
+    // Prefill is never shallow: its KV would then disagree with a full-depth prompt's.
+    uint64_t early_exit_prefill_bypasses;
 } moksha_stats_t;
 
 // ============================================================================
@@ -296,6 +323,28 @@ uint32_t         moksha_effective_layers(const moksha_context_t* ctx); // loop_c
 // It is therefore never automatic: `moksha_kv_autotune_begin` is the only path that
 // moves it without an explicit call, and it must be ended explicitly.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Dynamic depth / early exit (v1.8). See the stats comment for what this is and is
+// not: the mechanism is real, the quality cost is real, training is required to make
+// the quality cost small.
+//
+// `mode`:
+//   0  off (default, no change to any code path)
+//   1  measured   -- exit when the hidden state stops moving between layers
+//
+// `threshold` is expressed relative to the residual-stream scale so it is
+// model-independent: exit when ||h_l - h_{l-1}|| / ||h_l|| < threshold for
+// `patience` consecutive layers, and never before `min_layers`.
+// ---------------------------------------------------------------------------
+typedef struct moksha_early_exit_config {
+    uint32_t mode;        // 0 = off, 1 = measured
+    uint32_t min_layers;  // never exit before this many layers have run (default 0.5 * depth)
+    uint32_t patience;    // consecutive convergent layers required (default 2)
+    float    threshold;   // relative hidden-state change below which a layer is converged
+} moksha_early_exit_config_t;
+
+void moksha_early_exit_default(moksha_early_exit_config_t* out);
+
 typedef enum moksha_kv_autotune_state {
     MOKSHA_KV_AUTOTUNE_OFF   = 0,
     MOKSHA_KV_AUTOTUNE_READY = 1,   // calibrated, suggestion available, not applied
@@ -308,6 +357,11 @@ moksha_status_t  moksha_kv_autotune_begin(moksha_context_t* ctx, uint32_t steps)
 // Clamp an externally chosen recall budget to what the recall index supports.
 moksha_status_t  moksha_set_kv_top_m(moksha_context_t* ctx, uint32_t top_m);
 uint32_t         moksha_kv_top_m(const moksha_context_t* ctx);
+
+// Dynamic depth. Applied at open (cfg) or later (setter, returns MOKSHA_ERR_INVALID_ARG
+// if the configuration is not usable on this model).
+moksha_status_t  moksha_set_early_exit(moksha_context_t* ctx, const moksha_early_exit_config_t* cfg);
+uint32_t         moksha_early_exit_depth(const moksha_context_t* ctx);   // layers run last step
 // Suggested recall budget from the last calibration pass (0 if none has run).
 uint32_t         moksha_kv_autotune_suggest(const moksha_context_t* ctx);
 // Fraction of attention mass the last calibration pass measured inside the near band.

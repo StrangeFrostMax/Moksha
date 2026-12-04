@@ -39,6 +39,7 @@ MLA / SWA) LLMs.
 22. [Research backlog mapped to Moksha subsystems](#22-research-backlog-mapped-to-moksha-subsystems)
 23. [OpenAI-compatible server (`moksha-serve`)](#23-openai-compatible-server-moksha-serve)
 24. [Activation-aware residency, dual-band planning & route digests (v1.6)](#24-activation-aware-expert-residency-dual-band-planning--route-digests-v16)
+25. [Dynamic depth / early exit (v1.8)](#25-dynamic-depth--early-exit-v18)
 
 ---
 
@@ -47,7 +48,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 19/19 verification suites (Gate 0 .. Gate Q)
+make check                            # 20/20 verification suites (Gate 0 .. Gate R)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -645,6 +646,9 @@ Full write-up: [`docs/BUG_LOOP_SECANT_OVERFLOW.md`](BUG_LOOP_SECANT_OVERFLOW.md)
 | `--expert-policy <m>` | off | v1.6 adaptive residency: csv of `lease`, `victims`, `admission` (§24.1). |
 | `--expert-pins <K>` | `0` | Pin the K hottest experts per MoE layer (bounded, see §24.1). |
 | `--vulkan-uma` | off | Probe zero-copy Vulkan 1.3 UMA co-processor. |
+| `--early-exit <f>` | off | Dynamic depth: exit decode once the residual converges (§25). |
+| `--early-exit-min <n>` | half | Never exit before `n` layers. |
+| `--early-exit-patience <n>` | `2` | Consecutive converged layers required. |
 
 ### 11.4 Speculative decoding
 
@@ -1312,3 +1316,146 @@ set, the `vkCmdDispatch` call itself, and any accuracy or throughput number. **N
 claim about this path appears anywhere in this repository**, because none has been measured.
 `docs/VULKAN_EXPERT_AFFINITY_TODO.md` is the step-by-step handoff: what to wire, in what order,
 the five traps already discovered, and a definition of done.
+
+---
+
+## 25. Dynamic depth / early exit (v1.8)
+
+**What this is, and what it is not.** LayerSkip and CALM report large savings by letting
+"easy" tokens leave the stack early — but both are *training* methods. The checkpoint is
+optimised so an intermediate residual is already predictive, and early-exit heads are trained
+to read it. Moksha runs **stock GGUF checkpoints**, which carry neither. There is no training
+loop in this engine and there will not be one.
+
+So this ships the **mechanism** and measures the cost. It does **not** reproduce the paper's
+win, and nothing below should be read as a claim that it does. What is shipped is: a
+measurable convergence criterion, a correct skip that keeps the KV cache consistent, and
+honest numbers for what depth buys and costs on a real-shaped model.
+
+### 25.1 Flags
+
+| Flag | Meaning |
+| :--- | :--- |
+| `--early-exit <f>` | Enable. Exit when the residual stops moving, `f` = relative threshold. Off when unset. |
+| `--early-exit-min <n>` | Never exit before `n` layers (default: half the stack). |
+| `--early-exit-patience <n>` | Consecutive converged layers required before exiting (default 2). |
+
+```bash
+./build/bin/moksha --model model.gguf --prompt "..." --early-exit 0.25 --ctx 512
+```
+
+C ABI: `moksha_early_exit_default()`, `moksha_set_early_exit()`, `moksha_early_exit_depth()`.
+Telemetry line: `Dynamic Depth : N exits / M steps | K layer passes saved | E evals | depth now D`.
+
+### 25.2 The criterion
+
+A layer is "converged" when the residual it produced barely changed relative to its own scale:
+
+```
+rel_l = ||h_l - h_{l-1}|| / ||h_l||      exit when rel_l < threshold for `patience` layers
+```
+
+The ratio is dimensionless on purpose. An absolute threshold would be model- and
+scale-dependent: a stack with large residuals could never exit, a small one would always exit.
+Depth is never allowed below `min_layers`, and layer 0 is never gated on — its "previous
+layer" is the embedding, whose diff says nothing about depth.
+
+### 25.3 A skip still writes KV — and that is not an optimisation
+
+This is the part that is easy to get wrong, and it *was* wrong here first.
+
+A decode token writes one KV row per `(layer, position)`. A later token's softmax reads every
+row in `[start_t, seq_pos]`, and `KvCache` has **no per-row validity bit**. So a layer that
+simply does not run leaves that position holding whatever the ring slot contained before, and
+the next token attends over it. "Skip" therefore has to mean **no attention read-out and no
+output projection** — not "do not touch the cache".
+
+The shipped gate does exactly that: a skipped layer still runs its Q/K/V projection and stores
+its KV row (`execute_layer_qkv_only`), and only then falls through to skip the FFN. The
+residual stops changing, which is what the criterion tests for, but the cache stays complete.
+
+Measured on `dense-large` (24 layers, 1024 d_model), 150 decode steps at 22× context, holding
+the same token feed and with exit depth varying run to run:
+
+| Threshold | Attention agreement vs full depth | Top-1 agreement |
+| --- | --- | --- |
+| 0.22 | 0.99042 | 91.0 % |
+| 0.22, **KV not written on skip** | 0.99044 | **87.5 %** |
+| 0.25 | 0.96851 | 73.6 % |
+| 0.25, **KV not written on skip** | 0.96851 | **71.5 %** |
+
+Writing KV on a skip buys **+3.5 and +2.1 percentage points** of top-1 agreement. The cosine
+barely moves, which is exactly why top-1 agreement is the readout that matters: the damage is
+concentrated on the decision, not smeared across the distribution. The hazard is *latent* —
+it is only visible when exit depth varies between tokens, because a constant depth means no
+token ever reads a row that a shallower token skipped. A naive implementation looks perfectly
+correct on a run where every token exits at the same layer.
+
+**Gated models (GDN).** A GDN layer's projection and recurrence are not separable —
+`gdn_step_and_query` both advances the persistent SSM state and produces the read-out. There is
+no "write the KV row and stop" form, so on a hybrid stack the gate still refuses to *decide* on
+a GDN layer, and once it has fired a GDN layer runs in full. That is a weaker skip, not a
+correctness hole.
+
+**Prefill is never shallow.** Prefill shares the single-token walk, and a prompt whose KV was
+built at reduced depth would silently disagree with a full-depth prompt while the decode that
+followed looked normal. The gate is decode-only; prefill bypasses are counted in
+`early_exit_prefill_bypasses`.
+
+### 25.4 Measured cost on a stock checkpoint
+
+`dense-large` (24 layers, 1024 d_model, 8192 vocab), fp16 KV, 64 decode steps, greedy, both
+runs fed the **same** token sequence so the comparison is per-step and not confounded by
+divergence. `moksha-ee-probe` reports the reference first:
+
+```
+== reference (full depth) ==
+  decode 1279.5 ms / 64 tok = 50.02 tok/s | layer passes 1584
+
+thr          exits   mean|dL|    max|dL|  cos_min   top1_agr  depth/tok     tok/s
+------------------------------------------------------------------------------------
+0.2              4     0.0363     0.6561  0.99608      98.4%      23.92     39.06
+0.25            64     1.3192     2.0288  0.96851      73.4%      17.58     53.04
+0.3             64     1.8328     2.4379  0.96115      57.8%      14.11     53.68
+0.5             64     1.8490     2.4379  0.96115      56.2%      14.00     58.20
+```
+
+Read this as three separate results, because they say different things:
+
+1. **A threshold that fires on almost nothing is safe and useless.** At 0.2 the criterion fires
+   on 4 of 64 steps, moves no logit by more than 0.66, and keeps 98.4 % top-1 agreement — while
+   saving 5 layer passes out of 1584. There is no operating point on this model where shallow
+   exit is *cheap* and *also* meaningfully deep-free.
+2. **A threshold that meaningfully reduces depth is not safe on a stock checkpoint.** At 0.3 the
+   run executes 60 % of the layer passes and keeps 57.8 % top-1 agreement. That is the honest
+   answer to "can a stock GGUF exit early for free": no. The layers it skips were doing work.
+3. **The wall clock does improve, and only mildly.** Paired runs (identical work vs exiting),
+   6 repetitions each, 256 steps: median **1.30×**, range **1.13–1.36×**. It is not more,
+   because a skipped layer still pays its Q/K-V projection to keep the KV row, so the saving is
+   the attention read-out plus the FFN — not the whole layer.
+
+The tok/s column above is single-shot and therefore noisy on this host; an earlier single-shot
+reading suggested *no* speedup at all, which a paired measurement refuted. **Use paired
+measurements for any claim about this feature.** The same caution applies to
+`layer_passes_executed`: it counts *full* layer passes and deliberately does not count the
+Q/K-V work a skipped layer still does, so it understates the cost of a shallow token.
+
+### 25.5 Verified
+
+`Gate R` (`tests/test_gateR_dynamic_depth.cpp`), 6 checks:
+
+* **R0** the default path never evaluates the criterion at all;
+* **R1** `mode = 0` is **bit-identical** — same tokens, `max |Δlogit| = 0.0` — so dynamic depth
+  cannot be enabled by accident;
+* **R2** the gate is **reachable**: exits and layer passes saved are both non-zero. This is the
+  assertion that was unsatisfiable while the gate sat after a `continue` and was dead code;
+* **R3** shallow logits stay finite and non-degenerate, and genuinely differ from full depth
+  (so "early exit" is not a no-op that reports savings);
+* **R4** a measured reduction in layer passes actually executed, counted inside the loop;
+* **R5** exits never outnumber decode steps — prefill never exits.
+
+`make check` 20/20 and `make check-asan` 20/20 pass with this gate in the matrix.
+
+**What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
+long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
+which is the only configuration where the papers' result would be meaningful.

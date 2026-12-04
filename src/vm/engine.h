@@ -124,6 +124,20 @@ public:
     void            reset_kv() noexcept;
     void            get_stats(moksha_stats_t* out_stats) const noexcept;
 
+    // Dynamic depth / early exit. See include/moksha.h for the contract.
+    void             ee_apply(const moksha_early_exit_config_t& c) noexcept;
+    void             ee_reset_step() noexcept;
+    // Start of a token: clears the per-step state and seeds the residual diff.
+    void             begin_ee_step(bool is_decode) noexcept;
+    // Decides, at the LAYER_ATTN_BLOCK boundary, whether this layer is skipped. Advances the
+    // per-step layer counter as a side effect, so it must be called exactly once per
+    // attention block, in program order.
+    bool             gate_skips_layer(const BytecodeInst& inst, uint32_t seq_pos,
+                                      bool is_decode) noexcept;
+    // Pure criterion: `layers_done` layers have fully completed out of `total_layers`.
+    bool             ee_should_exit(uint32_t layers_done, uint32_t total_layers) noexcept;
+    uint32_t         early_exit_depth() const noexcept { return ee_layers_ran_; }
+
     // Adaptive KV recall budget. See include/moksha.h for the contract.
     moksha_status_t kv_autotune_begin(uint32_t steps) noexcept;
     void            kv_autotune_arm() noexcept;      // before the forward pass
@@ -211,6 +225,17 @@ private:
 
     void execute_layer_attention(const LayerBindings& lb, uint32_t seq_pos,
                                  const float* h_in, float* proj_out) noexcept;
+    // Shared body of the attention layer, parameterised by how far it runs. `read_out ==
+    // false` stops after the KV store (see execute_layer_qkv_only).
+    bool execute_layer_attention_impl(const LayerBindings& lb, uint32_t seq_pos,
+                                      const float* h_in, float* proj_out, bool read_out) noexcept;
+    // Projection half only: computes Q/K/V and, for an attention layer, writes this token's
+    // KV row -- but performs no attention read-out and no output projection. Used by the
+    // dynamic-depth gate to keep the KV of skipped layers complete. Returns false for a GDN
+    // layer, whose projection and recurrence cannot be separated (see the gate), in which
+    // case nothing was written and the caller must run the layer in full.
+    bool execute_layer_qkv_only(const LayerBindings& lb, uint32_t seq_pos,
+                                const float* h_in) noexcept;
 
     void execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_prefill,
                            const LayerBindings& lb, const float* x_norm,
@@ -341,6 +366,21 @@ private:
         moksha_kv_autotune_state_t state = MOKSHA_KV_AUTOTUNE_OFF;
     } kv_autotune_;
     bool              band_planner_ready_ = false;
+
+    // Dynamic depth / early exit (v1.8). See include/moksha.h for the contract.
+    moksha_early_exit_config_t ee_cfg_{};
+    bool              ee_enabled_     = false;
+    uint32_t          ee_layers_ran_  = 0;   // layers executed on the last step
+    uint32_t          ee_converged_   = 0;   // consecutive "converged" layers so far
+    float*            ee_prev_h_      = nullptr;  // previous layer's residual, for the diff
+    // Index of the FIRST layer the gate skips on this token (UINT32_MAX = none). Once set,
+    // the walk keeps visiting the remaining layers but runs only their KV-writing half, so
+    // every (layer, pos) KV row a later token can attend over is written exactly once. See
+    // the long comment at the gate in forward_single_token_internal for why that is
+    // mandatory rather than an optimisation.
+    uint32_t          ee_skip_from_   = ~0u;
+    uint32_t          ee_layer_pos_   = 0;   // layers fully completed on this token so far
+    bool              ee_step_is_decode_ = false;  // this walk is a decode, not prefill/replay
     // Scratch for draining the capture buffer. Arena-allocated at open so the
     // calibration path performs NO heap allocation after freeze() -- the engine's
     // core invariant. An earlier version used `static thread_local std::vector`, which

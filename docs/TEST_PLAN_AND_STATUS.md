@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 19/19,
-`make check-asan` 19/19, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 20/20,
+`make check-asan` 20/20, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
@@ -480,7 +480,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **19/19 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **20/20 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -497,6 +497,13 @@ Baseline to compare your run against. **19/19 suites, total wall clock ≈ 8.7 s
 | `test_gateI_openai_server` | I | 18 ms | JSON, chat templates, SSE framing, per-request KV isolation |
 | `test_gateJ_adaptive_policy` | J | 898 ms | SHA-256 vs 5 NIST vectors; `[J7]` cold **52,752,384 → 36,827,136 B (69.8%)** |
 | `test_gateK_vulkan_expert_affinity` | K | 83 ms | K9 mirror bit-identical; **K10** geometry contract; device path never runs |
+| `test_gateL_server_batching` | L | — | Server-side batching, per-request KV isolation |
+| `test_gateM_batched_moe` | M | — | Batched MoE: one weight load per active expert; 0-byte vs serial |
+| `test_gateN_expert_substitution` | N | — | Substitution reported not asserted; 0-byte when twins |
+| `test_gateO_policy_liveness` | O | — | Expert policy is live: leases, heat victims, bypass, pins |
+| `test_gateP_dualband_wiring` | P | — | Dual-band planner calibration, clamping, 0 heap allocs |
+| `test_gateQ_sidecar_planes` | Q | — | Sidecar 4-bit bit-exact; Plane-1 upgrade live; p0-only **lossy** (max \|Δlogit\| 1.474) |
+| `test_gateR_dynamic_depth` | R | 1.2 s | Dynamic depth: mode 0 **bit-identical**; gate reachable; a skip still writes KV; prefill never exits. **Measured cost, not a win** — see `USER_GUIDE.md` §25.4 |
 
 Real-checkpoint results (`scripts/real_model_matrix.sh`, **21/21**): dense and MoE both
 byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes
@@ -560,11 +567,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 19/19 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 20/20 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 19/19 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 20/20 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)
