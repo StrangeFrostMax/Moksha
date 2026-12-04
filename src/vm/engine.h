@@ -147,6 +147,24 @@ public:
     moksha_kv_autotune_state_t kv_autotune_state() const noexcept { return kv_autotune_.state; }
     void            set_kv_top_m(uint32_t top_m) noexcept { kv_.set_sparse_top_m(top_m); }
     uint32_t        kv_top_m() const noexcept { return kv_.sparse_top_m(); }
+
+    // Per-head sweep (v1.8). One calibration window per (layer, head), re-running the
+    // caller's decode step each time, then writing that head's own budget. This is the
+    // difference between "measure one head and extrapolate" and "measure the head you
+    // are about to size": the planner is a pure estimator, so paying the forward pass per
+    // head is the only way to get a per-head answer that was actually observed.
+    moksha_status_t kv_calib_head_begin(uint32_t layer, uint32_t head) noexcept;
+    // Run `steps` decode steps with `layer` armed, size every head of that layer from
+    // its own captured row, and store the results (unapplied). Returns heads sized.
+    uint32_t        kv_calib_size_layer(uint32_t layer, uint32_t steps,
+                                        void* user, moksha_kv_step_fn step) noexcept;
+    void            kv_calib_end() noexcept;
+    // Publish the measured per-head budgets into the live cache. Separate from sizing
+    // on purpose: this is the call that changes logits, so it is never implicit.
+    uint32_t        kv_calib_apply() noexcept;
+    const uint32_t* kv_calib_budgets() const noexcept { return head_budget_; }
+    uint32_t        kv_calib_heads_done() const noexcept { return head_sweep_.done; }
+    uint32_t        kv_calib_heads_sized() const noexcept { return head_sweep_.sized; }
     uint32_t        preview_draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* out_draft) noexcept {
         return draft_tokens(cur_token, max_k, out_draft);
     }
@@ -387,6 +405,19 @@ private:
     // both allocated post-freeze and, being static, would have been shared by every
     // open context on that thread.
     float*            kv_autotune_scratch_ = nullptr;
+    // Sweep state. `budgets` is [n_layers * n_heads]; it exists so each head is sized in
+    // isolation (one fresh planner per head, not a shared accumulator that would blur
+    // every head into one histogram).
+    struct HeadSweep {
+        uint32_t layer    = 0;
+        uint32_t head     = 0;
+        uint32_t done     = 0;
+        uint32_t sized    = 0;
+        uint32_t near_w   = 0;
+        uint32_t budget   = 0;
+        float    near_mass = 0.0f;
+    } head_sweep_;
+    uint32_t*         head_budget_ = nullptr;   // [n_layers * n_heads], from the sweep
 
 public:
     /// Read-only view of the KV cache for tests (Gate G9 slot isolation/layout).
@@ -513,6 +544,14 @@ private:
     // ----- Looped-Transformer execution state (mirrors ModelBindings) -----
     uint32_t          loop_count_      = 1;
     uint32_t          loop_span_       = 0;
+    uint32_t          loop_first_      = 0;   // inclusive window bounds of the recurrence
+    uint32_t          loop_last_       = 0;
+    uint32_t          loop_layer_mode_ = 0;   // 0 = block, 1 = per layer
+    bool              loop_replay_kv_  = false;  // re-read the first pass's K/V
+    // Scratch holding the looped layers' K/V as written on the first pass, plus the
+    // row index of the layer currently being replayed. Allocated at open, never in the
+    // hot path.
+    float*            loop_kv_save_    = nullptr;
     uint32_t          loop_pass_       = 0;  // Current logical pass index (for modifier selection)
     uint32_t          loop_unroll_     = 0;  // loop_count_ * loop_span_ (effective depth per token)
     bool              loop_renorm_     = false;
@@ -533,6 +572,10 @@ private:
     // updates compound. Mutable because it is written during the walk.
     void note_loop_input_embedding(const float* emb) noexcept;
     void apply_loop_boundary(float* h, bool is_final) const noexcept;
+    // Loop K/V replay (see the long comment in engine.cpp). Both are no-ops unless
+    // cfg.loop_replay_kv is set and `layer` is inside the recurrence window.
+    bool loop_kv_load(uint32_t layer, uint32_t pass, float* k_io, float* v_io) noexcept;
+    void loop_kv_store(uint32_t layer, uint32_t pass, const float* k_in, const float* v_in) noexcept;
 
     uint32_t          gen_steps_    = 0;
     uint64_t          seq_id_       = 1;

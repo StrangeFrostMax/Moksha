@@ -431,26 +431,41 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     //   Parameter RAM and disk bytes are unchanged: only the instruction tape grows.
     // ------------------------------------------------------------------------
     uint32_t loop_count = (loop_cfg && loop_cfg->loop_count > 1u) ? loop_cfg->loop_count : 1u;
-    uint32_t loop_span  = 0;
-    if (loop_cfg && loop_cfg->loop_mid_layers > 0u) {
-        loop_span = loop_cfg->loop_mid_layers;
-        if (loop_span > hp.n_layers) loop_span = hp.n_layers;
-    } else {
-        loop_span = hp.n_layers;
+
+    // Recurrence window [w0, w1] inclusive. Three accepted spellings, in priority order:
+    //   loop_start/loop_end   explicit window (middle-stack / middle-layer looping)
+    //   loop_mid_layers > 0   legacy prefix spelling (window = [0, N-1], which is all it
+    //                         could ever express: the trailing layers always ran once)
+    //   neither               whole stack
+    uint32_t w0 = 0, w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u;
+    if (loop_cfg && (loop_cfg->loop_start > 0u || loop_cfg->loop_end > 0u)) {
+        w0 = loop_cfg->loop_start;
+        w1 = (loop_cfg->loop_end > 0u) ? (loop_cfg->loop_end - 1u)   // end is inclusive
+                                       : (hp.n_layers ? (hp.n_layers - 1u) : 0u);
+    } else if (loop_cfg && loop_cfg->loop_mid_layers > 0u) {
+        w0 = 0;
+        w1 = (loop_cfg->loop_mid_layers >= hp.n_layers) ? (hp.n_layers ? hp.n_layers - 1u : 0u)
+                                                        : (loop_cfg->loop_mid_layers - 1u);
     }
+    if (w1 >= hp.n_layers) w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u;
+    if (w0 > w1) { w0 = 0; w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u; }
+    const uint32_t loop_span = (w1 - w0) + 1u;
     if (loop_span == 0) {
         loop_count = 1;
-        loop_span  = hp.n_layers;
     }
+    const uint32_t loop_mode = (loop_cfg != nullptr) ? loop_cfg->loop_layer_mode : 0u;
     // A single-layer stack cannot be "recurred" meaningfully past the tape budget
     if (hp.n_layers == 0) {
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Model has zero layers");
         return false;
     }
 
-    out_bindings->loop_count  = loop_count;
-    out_bindings->loop_span   = loop_span;
-    out_bindings->loop_renorm = (loop_cfg != nullptr) && loop_cfg->loop_renorm;
+    out_bindings->loop_count      = loop_count;
+    out_bindings->loop_span       = loop_span;
+    out_bindings->loop_first      = w0;
+    out_bindings->loop_last       = w1;
+    out_bindings->loop_layer_mode = loop_mode;
+    out_bindings->loop_renorm     = (loop_cfg != nullptr) && loop_cfg->loop_renorm;
 
     // A loop-scale tensor the caller explicitly named must exist with the right shape.
     // Silently ignoring it would run loop_count passes with unmodified residuals while
@@ -501,66 +516,112 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    // Layers [loop_span .. n_layers) run once, after the looped segment.
-    const uint32_t max_insts = 2 + loop_span * loop_count * 2 + (hp.n_layers - loop_span) * 2 + 1;
-    out_bindings->program    = arena.alloc_array<BytecodeInst>(max_insts);
-    if (!out_bindings->program) return false;
+    // ------------------------------------------------------------------------
+    // Execution order. One list, built once here, consumed by every path:
+    //
+    //   block mode   layers [0..w0) once, then [w0..w1] taken as a unit K times,
+    //                then (w1..n_layers) once.
+    //   layer mode   layers [0..w0) once, then for each l in [w0..w1]: l applied K
+    //                times, then (w1..n_layers) once.
+    //
+    // The window is a contiguous middle band, not necessarily a prefix: `layer_order`
+    // is what makes that possible, because the bytecode walk previously assumed the
+    // looped segment started at layer 0.
+    // ------------------------------------------------------------------------
+    const uint32_t n_win = loop_span;
+    // ONE entry per layer execution -- not per instruction. (An off-by-two here is not a
+    // crash: the consumers walk this list by index, so an inflated count silently
+    // re-executes the first layers of the model and every non-looped run changes its
+    // numbers. Gate V's V1b exists to catch exactly that.)
+    out_bindings->n_layer_order = n_win * loop_count + (hp.n_layers - loop_span);
+    // Program: 2 instructions per execution, plus EMBED_LOOKUP, FINAL_LOGITS, HALT.
+    // (The NextN tail is appended below and was always covered by the "+ 1" slack.)
+    const uint32_t max_insts = 4 + out_bindings->n_layer_order * 2;
+    out_bindings->program     = arena.alloc_array<BytecodeInst>(max_insts);
+    out_bindings->layer_order = arena.alloc_array<uint16_t>(out_bindings->n_layer_order);
+    out_bindings->layer_pass  = arena.alloc_array<uint16_t>(out_bindings->n_layer_order);
+    if (!out_bindings->program || !out_bindings->layer_order || !out_bindings->layer_pass) {
+        return false;
+    }
 
     uint32_t pc = 0;
     out_bindings->program[pc++] = BytecodeInst{OpCode::EMBED_LOOKUP, 0, 0, 0, 0};
 
-    for (uint32_t pass = 0; pass < loop_count; ++pass) {
-        const bool last_pass = (pass + 1u == loop_count);
-        for (uint32_t l = 0; l < loop_span; ++l) {
-            LayerBindings& lb = out_bindings->layers[l];
-            if (pass == 0) {
-                const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
-                if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
-                                          ard_mode, arena, &lb, err_buf, err_cap)) {
-                    return false;
-                }
-            }
+    // The loop flags live on the FFN instruction, but the attention instruction is the
+    // one that decides whether to re-read or rewrite K/V, so the walk needs them there
+    // too. Kept in a parallel array rather than re-derived from the program so there is
+    // exactly one place that decides what a pass is.
+    uint16_t* execution_flags = arena.alloc_array<uint16_t>(out_bindings->n_layer_order);
+    if (!execution_flags) return false;
+    out_bindings->layer_flags = execution_flags;
 
-            uint16_t loop_flags = 0;
-            if (loop_count > 1u) {
-                loop_flags |= last_pass ? kInstFlagFinalLoop : kInstFlagMidLoop;
-            }
-            out_bindings->program[pc++] = BytecodeInst{
-                OpCode::LAYER_ATTN_BLOCK,
-                static_cast<uint16_t>((lb.is_gdn ? kInstFlagGdn : 0u) |
-                                      (lb.is_mla ? kInstFlagMla : 0u) | loop_flags),
-                l,
-                static_cast<uint16_t>(pass),
-                0
-            };
-            out_bindings->program[pc++] = BytecodeInst{
-                lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN,
-                loop_flags,
-                l,
-                static_cast<uint16_t>(pass),
-                0
-            };
-        }
-    }
-
-    // Trailing non-looped layers (only present when loop_mid_layers < n_layers)
-    for (uint32_t l = loop_span; l < hp.n_layers; ++l) {
+    uint32_t oi = 0;
+    auto emit = [&](uint32_t l, uint32_t pass, uint16_t extra_flags) -> bool {
         LayerBindings& lb = out_bindings->layers[l];
-        const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
-        if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
-                                  ard_mode, arena, &lb, err_buf, err_cap)) {
-            return false;
+        if (pass == 0) {
+            const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
+            if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
+                                      ard_mode, arena, &lb, err_buf, err_cap)) {
+                return false;
+            }
         }
+        // A pass is "final" when nothing else will re-enter the window after it. For a
+        // mid-band window the trailing layers still run, so the boundary is not the end
+        // of the model -- `kInstFlagFinalLoop` therefore marks the last pass of the
+        // WINDOW, and the decode walk uses it to apply the final-loop scale before the
+        // suffix runs.
+        const bool last_pass = (loop_count > 1u) && (pass + 1u == loop_count);
+        // Block mode: the boundary is after the window's LAST layer. Layer mode: the
+        // window is never exited as a unit (each layer is iterated in place), so there is
+        // no block boundary to fire; the per-layer loop applies its own damping between
+        // iterations of the same layer.
+        const bool block_boundary = (loop_mode == 0u) && (l == w1);
+        uint16_t loop_flags = extra_flags;
+        if (loop_count > 1u) loop_flags |= last_pass ? kInstFlagFinalLoop : kInstFlagMidLoop;
+        if (block_boundary) loop_flags |= kInstFlagLoopBoundary;
+        out_bindings->layer_order[oi] = static_cast<uint16_t>(l);
+        out_bindings->layer_pass[oi]  = static_cast<uint16_t>(pass);
+        execution_flags[oi]           = loop_flags;
+        oi++;
         out_bindings->program[pc++] = BytecodeInst{
             OpCode::LAYER_ATTN_BLOCK,
-            static_cast<uint16_t>((lb.is_gdn ? kInstFlagGdn : 0u) | (lb.is_mla ? kInstFlagMla : 0u)),
-            l,
-            0,
+            static_cast<uint16_t>((lb.is_gdn ? kInstFlagGdn : 0u) |
+                                  (lb.is_mla ? kInstFlagMla : 0u) | loop_flags),
+            static_cast<uint16_t>(l),
+            static_cast<uint16_t>(pass),
             0
         };
         out_bindings->program[pc++] = BytecodeInst{
-            lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN, 0, l, 0, 0
+            lb.is_moe ? OpCode::LAYER_MOE_FFN : OpCode::LAYER_DENSE_FFN,
+            loop_flags,
+            static_cast<uint16_t>(l),
+            static_cast<uint16_t>(pass),
+            0
         };
+        return true;
+    };
+
+    // Prefix: layers before the window run exactly once.
+    for (uint32_t l = 0; l < w0; ++l) {
+        if (!emit(l, 0, 0)) return false;
+    }
+    if (loop_mode == 1u) {
+        // Per-layer: each window layer is iterated to convergence individually.
+        for (uint32_t l = w0; l <= w1; ++l) {
+            for (uint32_t pass = 0; pass < loop_count; ++pass) {
+                if (!emit(l, pass, 0)) return false;
+            }
+        }
+    } else {
+        for (uint32_t pass = 0; pass < loop_count; ++pass) {
+            for (uint32_t l = w0; l <= w1; ++l) {
+                if (!emit(l, pass, 0)) return false;
+            }
+        }
+    }
+    // Suffix: layers after the window run exactly once, on the looped output.
+    for (uint32_t l = w1 + 1u; l < hp.n_layers; ++l) {
+        if (!emit(l, 0, 0)) return false;
     }
 
     // Optional Qwen 3.5 / DeepSeek V3 / GLM-5 NextN Multi-Token Prediction (MTP) decoder layer (il = n_layers)

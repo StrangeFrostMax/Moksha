@@ -296,6 +296,16 @@ int main(int argc, char** argv) {
             if (cfg.loop_count == 0) cfg.loop_count = 1;
         } else if (!std::strcmp(a, "--loop-layers") && i + 1 < argc) {
             cfg.loop_mid_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--loop-start") && i + 1 < argc) {
+            cfg.loop_start = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--loop-end") && i + 1 < argc) {
+            // Inclusive, 0-based on the CLI: --loop-start 12 --loop-end 23 loops layers
+            // 12..23. Converted to the exclusive form the config uses.
+            cfg.loop_end = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)) + 1u;
+        } else if (!std::strcmp(a, "--loop-layer-mode")) {
+            cfg.loop_layer_mode = 1;
+        } else if (!std::strcmp(a, "--loop-replay-kv")) {
+            cfg.loop_replay_kv = 1;
         } else if (!std::strcmp(a, "--loop-renorm")) {
             cfg.loop_renorm = true;
         } else if (!std::strcmp(a, "--loop-reinject")) {

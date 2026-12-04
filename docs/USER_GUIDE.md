@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 22/22 verification suites (Gate 0 .. Gate T)
+make check                            # 24/24 verification suites (Gate 0 .. Gate V)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -697,7 +697,11 @@ Costs and refusals, stated plainly:
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
 | `--loop <N>` | `1` | Passes over the block stack per token. |
-| `--loop-layers <N>` | `0` | Loop only the first `N` layers (`0` = whole stack). |
+| `--loop-layers <N>` | `0` | Legacy prefix spelling: loop only the first `N` layers (`0` = whole stack). |
+| `--loop-start <L>` | `0` | First layer of the recurrence window (mid-band looping). |
+| `--loop-end <L>` | last | Last layer of the window, inclusive. `--loop-start 12 --loop-end 23` loops layers 12..23. See `docs/LOOP_PLACEMENT.md` for why a middle window is the placement the literature supports. |
+| `--loop-layer-mode` | off | Iterate each window layer in place (`L_b^K ∘ … ∘ L_a^K`) instead of the window as a unit. Required for MoE checkpoints: block mode re-routes every MoE layer from a perturbed hidden state each pass. |
+| `--loop-replay-kv` | off | The recurrence re-reads the K/V written on its first pass instead of overwriting the cache row. Off by default because it changes what the model attends over. |
 | `--loop-renorm` | off | `output_norm` at non-final loop boundaries. |
 | `--loop-reinject` | off | Add the token embedding back at each loop boundary (LOOM-style). **Measured: does not help** — see `docs/LOOP_STABILISERS.md`. |
 | `--loop-reinject-alpha` | 0.5 | Weight of the re-injected embedding. |
@@ -1016,7 +1020,7 @@ resolved in v1.6 (`Gate J`) and now carry measured numbers instead of "partially
 | **Attention Latent Feedback** | `src/kv/` | Not implemented. |
 | **Compressing GDN states (shared value basis + residual)** | `src/kv/kv_cache.*` GDN state | Not implemented; GDN state is compact (`S_t` + conv ring) but uncompressed. |
 | **Scaling laws for LLM memory sparsity** | Docs/roadmap | Analysis-only. |
-| **Looped Transformer (loop scaling/specialization)** | `src/vm/bytecode.*`, `src/vm/engine.*` | **Implemented** — `--loop`, `--loop-layers`, `--loop-renorm`, `--loop-mid`, `--loop-last`, verified by `Gate H7`. |
+| **Looped Transformer (loop scaling/specialization)** | `src/vm/bytecode.*`, `src/vm/engine.*` | **Implemented** — `--loop`, `--loop-layers`, `--loop-start`, `--loop-end`, `--loop-layer-mode`, `--loop-replay-kv`, `--loop-renorm`, `--loop-mid`, `--loop-last`. Placement/mode/replay verified by `Gate V`; the 58x ppl measurement is in `docs/LOOP_STABILISERS.md`. |
 
 ### 22.1 OpenAI-compatible endpoint — shipped in `v1.5.0`
 
@@ -1462,7 +1466,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 22/22 and `make check-asan` 22/22 pass with this gate in the matrix.
+`make check` 24/24 and `make check-asan` 24/24 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1560,7 +1564,7 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 22/22 and `make check-asan` 22/22.
+`make check` 24/24 and `make check-asan` 24/24.
 
 ### 26.6 Still open
 

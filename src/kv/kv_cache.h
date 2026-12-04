@@ -47,6 +47,48 @@ public:
     uint32_t sparse_top_m() const noexcept { return sparse_top_m_; }
 
     // ------------------------------------------------------------------
+    // Per-head recall budgets (v1.8).
+    //
+    // `sparse_top_m` is one number for the whole model, but the planner that
+    // produces it observes ONE head's attention rows (kv_autotune_arm captures
+    // layer 0/head 0). DualBandPlanner::suggest_far_budget is deterministic, so the
+    // expensive part -- a real forward pass with capture armed -- can be paid once
+    // per head and the resulting budgets kept, instead of discarding everything but
+    // head 0's. Heads differ by a large factor in how much non-local mass they carry,
+    // so one global number is simultaneously too generous for local heads and too
+    // thin for retrieval heads.
+    //
+    // Budget 0 means "no sparse recall for this head": the head attends densely over
+    // its span. That is a deliberate, visible choice rather than a silent default --
+    // `set_head_top_m` with 0 is the only way to reach it, and `head_top_m` reports it
+    // back. Until any per-head budget is set, every head uses sparse_top_m_.
+    // ------------------------------------------------------------------
+    static constexpr uint32_t kMaxHeadBudgets = 256;   // n_layers * n_heads is far below this
+    // Storage is (budget + 1) so that 0 means "never set" while a real budget of 0
+    // ("this head attends densely") stays expressible. Getting this wrong makes unset
+    // heads silently dense the moment any other head is sized, which is a wrong answer
+    // that looks like a working feature.
+    void set_head_top_m(uint32_t layer, uint32_t head, uint32_t top_m) noexcept {
+        if (layer >= n_kv_layers_ || head >= hp_.n_heads) return;
+        const uint32_t slot = layer * hp_.n_heads + head;
+        if (slot >= kMaxHeadBudgets) return;
+        const uint32_t clamped = (top_m > KvFetchIndex::kMaxRecallM) ? KvFetchIndex::kMaxRecallM : top_m;
+        head_top_m_[slot] = clamped + 1u;
+        head_top_m_set_ = true;
+    }
+    // Effective budget for one head: the per-head value when one was set, else the
+    // global one. Callers that care about the difference can test head_top_m_set().
+    uint32_t head_top_m(uint32_t layer, uint32_t head) const noexcept {
+        if (!head_top_m_set_ || layer >= n_kv_layers_ || head >= hp_.n_heads) return sparse_top_m_;
+        const uint32_t slot = layer * hp_.n_heads + head;
+        if (slot >= kMaxHeadBudgets) return sparse_top_m_;
+        const uint32_t v = head_top_m_[slot];
+        return v ? (v - 1u) : sparse_top_m_;
+    }
+    bool head_top_m_set() const noexcept { return head_top_m_set_; }
+    void clear_head_top_m() noexcept { head_top_m_set_ = false; }
+
+    // ------------------------------------------------------------------
     // Attention-mass capture for the DualBandPlanner (v1.7).
     //
     // The planner needs one head's post-softmax distribution per observed query,
@@ -63,7 +105,22 @@ public:
     // Gate P asserts capture is bit-exact for the returned logits.
     // ------------------------------------------------------------------
     void arm_capture(uint32_t layer, uint32_t head) noexcept {
-        cap_layer_ = layer; cap_head_ = head; cap_armed_ = true;
+        cap_layer_ = layer; cap_head_ = head; cap_armed_ = true; cap_all_heads_ = false;
+    }
+    // Same hook, but every head of `layer` is recorded at once (cap_buf_ is
+    // [n_heads][max_seq]). Per-head sizing needs one row per HEAD, and arming one head
+    // at a time would either need n_heads calibration passes or would size every head
+    // from a single head's distribution -- which is the thing being fixed.
+    void arm_capture_layer(uint32_t layer) noexcept {
+        cap_layer_ = layer; cap_head_ = 0; cap_armed_ = true; cap_all_heads_ = true;
+    }
+    // Row of `head` from the last layer capture, oldest-to-newest handled by the caller.
+    uint32_t capture_take_head(uint32_t head, float* out, uint32_t cap) noexcept {
+        if (cap_count_ == 0 || !out || head >= hp_.n_heads) return 0;
+        const size_t base = static_cast<size_t>(head) * cap_cap_;
+        const uint32_t n = (cap_count_ < cap) ? cap_count_ : cap;
+        for (uint32_t i = 0; i < n; ++i) out[i] = cap_buf_[base + i];
+        return n;
     }
     void disarm_capture() noexcept { cap_armed_ = false; }
     bool capture_armed() const noexcept { return cap_armed_; }
@@ -80,6 +137,7 @@ public:
 
     uint32_t            seq_len() const noexcept { return cur_pos_; }
     uint32_t            max_seq_len() const noexcept { return max_seq_len_; }
+    const ModelHParams& hparams() const noexcept { return hp_; }
     moksha_kv_mode_t    mode() const noexcept { return requested_mode_; }
     size_t              footprint_bytes() const noexcept { return kv_bytes_total_; }
     const KvFetchIndex& fetch_index() const noexcept { return fetch_idx_; }
@@ -287,13 +345,17 @@ private:
         return slot_ * (max_seq_len_ / n_slots_);
     }
     uint32_t         sparse_top_m_      = 0;
+    uint32_t         head_top_m_[kMaxHeadBudgets]{};
+    bool             head_top_m_set_    = false;
     // Calibration capture (see arm_capture). Allocated once at init.
     float*           cap_buf_           = nullptr;
     uint32_t         cap_cap_           = 0;
+    uint32_t         cap_row_           = 0;   // cap_buf_ stride: cap_cap_ (single) or per-head row
     uint32_t         cap_count_         = 0;
     bool             cap_armed_         = false;
     uint32_t         cap_layer_         = 0;
     uint32_t         cap_head_          = 0;
+    bool             cap_all_heads_     = false;
     size_t           k_vec_bytes_       = 0;
     size_t           v_vec_bytes_       = 0;
     size_t           total_pos_slots_   = 0;
