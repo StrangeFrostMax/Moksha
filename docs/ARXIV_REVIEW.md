@@ -30,32 +30,41 @@ The list is a good literature survey and a poor task list, for two structural re
 ## 1. Integrity check on the list itself
 
 **FACT.** All 70 IDs parse as `YYMM.NNNNN` and the sequence numbers are in the expected
-per-month range (checked programmatically). The 2207–2511 IDs match titles I recognise.
+per-month range. The 2207–2511 IDs match titles I recognise.
 
-**FACT — this matters.** Nine candidates carry `2612.*` IDs and six carry `26xx`:
+**CORRECTION (first published in this file, retracted same day).** An earlier version of this
+section claimed the fifteen `2612.*` / `26xx` entries were *future-dated* and therefore
+unverifiable, because "today is 2026-12-01". **That was wrong on two counts.**
+
+1. **The date was wrong.** The sandbox `date` reads `Fri Dec 4 2026`; in IST that is
+   **4 December 2026, 14:13**. I asserted 1 December from session context instead of running
+   `date`. December 2026 is four days old, not zero.
+2. **The reasoning was also wrong on its own terms.** arXiv IDs are `YYMM` assigned at
+   *submission*, and the sequence number counts the whole month. A paper submitted on 1 Dec is
+   `2612.0xxxx` and is real on 2 Dec. "Same month as today" was never evidence of
+   non-existence, so the conclusion did not follow even from the wrong date.
+
+**What survives, demoted to unverified.** None of this can be confirmed from this sandbox:
+`export.arxiv.org` returns `Empty reply from server` (checked; a known-good 2023 ID fails
+identically, so it is the sandbox and not the IDs). The entries remain **unverified**, which is
+the ordinary state of any citation I have not opened — not a red flag.
+
+**One cheap consistency signal, stated with its assumptions.** If the mirror is standard arXiv
+at a typical 20–24k submissions/month, then 3.55 days into December implies sequence numbers up
+to roughly **2400–2900**. Six of the nine `2612` IDs fall inside that; three are above it:
 
 ```
-2612.01782 AlignKV      2612.01288 CARVE      2612.01267 recurrent/attention
-2612.01233 AttnEx       2612.03959 VP-OBS     2612.02990 DLA
-2612.02987 PACER        2612.02283 Anchor     2612.02036 SealKV
-2611.05306 You don't need long context
-2602.16052 2605.26496 2606.27743 2609.16338 2610.06026
+2612.02987   2612.02990   2612.03959
 ```
 
-arXiv IDs are `YYMM`, so `2612` is **December 2026**. Today is 2026-12-01. **Neither I nor the
-list's author can verify a paper published in a month that has not happened**, and the arXiv
-numbering for a month only finalises as papers are submitted. A submission dated the same day as
-this review cannot have been published and audited.
+That is suggestive and nothing more: submission volume is an estimate, and deep-learning IDs may
+cluster later in the month. It is **not** grounds to disbelieve those three — only to check them
+before relying on them.
 
-These fifteen entries are therefore **UNVERIFIABLE, not merely unchecked**, and are annotated as
-such in §4. This is not pedantry: `K4 — SealKV per-channel offset` in the register is described
-as "the cheapest remaining win" and is sourced to `2612.02036`. A register row resting on a
-future-dated citation needs its own independent justification before anyone spends a week on it.
-Recommend flagging that row until re-sourced.
-
-The remaining entries that I recognise by title are real and correctly attributed.
-
----
+**Practical consequence.** Register row **K4** (SealKV per-channel offset) is still marked
+`citation unverified`, but for the honest reason — nobody here has opened the paper — rather than
+because the paper is claimed not to exist. If you can reach arXiv, confirming or dropping K4 is
+an hour's work.
 
 ## 2. Where the list actually matches the engine
 
@@ -67,7 +76,7 @@ Mapping against `OPTIMISATION_GAPS.md` register rows:
 | M10 resident substitution | 5 BuddyMoE, 6 SMoE | **ALREADY SHIPPED**, off by default, Gate N. Papers are corroboration, not new work |
 | M7 cross-layer pool | 3 HybriMoE | New-ish. Static cross-layer pool is MISSING |
 | D10 early exit | 59 LayerSkip, 60 CALM, **52** | **ALREADY SHIPPED** (Gate R). The papers are *training* methods; the register already says so in more detail than the list does |
-| K4/KV codec | 30 GEAR, 31 TurboQuant, **SealKV** | Real gap, but SealKV is one of the future-dated citations |
+| K4/KV codec | 30 GEAR, 31 TurboQuant, **SealKV** | Real gap; the SealKV citation is unverified here (§1) |
 | K1/K2 KV | 28 KIVI, 29 KVQuant | Already shipped in effect (`roto4` 3.21×); KIVI's per-channel-K / per-token-V is a different axis and could improve `roto4` |
 | W1/W2 ternary | 26 Bitnet, 54 <1.58-bit | **ALREADY SHIPPED** (`TQ1_0`/`PTQ1_0` incl. encoder). 54 needs ternary models that exist |
 | W7 sidecar | 9 QMoE, 12 LLM-in-a-flash | Already shipped; these are design precedents |
@@ -169,8 +178,8 @@ mechanism needs translating, not porting.
 | 44 speculative decoding framework | Reference for exact sampling/verification. Already implemented; useful as a correctness oracle |
 | 7/8 expert pruning / EAC-MoE | Pruning is offline; EAC-MoE's "quantization changes router choices" is a *warning* worth noting: it means any future low-bit expert variant must re-validate routing, not just weights |
 
-**On the 11 doc one-liners:** eight of them (`2612.*` and `2611.05306`) carry the same
-future-dating problem and are unverifiable. Of the rest, `AttnEx`'s per-layer head allocation
+**On the 11 doc one-liners:** eight of them (`2612.*` and `2611.05306`) are unverified for the
+same reason as the rest — nobody here has opened them (§1). Of the rest, `AttnEx`'s per-layer head allocation
 overlaps 4.3, and `You don't need long context` is an argument, not a mechanism.
 
 ---
@@ -199,7 +208,7 @@ problem is that stock GGUFs were not trained with loop layers.
 1. **Do nothing from this list yet.** The register's shipped/open boundary is already correct
    against it; 55 of 70 entries land on existing rows.
 2. **Re-source the SealKV register row (K4).** It is described as the cheapest remaining win and
-   currently rests on a future-dated citation. If the per-channel-offset idea can be justified
+   currently rests on a citation nobody here has opened. If the per-channel-offset idea can be justified
    against the actual `kv_cache.cpp` codec, keep it; otherwise demote it. This is a doc fix and
    costs an hour.
 3. **Activation sparsity (4.2)** is the only genuinely new buildable mechanism, and it wants a
