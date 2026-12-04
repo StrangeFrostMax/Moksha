@@ -486,6 +486,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     // autotune window is opened.
     band_planner_.init(arena_);
     band_planner_ready_ = true;
+    kv_autotune_scratch_ = arena_.alloc_array<float>(DualBandPlanner::kMaxPositions, kCacheLine);
+    if (!kv_autotune_scratch_) return MOKSHA_ERR_OUT_OF_MEMORY;
     if (!ard_.init(hp_.n_layers + hp_.nextn_predict_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
@@ -3998,9 +4000,8 @@ void MokshaEngine::kv_autotune_collect() noexcept {
     // bit-identical to the same run without one.
     kv_.disarm_capture();
 
-    static thread_local std::vector<float> row;
-    row.resize(band_planner_.kMaxPositions);
-    const uint32_t n = kv_.capture_take(row.data(), band_planner_.kMaxPositions);
+    float* const row = kv_autotune_scratch_;
+    const uint32_t n = kv_.capture_take(row, band_planner_.kMaxPositions);
 
     if (n > 1) {
         // The capture buffer is indexed by distance from the newest position (0 =
@@ -4010,10 +4011,10 @@ void MokshaEngine::kv_autotune_collect() noexcept {
         // and produces a plausible but wrong suggestion.
         for (uint32_t i = 0; i < n / 2u; ++i) {
             const float t = row[i];
-            row[i]             = row[n - 1u - i];
-            row[n - 1u - i]    = t;
+            row[i]        = row[n - 1u - i];
+            row[n - 1u - i] = t;
         }
-        band_planner_.observe(row.data(), n);
+        band_planner_.observe(row, n);
         kv_autotune_.observed++;
     }
 

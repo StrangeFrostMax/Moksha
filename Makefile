@@ -169,6 +169,10 @@ $(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
+# Gate P's P6 replaces global operator new to count heap allocations. No extra link
+# flags are needed; the override lives in the test. (--wrap=malloc was tried first and
+# does not work: GCC rebinds C++ std::malloc and never calls the wrapper.)
+
 check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gate0_tokenizer
 	$(BIN_DIR)/test_gateA_kernels

@@ -341,6 +341,12 @@ private:
         moksha_kv_autotune_state_t state = MOKSHA_KV_AUTOTUNE_OFF;
     } kv_autotune_;
     bool              band_planner_ready_ = false;
+    // Scratch for draining the capture buffer. Arena-allocated at open so the
+    // calibration path performs NO heap allocation after freeze() -- the engine's
+    // core invariant. An earlier version used `static thread_local std::vector`, which
+    // both allocated post-freeze and, being static, would have been shared by every
+    // open context on that thread.
+    float*            kv_autotune_scratch_ = nullptr;
 
 public:
     /// Read-only view of the KV cache for tests (Gate G9 slot isolation/layout).
