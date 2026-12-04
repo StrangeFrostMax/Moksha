@@ -87,7 +87,8 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                                        uint64_t exact_zero_mask, bool is_cold_stream) noexcept {
     if (w_type == GgmlType::IQ4_NL || w_type == GgmlType::IQ4_XS ||
         w_type == GgmlType::Q4_1   || w_type == GgmlType::Q5_0   || w_type == GgmlType::Q5_1   ||
-        w_type == GgmlType::TQ2_0  || w_type == GgmlType::Q2_K   || w_type == GgmlType::Q3_K   ||
+        w_type == GgmlType::TQ1_0  || w_type == GgmlType::TQ2_0  || w_type == GgmlType::Q2_K   ||
+        w_type == GgmlType::Q3_K   ||
         w_type == GgmlType::Q1_0   || w_type == GgmlType::PQ1_0  || w_type == GgmlType::Q2_0   ||
         w_type == GgmlType::PQ2_0  || w_type == GgmlType::PTQ1_0) {
         if (avx2_lut_gemv_rows(w_type, w_rows, x_q8k, x_q80, y_out, n_rows, k, exact_zero_mask)) {
