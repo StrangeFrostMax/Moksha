@@ -215,6 +215,8 @@ MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_
         }
 
         if (w_type == GgmlType::TQ1_0) {
+            static_assert(sizeof(block_tq1_0) == 54, "TQ1_0 block layout changed");
+            static_assert(QK_K == 256, "TQ1_0 grouping assumes 256-value blocks");
             const auto* wb = reinterpret_cast<const block_tq1_0*>(wr);
             static constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
             const uint8x8_t v3  = vdup_n_u8(3);
@@ -230,6 +232,8 @@ MOKSHA_TARGET_DOTPROD void arm_dotprod_gemv_rows(GgmlType w_type, const void* w_
                 const uint8x16_t qs0 = vld1q_u8(wb[b].qs + 0);
                 const uint8x16_t qs1 = vld1q_u8(wb[b].qs + 16);
                 for (int n = 0; n < 5; ++n) {
+                    // The shift operand of vshrn_n_u16 is a compile-time immediate,
+                    // so `n` must not appear inside it; it is always 8 here.
                     const uint8x16_t p = vdupq_n_u8(pow3[n]);
                     const uint8x16_t a = vmulq_u8(qs0, p);
                     const uint8x16_t c = vmulq_u8(qs1, p);

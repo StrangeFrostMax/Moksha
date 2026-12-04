@@ -471,6 +471,8 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
     // keeps x = -128 exact, which a sign_epi8 trick cannot.
     // ========================================================================
     if (w_type == GgmlType::TQ1_0) {
+        static_assert(sizeof(block_tq1_0) == 54, "TQ1_0 block layout changed");
+        static_assert(QK_K == 256, "TQ1_0 grouping assumes 256-value blocks");
         static constexpr uint16_t kPow3[5] = {1, 3, 9, 27, 81};
         const __m256i ones8      = _mm256_set1_epi8(1);
         const uint8_t (*lut)[256] = trit_byte_lut();
