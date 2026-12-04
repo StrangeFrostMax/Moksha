@@ -369,7 +369,14 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         return MOKSHA_ERR_BAD_GGUF;
     }
     if (!parse_model_hparams(gguf_, &hp_)) {
-        std::snprintf(last_err_, sizeof(last_err_), "Unsupported GGUF architecture");
+        // `contract_error` is non-empty when the refusal was structural rather than a
+        // plain unknown-architecture, and names the tensor that is missing. Losing that
+        // detail would turn a one-line diagnosis back into a guessing game.
+        if (hp_.contract_error[0] != '\0') {
+            std::snprintf(last_err_, sizeof(last_err_), "%s", hp_.contract_error);
+        } else {
+            std::snprintf(last_err_, sizeof(last_err_), "Unsupported GGUF architecture");
+        }
         return MOKSHA_ERR_UNSUPPORTED_ARCH;
     }
     kernels_.swiglu_limit = hp_.swiglu_limit;

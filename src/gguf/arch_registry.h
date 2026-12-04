@@ -84,6 +84,11 @@ struct ModelHParams {
 
     ArchFamily family              = ArchFamily::UNKNOWN;
     char       arch[48]            = {0};
+    // Filled in when parse_model_hparams() rejects a file for a STRUCTURAL reason
+    // (a half-populated block, or an architecture this engine does not implement).
+    // Empty on success. The engine copies this into its own last_error so the caller
+    // learns *which* tensor is missing instead of just "unsupported".
+    char       contract_error[192] = {0};
     uint32_t   n_vocab             = 0;
     uint32_t   n_ctx_train         = 4096;
     uint32_t   n_layers            = 0;

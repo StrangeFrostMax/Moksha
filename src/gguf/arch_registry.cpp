@@ -43,6 +43,55 @@ bool layer_tensor_exists(const GgufReader& gguf, uint32_t l, const char* suffix)
     return gguf.find_tensor(name) != nullptr;
 }
 
+// ----------------------------------------------------------------------------
+// Layer tensor contracts: "if you have THIS, you must also have THESE".
+//
+// WHY THIS EXISTS
+//
+// A checkpoint that is missing one tensor of a block used to fail with a clear
+// message, because the binder asks for that tensor by name. The dangerous case is
+// the mirror image: a checkpoint carrying a whole *sub-block* that the selected
+// architecture never executes. Nothing asks for those tensors, so nothing fails --
+// they are simply bound into the arena and ignored, and the model answers with
+// half its layers' sequence mixing removed.
+//
+// Measured case: a `falcon-h1` file (not a registered architecture) fell through to
+// the MIXTRAL default. `layer_is_gdn()` was therefore false on all 24 layers, so the
+// 168 `ssm_*` tensors its hybrid blocks need were never executed, and `ssm_out` was
+// used as the attention output projection. The run was fluent and fast, and produced
+// BYTE-IDENTICAL output with all 168 SSM payloads zeroed. No existing check could
+// see it.
+//
+// The rule below is architecture-independent on purpose. It does not need to know
+// what a model is called: it only needs to notice that a block presents part of an
+// attention layer (or part of a recurrent layer) and ask for the rest of that block.
+// ----------------------------------------------------------------------------
+struct TensorContract {
+    const char*            trigger;    // present  =>  ...
+    const char* const*     required;   // ...all of these must be present too
+    uint32_t               n_required;
+    const char*            why;
+};
+
+static const char* const kAttnRequires[]   = {"attn_norm.weight"};
+static const char* const kSsmRequires[]    = {"ssm_conv1d.weight", "ssm_alpha.weight",
+                                              "ssm_a", "ssm_norm.weight", "ssm_out.weight"};
+
+static const TensorContract kLayerContracts[] = {
+    // Attention without its pre-norm cannot be computed: the residual stream entering
+    // Q/K/V would be un-normalised. No implemented architecture does this.
+    {"attn_q.weight", kAttnRequires, 1,
+     "attention present without attn_norm.weight"},
+    // A recurrent (SSM/GDN) block needs its convolution, decay, state, norm and output
+    // projection together. Any subset means the layer is structurally incomplete.
+    //
+    // NOTE: this does not by itself prove a registered architecture actually *runs* the
+    // SSM path -- that is a property of the selected family. It does guarantee the file
+    // is not silently half-populated.
+    {"ssm_in.weight", kSsmRequires, 5,
+     "recurrent block present but incomplete"},
+};
+
 } // namespace
 
 bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept {
@@ -154,8 +203,29 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         if (str_eq(arch, "dots1")) out_hp->router_func = RouterFunc::SIGMOID;
     } else if (str_eq(arch, "llama") || str_eq(arch, "mistral")) {
         out_hp->family = ArchFamily::LLAMA_DENSE;
-    } else {
+    } else if (str_eq(arch, "mixtral")) {
+        // Named explicitly. It used to be reached only via the fallthrough below, which
+        // meant any unrecognised architecture was silently given Mixtral's layout.
         out_hp->family = ArchFamily::MIXTRAL;
+    } else {
+        // ------------------------------------------------------------------
+        // Unknown architecture: REFUSE.
+        //
+        // This used to default to ArchFamily::MIXTRAL and carry on. That turned an
+        // unreadable checkpoint into a wrong answer rather than an error: `falcon-h1`
+        // (a hybrid Mamba2/attention model) fell through here, was treated as
+        // MIXTRAL, and therefore had `layer_is_gdn() == false` on every layer. Its
+        // 168 `ssm_*` tensors were bound into the arena and never executed, and its
+        // SSM output projection was fed into the attention path as `wo`. The run
+        // looked completely normal -- fluent text at full speed -- and produced
+        // byte-identical output with all 168 SSM tensors' payloads zeroed.
+        //
+        // A refused load is recoverable. A confident wrong answer is not.
+        //
+        // Adding an architecture here means asserting that its block structure is the
+        // one this engine implements. For a hybrid stack that also means the SSM path
+        // has to actually execute -- a name in this chain is not enough on its own.
+        return false;
     }
 
     char key[128];
@@ -517,6 +587,33 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         } else if (out_hp->swa_window > 0 && out_hp->no_rope_stride == 0 && !out_hp->use_mla) {
             ls.attn_kind      = LayerAttnKind::SLIDING_WINDOW;
             ls.sliding_window = out_hp->swa_window;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Structural contract: no block may be half-populated.
+    // See the comment on kLayerContracts for the failure this catches. Checked on
+    // every layer rather than a sample, because a converter that drops a tensor
+    // usually drops it everywhere and a single index proves nothing.
+    // ------------------------------------------------------------------------
+    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+        for (const TensorContract& tc : kLayerContracts) {
+            char trigger[96];
+            std::snprintf(trigger, sizeof(trigger), "blk.%u.%s", l, tc.trigger);
+            if (gguf.find_tensor(trigger) == nullptr) continue;
+            for (uint32_t r = 0; r < tc.n_required; ++r) {
+                char need[96];
+                std::snprintf(need, sizeof(need), "blk.%u.%s", l, tc.required[r]);
+                if (gguf.find_tensor(need) == nullptr) {
+                    // Reported through the same channel the binder uses, so the CLI and
+                    // the C ABI surface it unchanged.
+                    if (out_hp->contract_error[0] == '\0') {
+                        std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
+                                      "layer %u: %s (missing %s)", l, tc.why, need);
+                    }
+                    return false;
+                }
+            }
         }
     }
 
