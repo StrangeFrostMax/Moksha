@@ -158,12 +158,19 @@ struct LoopConfig {
     const char* loop_mid_weight_name  = nullptr; // Optional GGUF 1-D F32 [d_model] scale
 };
 
+// `warn_buf` collects declarations that were TOLERATED rather than required: a
+// GDN layer without its decay projections, a shared expert gate the checkpoint
+// omits. These open successfully and run to completion, which is exactly why they
+// were invisible before -- the only way to see one was to read the binder. Pass
+// nullptr to discard them; MokshaEngine passes a buffer and surfaces it through
+// moksha_open_warnings().
 bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
                             const bool* stream_dense_ffn = nullptr,
-                            const LoopConfig* loop_cfg = nullptr) noexcept;
+                            const LoopConfig* loop_cfg = nullptr,
+                            char* warn_buf = nullptr, size_t warn_cap = 0) noexcept;
 
 } // namespace moksha
 

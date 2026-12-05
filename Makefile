@@ -50,6 +50,7 @@ CORE_SRCS := \
 	src/ard/ard_directory.cpp \
 	src/vm/drafter_capture.cpp \
 	src/vm/bytecode.cpp \
+	src/vm/binding_spec.cpp \
 	src/vm/engine.cpp
 
 SERVER_SRCS := \
@@ -132,7 +133,9 @@ TESTS := \
 	$(BIN_DIR)/test_gateZ_sealkv_block_mean \
 	$(BIN_DIR)/test_gateAA_ram_budget \
 	$(BIN_DIR)/test_gateAB_ring_depth \
-	$(BIN_DIR)/test_gateAC_batch_width_fit
+	$(BIN_DIR)/test_gateAC_batch_width_fit \
+	$(BIN_DIR)/test_gateAD_loader_strictness \
+	$(BIN_DIR)/test_gateAE_bench_honesty
 
 .PHONY: all tools tests check check-asan clean
 
@@ -223,6 +226,8 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAA_ram_budget
 	$(BIN_DIR)/test_gateAB_ring_depth
 	$(BIN_DIR)/test_gateAC_batch_width_fit
+	$(BIN_DIR)/test_gateAD_loader_strictness
+	$(BIN_DIR)/test_gateAE_bench_honesty
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

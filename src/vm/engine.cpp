@@ -1,4 +1,5 @@
 #include "src/vm/engine.h"
+#include "src/vm/binding_spec.h"
 #include "src/core/route_digest.h"
 #include "src/pal/pal.h"
 
@@ -562,9 +563,51 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     loop_cfg.loop_renorm           = cfg_.loop_renorm;
     loop_cfg.loop_last_weight_name = cfg_.loop_last_weight;
     loop_cfg.loop_mid_weight_name  = cfg_.loop_mid_weight;
+
+    // ------------------------------------------------------------------------
+    // Declared-requirement validation, BEFORE a single byte is bound or spent.
+    //
+    // This runs ahead of compile_model_bytecode on purpose. The binder can only
+    // report the tensors whose absence someone thought to check, and that set was
+    // incomplete in exactly the places where absence is expensive: a shared-expert
+    // triple and a dense FFN gate could both be missing from a file whose
+    // architecture block declares them, and the model would open, prefill and decode
+    // with the corresponding term silently dropped from the forward pass (reproduced
+    // in docs/N1_N3_REPRODUCTION.md, R1 and R2).
+    //
+    // The declaration is derived from the hyper-parameters, so a file cannot talk its
+    // way out of a requirement: `expert_shared_count = 1` in the header is what
+    // creates the obligation, and the obligation is checked against the tensor index.
+    // Nothing here reads tensor bytes, so a bad file is rejected in milliseconds
+    // instead of after the arena has been populated.
+    //
+    // The requirements are enumerated rather than materialised: the full declaration
+    // is about 1 MiB, and building it here would have put that on open()'s stack,
+    // which blows the 1 MiB default Windows thread stack. check_required_tensors()
+    // walks the same enumeration and keeps one failure.
+    // ------------------------------------------------------------------------
+    {
+        RequiredFailure bad{};
+        const uint32_t n_bad = check_required_tensors(gguf_, hp_, dplan.active, &bad);
+        if (n_bad > 0) {
+            // Name the tensor, the role, and the consequence. "Missing
+            // blk.0.ffn_up_shexp.weight" alone does not tell a user why the engine
+            // refuses a file other runtimes load.
+            std::snprintf(last_err_, sizeof(last_err_),
+                          "%s is required (%s) and %s; %u required tensor(s) failed "
+                          "validation",
+                          bad.name, role_name(bad.role),
+                          bad.present ? "its shape does not match the declared geometry"
+                                      : "it is missing from the file",
+                          n_bad);
+            return MOKSHA_ERR_BAD_GGUF;
+        }
+    }
+
     if (!compile_model_bytecode(gguf_, hp_, kernels_, cfg_.ard_mode,
                                 arena_, &bindings_, last_err_, sizeof(last_err_),
-                                dplan.active ? stream_dense_mask : nullptr, &loop_cfg)) {
+                                dplan.active ? stream_dense_mask : nullptr, &loop_cfg,
+                                open_warn_, sizeof(open_warn_))) {
         return MOKSHA_ERR_BAD_GGUF;
     }
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
@@ -3094,8 +3137,16 @@ void MokshaEngine::ensure_lm_shortlist_ready() noexcept {
 
     auto fn = [](uint32_t g, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<LmClusterCtx*>(raw);
-        float acc[8192];
-        float tmp[8192];
+        // thread_local, not automatic: these two arrays are 64 KiB together, and this
+        // lambda runs on a pool worker whose stack size this code does not set
+        // (pthread_create with default attributes). 64 KiB is 6% of a 1 MiB stack and
+        // 0.8% of the 8 MiB Linux default, so it survives here and would be the first
+        // thing to fail wherever the default is smaller. Per-thread storage keeps the
+        // hot path allocation-free -- which an automatic array also was -- while
+        // taking the bytes out of the frame. One thread cannot be inside this lambda
+        // twice at once, so per-thread is sufficient and re-entrancy is not a concern.
+        static thread_local float acc[8192];
+        static thread_local float tmp[8192];
         if (c->d_model > 8192) return;
         std::memset(acc, 0, c->d_model * sizeof(float));
         const uint32_t v0 = g * kLmClusterSize;
@@ -5049,6 +5100,12 @@ const char* moksha_last_error(const moksha_context_t* ctx) {
         return s ? s : "";
     }
     return g_tls_last_open_err;
+}
+
+const char* moksha_open_warnings(const moksha_context_t* ctx) {
+    if (!ctx) return "";
+    const char* s = ctx->impl.open_warnings();
+    return s ? s : "";
 }
 
 #define MOKSHA_STR_IMPL(x) #x

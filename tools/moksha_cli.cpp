@@ -458,6 +458,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Declared-but-absent tensors the loader tolerated. These run to completion on a
+    // documented fallback, so they are warnings and not errors -- but they used to be
+    // completely invisible, which meant a checkpoint missing its GDN decay
+    // projections produced exactly the same output as a healthy one. Stderr, so a
+    // pipeline reading stdout is unaffected.
+    {
+        const char* w = moksha_open_warnings(ctx);
+        if (w && w[0]) {
+            std::fprintf(stderr, "[moksha] The model opened with %s",
+                         "tolerated substitutions; outputs will differ from the "
+                         "fully-specified architecture:\n");
+            std::fprintf(stderr, "%s", w);
+        }
+    }
+
     const uint32_t max_seq = moksha_max_context(ctx);
     const size_t   plen    = std::strlen(prompt);
     const uint32_t tok_cap = (plen + 16u > max_seq) ? static_cast<uint32_t>(plen + 16u) : max_seq;

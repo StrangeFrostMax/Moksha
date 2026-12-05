@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -46,6 +48,62 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) noe
     }
     return mx;
 }
+
+// ----------------------------------------------------------------------------
+// Repetition statistics (N3).
+//
+// A single timing pass on a shared machine is not a measurement, it is a sample of
+// one. Ten identical runs of this tool, unchanged, produced decode rates from 8605
+// to 12180 tok/s -- a 1.42x spread -- and the tool reported whichever one it
+// happened to run. Two separate readings of that noise were made during the
+// adversarial analysis: three --slot-frac sweeps that were identical runs described
+// as an experiment, and a loose --threads loop whose 5.7x swings were scheduler
+// noise rather than scaling.
+//
+// So: report the median, and report the interquartile range beside it. The median
+// because it is what a rerun tends to reproduce; the IQR because it is the honest
+// width of "tends to", and a difference smaller than the IQR is not a difference.
+// The first pass is discarded as warm-up: it pays for page faults and for the
+// allocator and the disk touching every weight for the first time, which none of
+// the later passes pay.
+// ----------------------------------------------------------------------------
+constexpr uint32_t kDefaultRepeat = 5;
+
+struct Sample {
+    std::vector<double> v;
+    void add(double x) {
+        if (!(x > 0.0) || !std::isfinite(x)) return;   // a broken pass is not a slow pass
+        v.push_back(x);
+    }
+    bool empty() const { return v.empty(); }
+    double median() {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    }
+    // Linear-interpolated percentile over the SORTED copy. Only ever called after
+    // median(), which sorts; the array is small enough that re-sorting would also be
+    // fine, but keeping one sort keeps median and quartiles consistent by construction.
+    double pct(double q) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        const double x = q * static_cast<double>(v.size() - 1);
+        const size_t i = static_cast<size_t>(x);
+        const double f = x - static_cast<double>(i);
+        if (i + 1 >= v.size()) return v.back();
+        return v[i] * (1.0 - f) + v[i + 1] * f;
+    }
+    double lo() { return pct(0.0); }
+    double hi() { return pct(1.0); }
+    double p25() { return pct(0.25); }
+    double p75() { return pct(0.75); }
+};
+
+// One measured regime: every per-pass quantity a caller could average wrongly.
+struct RegimeSamples {
+    Sample pp_tok_s, tg_tok_s, miss_pct, cold_mb;
+};
 
 uint32_t probe_max_ctx_under_budget(const char* path, float slot_frac, moksha_kv_mode_t kvm,
                                     uint64_t budget_bytes) noexcept {
@@ -570,6 +628,33 @@ int run_eval_matrix() {
 
 } // namespace
 
+void print_usage(const char* argv0) {
+    std::printf(
+        "usage: %s [options]\n"
+        "  --model <path>         measure a GGUF (default: a synthesized MoE fixture)\n"
+        "  --synthetic            ignore --model and measure the synthetic fixture\n"
+        "  --emit-synthetic <p>   write the synthetic MoE fixture and exit\n"
+        "  --eval-matrix          run the kernel/quantization matrix and exit\n"
+        "  --pp <n>               prefill length in tokens (default 32)\n"
+        "  --tg <n>               decode length in tokens (default 32)\n"
+        "  --ctx <n>              override context length\n"
+        "  --loop <n>             depth recurrence count (default 1)\n"
+        "  --loop-layers <n>      loop only the first N layers\n"
+        "  --loop-renorm          re-apply output_norm between loop passes\n"
+        "  --repeat <n>           timed repetitions; 1 is discarded as warm-up\n"
+        "                         (default %u). Reports median and IQR, not one pass.\n"
+        "  --regime <resident|paged|both>  which I/O regimes to measure (default both)\n"
+        "  --threads <n>          compute threads (default: engine auto-detect)\n"
+        "  --slot-frac <f>        P-arena expert slot fraction (default: 1.0/0.35)\n"
+        "  --ram-mb <n>           RAM budget in MiB (default: auto-detect)\n"
+        "  --help                 this message\n"
+        "\n"
+        "Every option here is honoured. An unrecognized option is an error, not a\n"
+        "no-op: a benchmark that silently ignores an argument measures the wrong thing.\n"
+        "  --slot-frac/--regime: for RESIDENT the default is 1.0, for PAGED_ASYNC 0.35.\n",
+        argv0, kDefaultRepeat);
+}
+
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
     const char* emit_path  = nullptr;
@@ -581,29 +666,86 @@ int main(int argc, char** argv) {
     uint32_t loop_count    = 0;     // 0 = engine default (1)
     uint32_t loop_layers   = 0;
     bool     loop_renorm   = false;
+    uint32_t repeat        = kDefaultRepeat;
+    uint32_t threads       = 0;     // 0 = engine auto-detect
+    uint64_t ram_mb        = 0;     // 0 = auto-detect
+    float    slot_frac     = -1.0f; // <0 = per-regime default
+    int      regime_sel    = 0;     // 0 both, 1 resident only, 2 paged only
 
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--model") && i + 1 < argc) {
-            model_path = argv[++i];
-        } else if (!std::strcmp(argv[i], "--emit-synthetic") && i + 1 < argc) {
-            emit_path = argv[++i];
-        } else if (!std::strcmp(argv[i], "--synthetic")) {
+        const char* a = argv[i];
+        // Options that take a value are matched as a pair so a missing value is
+        // reported as such rather than silently consuming the next flag.
+        auto value = [&](const char* name) -> const char* {
+            if (std::strcmp(a, name) != 0) return nullptr;
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "moksha-bench: %s requires a value\n", name);
+                print_usage(argv[0]);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (!std::strcmp(a, "--help") || !std::strcmp(a, "-h")) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (const char* v = value("--model")) {
+            model_path = v;
+        } else if (const char* v = value("--emit-synthetic")) {
+            emit_path = v;
+        } else if (!std::strcmp(a, "--synthetic")) {
             use_synthetic = true;
-        } else if (!std::strcmp(argv[i], "--eval-matrix")) {
+        } else if (!std::strcmp(a, "--eval-matrix")) {
             eval_matrix = true;
-        } else if (!std::strcmp(argv[i], "--pp") && i + 1 < argc) {
-            prompt_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (!std::strcmp(argv[i], "--tg") && i + 1 < argc) {
-            gen_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) {
-            ctx_override = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (!std::strcmp(argv[i], "--loop") && i + 1 < argc) {
-            loop_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (!std::strcmp(argv[i], "--loop-layers") && i + 1 < argc) {
-            loop_layers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (!std::strcmp(argv[i], "--loop-renorm")) {
+        } else if (const char* v = value("--pp")) {
+            prompt_len = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (const char* v = value("--tg")) {
+            gen_len = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (const char* v = value("--ctx")) {
+            ctx_override = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (const char* v = value("--loop")) {
+            loop_count = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (const char* v = value("--loop-layers")) {
+            loop_layers = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (!std::strcmp(a, "--loop-renorm")) {
             loop_renorm = true;
+        } else if (const char* v = value("--repeat")) {
+            repeat = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            if (repeat == 0) {
+                std::fprintf(stderr, "moksha-bench: --repeat must be >= 1\n");
+                return 2;
+            }
+        } else if (const char* v = value("--threads")) {
+            threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (const char* v = value("--ram-mb")) {
+            ram_mb = std::strtoull(v, nullptr, 10);
+        } else if (const char* v = value("--slot-frac")) {
+            slot_frac = static_cast<float>(std::strtod(v, nullptr));
+            if (!(slot_frac > 0.0f && slot_frac <= 1.0f)) {
+                std::fprintf(stderr, "moksha-bench: --slot-frac must be in (0, 1]\n");
+                return 2;
+            }
+        } else if (const char* v = value("--regime")) {
+            if      (!std::strcmp(v, "resident")) regime_sel = 1;
+            else if (!std::strcmp(v, "paged"))    regime_sel = 2;
+            else if (!std::strcmp(v, "both"))     regime_sel = 0;
+            else {
+                std::fprintf(stderr, "moksha-bench: --regime must be resident, paged or both\n");
+                return 2;
+            }
+        } else {
+            // The whole point of N3. Until this branch existed, `--threads`,
+            // `--regime`, `--slot-frac` and `--ram-mb` were accepted and discarded,
+            // and three sweeps of --slot-frac in one analysis session produced three
+            // identical runs that were read as "budget does not affect residency".
+            // A dead argument is not a harmless argument: it manufactures evidence.
+            std::fprintf(stderr, "moksha-bench: unrecognized option '%s'\n", a);
+            print_usage(argv[0]);
+            return 2;
         }
+    }
+    if (prompt_len == 0 || gen_len == 0) {
+        std::fprintf(stderr, "moksha-bench: --pp and --tg must be >= 1\n");
+        return 2;
     }
 
     if (eval_matrix) {
@@ -675,52 +817,121 @@ int main(int argc, char** argv) {
         use_synthetic = true;
     }
 
-    for (moksha_io_regime_t reg : {MOKSHA_IO_RESIDENT, MOKSHA_IO_PAGED_ASYNC}) {
-        moksha_config_t cfg;
-        moksha_default_config(&cfg);
-        cfg.io_regime            = reg;
-        cfg.expert_slot_fraction = (reg == MOKSHA_IO_PAGED_ASYNC) ? 0.35f : 1.0f;
-        cfg.kv_mode              = MOKSHA_KV_TURBO4;
-        if (ctx_override) cfg.max_seq_len = ctx_override;
-        if (loop_count)   cfg.loop_count  = loop_count;
-        if (loop_layers)  cfg.loop_mid_layers = loop_layers;
-        if (loop_renorm)  cfg.loop_renorm = true;
+    const moksha_io_regime_t regimes[2] = {MOKSHA_IO_RESIDENT, MOKSHA_IO_PAGED_ASYNC};
+    for (moksha_io_regime_t reg : regimes) {
+        if (regime_sel == 1 && reg != MOKSHA_IO_RESIDENT) continue;
+        if (regime_sel == 2 && reg != MOKSHA_IO_PAGED_ASYNC) continue;
 
-        moksha_context_t* ctx = nullptr;
-        if (moksha_open(model_path, &cfg, &ctx) != MOKSHA_OK) {
-            std::fprintf(stderr, "moksha_open failed on %s\n", model_path);
-            if (use_synthetic) (void)std::remove(synth_file);
-            return 1;
+        RegimeSamples acc;
+        uint32_t n_effective = 0;
+        moksha_config_t eff_cfg{};
+        uint32_t eff_ctx = 0;
+        uint32_t eff_layers = 0;
+
+        // rep 0 is warm-up and is discarded. With --repeat 1 there is nothing to
+        // discard, so rep 0 is measured and the report says n=1 and refuses to quote
+        // an IQR -- printing an interval from one point would be the same mistake in
+        // a new costume.
+        const bool have_warmup = repeat > 1;
+        for (uint32_t rep = 0; rep < repeat; ++rep) {
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime            = reg;
+            cfg.expert_slot_fraction = (slot_frac > 0.0f)
+                                           ? slot_frac
+                                           : ((reg == MOKSHA_IO_PAGED_ASYNC) ? 0.35f : 1.0f);
+            if (threads > 0)   cfg.n_compute_threads = threads;
+            if (ram_mb > 0)    cfg.ram_budget_bytes = ram_mb * (1ULL << 20);
+            cfg.kv_mode              = MOKSHA_KV_TURBO4;
+            if (ctx_override) cfg.max_seq_len = ctx_override;
+            if (loop_count)   cfg.loop_count  = loop_count;
+            if (loop_layers)  cfg.loop_mid_layers = loop_layers;
+            if (loop_renorm)  cfg.loop_renorm = true;
+
+            moksha_context_t* ctx = nullptr;
+            const moksha_status_t st = moksha_open(model_path, &cfg, &ctx);
+            if (st != MOKSHA_OK) {
+                // Say WHY. The old message was "moksha_open failed on <path>", which
+                // discarded the one piece of information the engine had gone to the
+                // trouble of producing.
+                std::fprintf(stderr, "moksha-bench: open failed on %s: %s (%s)\n",
+                             model_path, moksha_status_string(st),
+                             moksha_last_error(nullptr));
+                if (use_synthetic) (void)std::remove(synth_file);
+                return 1;
+            }
+            if (rep == 0) {
+                eff_cfg    = cfg;
+                eff_ctx    = moksha_max_context(ctx);
+                eff_layers = moksha_effective_layers(ctx);
+            }
+
+            std::vector<int32_t> ptoks(prompt_len, 12);
+            ptoks[0] = moksha_bos_token(ctx);
+            std::vector<float> logits(moksha_vocab_size(ctx));
+            (void)moksha_prefill(ctx, ptoks.data(), prompt_len, logits.data());
+
+            int32_t tok = 17;
+            for (uint32_t i = 0; i < gen_len; ++i) {
+                (void)moksha_decode_step(ctx, tok, logits.data());
+                tok = (tok + 3) % static_cast<int32_t>(moksha_vocab_size(ctx));
+            }
+
+            moksha_stats_t stats{};
+            moksha_get_stats(ctx, &stats);
+            moksha_close(ctx);
+
+            if (rep == 0 && have_warmup) continue;   // discarded, deliberately
+
+            ++n_effective;
+            acc.pp_tok_s.add(1000.0 * static_cast<double>(stats.prefill_tokens) /
+                             (stats.prefill_ms + 1e-9));
+            acc.tg_tok_s.add(1000.0 * static_cast<double>(stats.decode_tokens) /
+                             (stats.decode_ms + 1e-9));
+            const unsigned long long routed = stats.physical_slot_hits + stats.physical_slot_misses;
+            acc.miss_pct.add(routed ? (100.0 * static_cast<double>(stats.physical_slot_misses) /
+                                       static_cast<double>(routed)) : 0.0);
+            acc.cold_mb.add(static_cast<double>(stats.cold_bytes_read) / (1024.0 * 1024.0));
         }
 
-        std::vector<int32_t> ptoks(prompt_len, 12);
-        ptoks[0] = moksha_bos_token(ctx);
-        std::vector<float> logits(moksha_vocab_size(ctx));
-        (void)moksha_prefill(ctx, ptoks.data(), prompt_len, logits.data());
+        const char* label = (reg == MOKSHA_IO_RESIDENT) ? "RESIDENT   " : "PAGED_ASYNC";
+        std::printf("  [%s] ctx=%u | loop x%u (%u passes/token, %u looped layers) | "
+                    "pp%u / tg%u | n=%u (+1 warm-up)\n",
+                    label, eff_ctx, loop_count ? loop_count : 1u, eff_layers, loop_layers,
+                    prompt_len, gen_len, n_effective);
+        std::printf("      slot-frac=%.2f threads=%u ram=%s\n",
+                    eff_cfg.expert_slot_fraction,
+                    eff_cfg.n_compute_threads,
+                    ram_mb ? "explicit" : "auto");
 
-        int32_t tok = 17;
-        for (uint32_t i = 0; i < gen_len; ++i) {
-            (void)moksha_decode_step(ctx, tok, logits.data());
-            tok = (tok + 3) % static_cast<int32_t>(moksha_vocab_size(ctx));
+        if (n_effective <= 1) {
+            // One sample. Report it and say so. Quoting an IQR here would be
+            // pretending to an uncertainty we did not measure.
+            std::printf("      prefill %8.1f tok/s | decode %8.1f tok/s | misses %5.1f%% | cold %7.2f MB\n",
+                        acc.pp_tok_s.median(), acc.tg_tok_s.median(),
+                        acc.miss_pct.median(), acc.cold_mb.median());
+            std::printf("      NOTE: single sample (--repeat %u). No dispersion is "
+                        "reported, so no difference measured this way is\n"
+                        "            distinguishable from run-to-run variation. Use "
+                        "--repeat 5 or more to compare two configurations.\n", repeat);
+        } else {
+            std::printf("      prefill  median %8.1f tok/s  [p25 %.1f, p75 %.1f]  min %.1f max %.1f\n",
+                        acc.pp_tok_s.median(), acc.pp_tok_s.p25(), acc.pp_tok_s.p75(),
+                        acc.pp_tok_s.lo(), acc.pp_tok_s.hi());
+            std::printf("      decode   median %8.1f tok/s  [p25 %.1f, p75 %.1f]  min %.1f max %.1f\n",
+                        acc.tg_tok_s.median(), acc.tg_tok_s.p25(), acc.tg_tok_s.p75(),
+                        acc.tg_tok_s.lo(), acc.tg_tok_s.hi());
+            std::printf("      misses   median %5.1f%%       cold read median %.2f MB\n",
+                        acc.miss_pct.median(), acc.cold_mb.median());
+            const double med = acc.tg_tok_s.median();
+            const double iqr = acc.tg_tok_s.p75() - acc.tg_tok_s.p25();
+            if (med > 0.0) {
+                std::printf("      decode IQR is %.1f%% of the median -- a difference "
+                            "smaller than this is not a difference.\n",
+                            100.0 * iqr / med);
+            }
         }
-
-        moksha_stats_t st{};
-        moksha_get_stats(ctx, &st);
-        std::printf("  [%s] ctx=%u | loop x%u (%u passes/token, %u looped layers) | pp%u: %.1f tok/s | "
-                    "tg%u: %.1f tok/s | P hits=%llu misses=%llu | ColdRead=%.1f KB\n",
-                    reg == MOKSHA_IO_RESIDENT ? "RESIDENT   " : "PAGED_ASYNC",
-                    moksha_max_context(ctx), loop_count ? loop_count : 1u,
-                    moksha_effective_layers(ctx), loop_layers,
-                    prompt_len, 1000.0 * double(st.prefill_tokens) / (st.prefill_ms + 1e-9),
-                    gen_len,    1000.0 * double(st.decode_tokens)  / (st.decode_ms  + 1e-9),
-                    static_cast<unsigned long long>(st.physical_slot_hits),
-                    static_cast<unsigned long long>(st.physical_slot_misses),
-                    double(st.cold_bytes_read) / 1024.0);
-        const double dt = double(st.decode_tokens ? st.decode_tokens : 1);
-        std::printf("      -> stall %.1f ms/tok | compute %.1f ms/tok | decode total %.1f ms\n",
-                    double(st.io_stall_ms) / dt,
-                    (st.decode_ms - st.io_stall_ms) / dt, st.decode_ms);
-        moksha_close(ctx);
+        (void)eff_layers;
     }
 
     if (use_synthetic) (void)std::remove(synth_file);
