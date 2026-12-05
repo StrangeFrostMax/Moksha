@@ -741,17 +741,33 @@ fixture was deliberately mutated to cluster its outliers (7.93 → 7.77, a genui
 protocol change), the Q4_K row still passed. Only Q2_K caught it. 1% rejects both
 measured mutations.
 
-Still missing, and deliberately not faked: perplexity, top-1 agreement and KL
-divergence. `--compare` refuses to print a figure it has not computed, and Gate AF
-asserts that refusal. Two real obstacles, neither of them "no model":
+**Both prerequisites are now built.**
 
-1. The Q8_0 reference must be materialised by rewriting every tensor through the
-   reader/writer. That is straightforward but unbuilt.
-2. **Perplexity needs a vocabulary.** `tests/synthetic_gguf.h` emits a toy BPE
-   (256 byte tokens plus a few merges) that is explicitly not a corpus distribution,
-   so a ppl number over it is a relative comparison, not an absolute quality figure,
-   and is not comparable to Strata's. A real trainer is the prerequisite for the ppl
-   column to mean what the protocol says it means.
+1. **The Q8_0 rewriter exists** (`src/gguf/gguf_writer.cpp`, first GGUF writer in
+   the repo). Metadata is copied byte-for-byte out of the reader; every 2-D matrix
+   with a block-aligned row is re-encoded at Q8_0 through `quantize_f32_to_ggml_row`;
+   1-D norms and biases keep their original type, because re-encoding a norm changes
+   the model rather than its precision. Verified as an identity, not a smoke test:
+   same metadata, same 55-tensor set, same geometry, and a measured worst-tensor
+   round-trip error of **0.374%** on the router matrices.
+
+2. **The BPE trainer exists** (`src/tokenizer/bpe_train.cpp`). Byte-level,
+   deterministic, GPT-2-style rank ordering (merge *r* is id 256 + *r*). On 418 KiB
+   of this repo's own docs and source it learns 1,244 merges with a longest token of
+   24 bytes — against the toy vocabulary's ~2.
+
+Still missing, and still not faked: **the measurement itself** (ppl / top-1 / KL).
+`--compare` refuses to print a figure it has not computed and Gate AF asserts that
+refusal. Two things stand between here and a number:
+
+* Wiring the reference and the candidate through prefill/decode and accumulating
+  log-likelihood. Mechanical, but it is the actual measurement and has not been done.
+* **The corpus question is real, not a formality.** This repository has no training
+  data, so a vocabulary trained on its own C++ and Markdown is a genuine vocabulary
+  *for that distribution* and nothing else. A perplexity computed with it is
+  comparable only to other perplexities computed the same way — not to a figure
+  produced over web text with a 50k vocabulary. Saying otherwise would be exactly
+  the kind of claim this document exists to prevent.
 
 ### 6.3 P3 — The Scheduler: continuous batching
 

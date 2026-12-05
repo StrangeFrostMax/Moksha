@@ -28,11 +28,19 @@
 // stat that passed while every invocation produced nothing).
 // ============================================================================
 
+#include "src/gguf/gguf_reader.h"
+#include "src/gguf/gguf_writer.h"
+#include "src/kernels/dispatch.h"
+#include "src/tokenizer/bpe_train.h"
+#include "tests/synthetic_gguf.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <cmath>
+#include <vector>
+#include <algorithm>
 
 #if defined(_WIN32)
 #  define MOKSHA_POPEN _popen
@@ -270,6 +278,211 @@ int main(int argc, char** argv) {
         check(none.ran && none.rc == 2, "AF7 no arguments -> usage, exit 2");
         const Run bogus = run(shell_quote(tool) + " --not-a-flag");
         check(bogus.ran && bogus.rc == 2, "AF7 an unknown flag -> usage, exit 2");
+    }
+
+    // ---------------------------------------------------------------- AF8
+    // THE Q8_0 REWRITER. Item 1 of the two things blocking the ppl column.
+    //
+    // A reference model is only a reference if it differs from the candidate in
+    // PRECISION and nothing else. So this is checked as an identity, not a smoke
+    // test: same metadata, same tensor set, same geometry, same types except where
+    // re-quantisation was intended.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_ref_src.gguf");
+        const std::string dst = moksha::test::temp_file_path("gateAF_ref_dst.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        check(moksha::test::write_synthetic_model_gguf(src.c_str(), spec),
+              "AF8 candidate fixture written");
+
+        moksha::GgufReader a;
+        check(a.open(src.c_str(), true, false), "AF8 candidate opens");
+
+        uint64_t n_tensors = 0, n_bytes = 0;
+        std::string err;
+        const bool wrote = moksha::write_q8_reference(src.c_str(), dst.c_str(),
+                                                     &n_tensors, &n_bytes, &err);
+        check(wrote, "AF8 a Q8_0 reference is produced from the candidate alone");
+        if (!wrote) {
+            std::printf("  reason: %s\n", err.c_str());
+        } else {
+            moksha::GgufReader b;
+            check(b.open(dst.c_str(), true, false), "AF8 the reference reopens");
+            check(b.n_tensors() == a.n_tensors(), "AF8 the reference has every tensor");
+
+            // Metadata must be identical: same keys, same types, same array counts.
+            // A reference whose vocabulary or hyper-parameters drifted is not a
+            // reference, and a byte-diff of the header is the cheapest way to know.
+            bool kv_same = (a.n_kv() == b.n_kv());
+            for (uint32_t i = 0; kv_same && i < a.n_kv(); ++i) {
+                const moksha::GgufKvEntry& ea = a.kv_at(i);
+                const moksha::GgufKvEntry& eb = b.kv_at(i);
+                kv_same = (ea.key.len == eb.key.len) && (ea.type == eb.type) &&
+                          (ea.arr_count == eb.arr_count) &&
+                          std::memcmp(ea.key.ptr, eb.key.ptr, static_cast<size_t>(ea.key.len)) == 0;
+            }
+            check(kv_same, "AF8 metadata is identical (keys, types, array counts)");
+
+            // 1-D tensors keep their type. A norm re-encoded at Q8_0 would be a
+            // different model, not a less precise one.
+            bool norms_untouched = true, matrices_q8 = true, geometry_intact = true;
+            uint32_t retyped = 0;
+            for (uint32_t i = 0; i < a.n_tensors(); ++i) {
+                const moksha::GgufTensorInfo& ta = a.tensors()[i];
+                const moksha::GgufTensorInfo* tb = b.find_tensor(ta.name);
+                if (!tb) { geometry_intact = false; continue; }
+                for (uint32_t d = 0; d < ta.n_dims; ++d) {
+                    if (tb->ne[d] != ta.ne[d]) geometry_intact = false;
+                }
+                if (ta.n_dims == 1 && tb->type != ta.type) norms_untouched = false;
+                if (ta.n_dims == 2 && (ta.ne[0] % 32) == 0) {
+                    if (tb->type != moksha::GgmlType::Q8_0) matrices_q8 = false;
+                    if (tb->type != ta.type) ++retyped;
+                }
+            }
+            check(geometry_intact, "AF8 every tensor keeps its name and geometry");
+            check(norms_untouched,  "AF8 1-D tensors (norms, biases) keep their original type");
+            check(matrices_q8,      "AF8 2-D matrices with a block-aligned row are Q8_0");
+            check(retyped > 0,      "AF8 at least one tensor was actually re-encoded (not a copy)");
+
+            // The re-encode must be CLOSE, not merely present. 1% is generous:
+            // Q8_0 measures ~0.37% on these fixtures, and a rewriter that mangled
+            // the payload would be orders of magnitude worse.
+            double worst = 0.0;
+            for (uint32_t i = 0; i < a.n_tensors(); ++i) {
+                const moksha::GgufTensorInfo& ta = a.tensors()[i];
+                const moksha::GgufTensorInfo* tb = b.find_tensor(ta.name);
+                if (!tb || tb->type == ta.type || ta.n_dims != 2) continue;
+
+                std::vector<uint8_t> ra(static_cast<size_t>(ta.byte_size));
+                std::vector<uint8_t> rb(static_cast<size_t>(tb->byte_size));
+                if (!a.read_tensor_bytes(&ta, ra.data()) || !b.read_tensor_bytes(tb, rb.data())) continue;
+
+                const size_t k = static_cast<size_t>(ta.ne[0]);
+                std::vector<float> fa(k), fb(k);
+                double se = 0.0, ss = 0.0;
+                for (size_t r = 0; r < ta.ne[1]; ++r) {
+                    moksha::get_scalar_kernels().dequant_row(
+                        ta.type, ra.data() + r * moksha::ggml_row_bytes(ta.type, k), fa.data(), k);
+                    moksha::get_scalar_kernels().dequant_row(
+                        tb->type, rb.data() + r * moksha::ggml_row_bytes(tb->type, k), fb.data(), k);
+                    for (size_t j = 0; j < k; ++j) {
+                        const double d = (double)fa[j] - (double)fb[j];
+                        se += d * d; ss += (double)fa[j] * (double)fa[j];
+                    }
+                }
+                if (ss > 0) {
+                    const double pct = 100.0 * std::sqrt(se / ss);
+                    if (pct > worst) worst = pct;
+                }
+            }
+            char l[176];
+            std::snprintf(l, sizeof(l),
+                          "AF8 re-quantisation is faithful: worst tensor rel RMSE %.3f%% (< 1%%)", worst);
+            check(worst > 0.0 && worst < 1.0, l);
+        }
+        std::remove(src.c_str());
+        std::remove(dst.c_str());
+    }
+
+    // ---------------------------------------------------------------- AF9
+    // A rewriter that cannot write must say so and produce no file. The dangerous
+    // alternative is a half-written reference that still parses.
+    {
+        uint64_t n_tensors = 0, n_bytes = 0;
+        std::string err;
+        const bool ok = moksha::write_q8_reference("/nonexistent/nope.gguf",
+                                                   "/tmp/gateAF_never.gguf",
+                                                   &n_tensors, &n_bytes, &err);
+        check(!ok, "AF9 a missing candidate is refused");
+        check(!err.empty(), "AF9 the refusal explains itself");
+        check(!file_exists("/tmp/gateAF_never.gguf"), "AF9 no partial reference is left behind");
+    }
+
+    // --------------------------------------------------------------- AF10
+    // THE BPE TRAINER. Item 2 of the two things blocking the ppl column.
+    //
+    // A vocabulary has to be more than "the right length". The checks below are
+    // the properties the tokenizer actually relies on at encode time, plus the one
+    // property that makes a perplexity number comparable with the previous one --
+    // determinism.
+    {
+        // A corpus with repeated structure, so the trainer has something real to
+        // learn. Written here rather than read from the repo so the gate does not
+        // depend on file layout or on the docs not changing.
+        std::string corpus;
+        for (int i = 0; i < 400; ++i) {
+            corpus += "the quick brown fox jumps over the lazy dog ";
+            corpus += "quantisation of attention weights matters ";
+            corpus += "moksha engine residency policy and expert routing\n";
+        }
+
+        moksha::bpetrain::BpeModel model;
+        std::string err;
+        const bool trained = moksha::bpetrain::train({corpus}, 600, &model, &err);
+        check(trained, "AF10 a vocabulary is learned from a corpus");
+        if (!trained) {
+            std::printf("  reason: %s\n", err.c_str());
+        } else {
+            check(model.n_bytes == 256, "AF10 the first 256 ids are byte tokens");
+            check(model.tokens.size() > 300, "AF10 the vocabulary grew past the byte range");
+
+            // Rank order is structural: merge r produces id 256 + r. The encoder
+            // assumes it, and a vocabulary that violated it would still encode,
+            // just wrongly.
+            bool dense = true;
+            for (size_t r = 0; r < model.merges.size(); ++r) {
+                if (model.merges[r].merged != static_cast<int32_t>(256 + r)) { dense = false; break; }
+            }
+            check(dense, "AF10 merge rank r yields token id 256 + r");
+
+            // A merge must actually be the concatenation of its parts. This is the
+            // property that makes the merge table usable at all, and it is silent
+            // when broken -- the encoder simply never matches.
+            bool consistent = true;
+            for (const moksha::bpetrain::Merge& m : model.merges) {
+                if (m.left < 0 || m.right < 0 || m.merged < 0) { consistent = false; break; }
+                const std::string want = model.tokens[static_cast<size_t>(m.left)] +
+                                         model.tokens[static_cast<size_t>(m.right)];
+                if (model.tokens[static_cast<size_t>(m.merged)] != want) { consistent = false; break; }
+            }
+            check(consistent, "AF10 every merge is the exact concatenation of its two inputs");
+
+            // Real merges, not the toy vocabulary's near-empty table.
+            size_t longest = 0;
+            for (const std::string& t : model.tokens) longest = std::max(longest, t.size());
+            char l[160];
+            std::snprintf(l, sizeof(l),
+                          "AF10 the vocabulary learned real structure (longest token %zu bytes)", longest);
+            check(longest >= 4, l);
+
+            // Determinism, twice over: same input, same vocabulary.
+            moksha::bpetrain::BpeModel again;
+            std::string e2;
+            const bool ok2 = moksha::bpetrain::train({corpus}, 600, &again, &e2);
+            check(ok2 && again.tokens == model.tokens,
+                  "AF10 determinism: identical corpus reproduces the identical vocabulary");
+
+            // And it must DIFFER when the corpus differs, or "learned" is a lie --
+            // a trainer that returned a fixed table would pass everything above.
+            moksha::bpetrain::BpeModel other;
+            std::string e3;
+            const bool ok3 = moksha::bpetrain::train({corpus + "zzzznonsensepadding "}, 600, &other, &e3);
+            check(ok3 && other.tokens != model.tokens,
+                  "AF10 the vocabulary depends on the corpus (a fixed table would not)");
+        }
+
+        // Refusals, not silent success.
+        moksha::bpetrain::BpeModel bad;
+        std::string e4;
+        check(!moksha::bpetrain::train({"", ""}, 500, &bad, &e4),
+              "AF10 an empty corpus is refused rather than producing a byte-only vocab");
+        check(!moksha::bpetrain::train({corpus}, 100, &bad, &e4),
+              "AF10 a target below 257 is refused (the 256 byte tokens are mandatory)");
     }
 
     std::printf("\nGate AF: %d checks, %d failed\n", g_checks, g_fail);

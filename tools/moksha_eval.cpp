@@ -46,6 +46,8 @@
 
 #include "src/core/types.h"
 #include "src/kernels/dispatch.h"
+#include "src/gguf/gguf_writer.h"
+#include "src/tokenizer/bpe_train.h"
 #include "include/moksha.h"
 
 #include <cmath>
@@ -192,9 +194,31 @@ int run_quant_rmse(uint64_t seed) {
 // Returns false with a message rather than silently skipping: a reference that
 // could not be built must never look like a comparison that passed.
 bool build_q8_reference(const char* src_path, const char* dst_path, std::string* err) {
-    (void)src_path; (void)dst_path;
-    *err = "not implemented yet -- see the note in the commit message";
-    return false;
+    uint64_t n_tensors = 0, n_bytes = 0;
+    if (!moksha::write_q8_reference(src_path, dst_path, &n_tensors, &n_bytes, err)) return false;
+
+    // A reference that cannot be reopened is not a reference. Verify the file we
+    // just wrote with the same reader that will consume it, and require the tensor
+    // count to match -- a writer that silently drops a tensor would otherwise
+    // produce a comparison against a model that is missing weights.
+    moksha::GgufReader check;
+    if (!check.open(dst_path, /*enable_mmap=*/true, /*try_direct_io=*/false)) {
+        if (err) *err = "the Q8_0 reference was written but cannot be reopened";
+        return false;
+    }
+    if (check.n_tensors() != n_tensors) {
+        if (err) {
+            char b[192];
+            std::snprintf(b, sizeof(b),
+                          "reopened reference has %u tensors, wrote %llu",
+                          check.n_tensors(), (unsigned long long)n_tensors);
+            *err = b;
+        }
+        return false;
+    }
+    std::printf("  reference written: %llu tensors, %.1f MiB of payload\n",
+                (unsigned long long)n_tensors, (double)n_bytes / (1024.0 * 1024.0));
+    return true;
 }
 
 int run_compare(const char* model, const char* ref, uint32_t tokens, uint32_t prompts) {
@@ -205,15 +229,124 @@ int run_compare(const char* model, const char* ref, uint32_t tokens, uint32_t pr
 
     std::string err;
     if (!ref) {
-        check(build_q8_reference(model, nullptr, &err),
-              "a Q8_0 reference is materialised from the candidate");
-        std::printf("  reason: %s\n", err.c_str());
+        // Derive the reference path from the model path so --compare leaves the
+        // candidate directory in a predictable state.
+        std::string refpath = std::string(model) + ".q8ref.gguf";
+        const bool built = build_q8_reference(model, refpath.c_str(), &err);
+        check(built, "a Q8_0 reference is materialised from the candidate itself");
+        if (!built) std::printf("  reason: %s\n", err.c_str());
+        ref = refpath.c_str();
     }
 
     // Deliberately NOT printing perplexity/top-1/KL here. Those numbers do not
     // exist yet, and printing a zero or a placeholder would be worse than
     // printing nothing: the whole purpose of this tool is that its output can be
     // trusted. The mode reports what it can prove and refuses to invent the rest.
+    std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+    std::fflush(stdout);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// -------------------------------------------------------------------- bpe
+
+// Read a text file into memory. Returns false rather than throwing: this tool has
+// no exceptions, and a missing corpus must be a message, not a crash.
+bool read_text_file(const char* path, std::string* out) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out->append(buf, n);
+    std::fclose(f);
+    return true;
+}
+
+int run_bpe(int argc, char** argv, int first) {
+    uint32_t target = 2000;
+    std::vector<std::string> paths;
+    for (int i = first; i < argc; ++i) {
+        const char* a = argv[i];
+        if (!std::strcmp(a, "--vocab") && i + 1 < argc) target = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
+        else if (a[0] != '-') paths.push_back(a);
+    }
+    if (paths.empty()) {
+        std::fprintf(stderr, "--bpe needs at least one corpus file\n");
+        return 2;
+    }
+
+    std::vector<std::string> corpus;
+    size_t corpus_bytes = 0;
+    for (const std::string& p : paths) {
+        std::string text;
+        if (!read_text_file(p.c_str(), &text)) {
+            std::fprintf(stderr, "cannot read corpus file '%s'\n", p.c_str());
+            return 2;
+        }
+        corpus_bytes += text.size();
+        corpus.push_back(std::move(text));
+    }
+
+    std::printf("moksha-eval --bpe\n");
+    std::printf("  corpus    : %zu file(s), %.1f KiB\n", corpus.size(),
+                (double)corpus_bytes / 1024.0);
+    std::printf("  target    : %u tokens\n\n", target);
+
+    moksha::bpetrain::BpeModel model;
+    std::string err;
+    if (!moksha::bpetrain::train(corpus, target, &model, &err)) {
+        std::printf("  [FAIL] training failed: %s\n", err.c_str());
+        ++g_checks; ++g_fail;
+        std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+        std::fflush(stdout);
+        return 1;
+    }
+
+    // --- what the trained vocabulary actually learned ---------------------
+    uint32_t multi_byte = 0;
+    size_t longest = 0;
+    for (size_t i = 256; i < model.tokens.size(); ++i) {
+        if (model.tokens[i].size() > 1) ++multi_byte;
+        if (model.tokens[i].size() > longest) longest = model.tokens[i].size();
+    }
+
+    std::printf("  trained   : %zu tokens (%zu bytes + %zu merges)\n",
+                model.tokens.size(), (size_t)model.n_bytes, model.merges.size());
+    std::printf("  longest   : %zu bytes  (a toy vocab's merges are ~2)\n", longest);
+    std::printf("  multi-byte: %u of %zu merge products\n\n", multi_byte, model.merges.size());
+
+    // The vocabulary must be USABLE, not merely built. Byte tokens must cover all
+    // 256 values or some input is unrepresentable, and ids must be dense from 0.
+    char label[192];
+    std::snprintf(label, sizeof(label),
+                  "--bpe emits all 256 byte tokens (%u)", model.n_bytes);
+    check(model.n_bytes == 256, label);
+    std::snprintf(label, sizeof(label),
+                  "--bpe learned a real vocabulary, not the toy one (%zu tokens, target %u)",
+                  model.tokens.size(), target);
+    check(model.tokens.size() >= target / 2, label);
+    std::snprintf(label, sizeof(label),
+                  "--bpe's longest token is a genuine multi-byte unit (%zu bytes)", longest);
+    check(longest >= 4, label);
+    std::snprintf(label, sizeof(label),
+                  "--bpe's merge products are dense ids from %zu", (size_t)model.n_bytes);
+    bool dense = true;
+    for (size_t i = 0; i < model.merges.size(); ++i) {
+        if (model.merges[i].merged != static_cast<int32_t>(model.n_bytes + i)) { dense = false; break; }
+    }
+    check(dense, label);
+
+    // Determinism: retrain and require an identical vocabulary. A vocabulary that
+    // drifts between runs makes every perplexity figure incomparable with the last.
+    {
+        moksha::bpetrain::BpeModel again;
+        std::string e2;
+        const bool ok2 = moksha::bpetrain::train(corpus, target, &again, &e2);
+        check(ok2 && again.tokens == model.tokens,
+              "--bpe is deterministic: retraining reproduces the identical vocabulary");
+        check(ok2 && again.merges.size() == model.merges.size(),
+              "--bpe is deterministic: same merge count");
+    }
+
     std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
     std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;
@@ -227,6 +360,10 @@ void usage() {
         "      and check it reproduces. This is the instrument's self-calibration:\n"
         "      two numbers in the docs are already known, so the harness can be\n"
         "      validated before any new number from it is believed.\n\n"
+        "  moksha-eval --bpe CORPUS... [--vocab N]\n"
+        "      Learn a byte-level BPE vocabulary from text. The repo has no corpus, so\n"
+        "      pass it source and docs explicitly; the vocabulary is only meaningful for\n"
+        "      the distribution it was trained on, and the output says so.\n\n"
         "  moksha-eval --compare MODEL.gguf [--ref REF.gguf] [--tokens N] [--prompts N]\n"
         "      Perplexity, top-1 agreement and KL divergence of MODEL against a Q8_0\n"
         "      reference, following Strata's protocol. Without --ref the reference is\n"
@@ -239,6 +376,14 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 2; }
 
     const char* mode = argv[1];
+
+    // --bpe parses its own arguments (a corpus list plus --vocab). Dispatching it
+    // before the shared option loop is not a shortcut: the shared loop rejects any
+    // unknown flag, and --vocab belongs only to this mode. Splitting the parser per
+    // mode is the honest structure, and it is what stops one mode's flags from
+    // being silently accepted by another.
+    if (!std::strcmp(mode, "--bpe")) return run_bpe(argc, argv, 2);
+
     uint64_t seed = 1234567ULL;
     const char* model = nullptr;
     const char* ref = nullptr;

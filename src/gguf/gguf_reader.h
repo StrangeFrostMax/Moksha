@@ -71,6 +71,11 @@ public:
     const GgufTensorInfo*  tensors() const noexcept { return tensors_; }
 
     const GgufKvEntry*    find_kv(const char* key) const noexcept;
+
+    // Indexed access to the metadata table. find_kv() is hash-ordered, and a
+    // round trip that re-emits metadata needs to walk every pair, including keys
+    // it does not recognise.
+    const GgufKvEntry&    kv_at(uint32_t i) const noexcept { return kvs_[i]; }
     const GgufTensorInfo* find_tensor(const char* name) const noexcept;
 
     bool get_u32(const char* key, uint32_t* out) const noexcept;

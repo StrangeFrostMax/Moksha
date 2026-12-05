@@ -33,9 +33,11 @@ set(MOKSHA_SRCS
     src/core/telemetry.cpp
     src/core/route_digest.cpp
     src/gguf/gguf_reader.cpp
+    src/gguf/gguf_writer.cpp
     src/gguf/arch_registry.cpp
     src/gguf/bitplane_pack.cpp
     src/tokenizer/tokenizer.cpp
+    src/tokenizer/bpe_train.cpp
     src/tokenizer/sampler.cpp
     src/kernels/quant_act.cpp
     src/kernels/ref_scalar.cpp
