@@ -131,7 +131,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateY_lookahead_input \
 	$(BIN_DIR)/test_gateZ_sealkv_block_mean \
 	$(BIN_DIR)/test_gateAA_ram_budget \
-	$(BIN_DIR)/test_gateAB_ring_depth
+	$(BIN_DIR)/test_gateAB_ring_depth \
+	$(BIN_DIR)/test_gateAC_batch_width_fit
 
 .PHONY: all tools tests check check-asan clean
 
@@ -221,6 +222,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateZ_sealkv_block_mean
 	$(BIN_DIR)/test_gateAA_ram_budget
 	$(BIN_DIR)/test_gateAB_ring_depth
+	$(BIN_DIR)/test_gateAC_batch_width_fit
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

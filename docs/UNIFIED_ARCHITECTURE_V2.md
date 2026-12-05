@@ -244,21 +244,28 @@ per-source tag on the stamp (§6.6 Rung 2) makes the question answerable.
         │  re-prefills it from token 0.               │
         └────────────────────────────────────────────┘
 
-             room = max_c / W          openai_server.cpp:1599
-                     │
+             W = resident_             openai_server.cpp:1567
+                     │  (requests ADMITTED this cycle, not a reserved width)
                      ▼
         ┌────────────────────────────────────────────┐
-        │  F3 — static context partition.            │
-        │  With --slot-count 4 on an 8K model, no     │
-        │  request may exceed 2048 tokens, even when  │
-        │  it is the only request in flight.          │
+        │  F3 — batch width must divide max_seq_len. │
+        │  W=3 on a 4096 context => select_slot      │
+        │  refuses => all three requests fail.       │
+        │  Both batched slots get max_c/W positions; │
+        │  a lone request is NOT reduced (run_serial│
+        │  uses the full allocation).                │
         └────────────────────────────────────────────┘
 ```
 
-`F3` is the one I did not find in the register. It is a correctness-of-product bug, not
-a performance bug: the server silently truncates generation to `max_c/W - n_prompt`
-(see the `want` clamp three lines below it). A single request against a `--slot-count 4`
-server gets a quarter of the context it asked for.
+`F3` is the one I did not find in the register, and my first description of it was
+wrong in a way worth recording. I claimed a lone request was capped to `1/W` of the
+context; it is not, because a lone request takes `run_serial`. The real defect is that
+`W` is an **admitted count**, and `select_slot` refuses a width that does not divide the
+allocation — so on a 4096-context model three concurrent requests made the batch fail
+and returned an error for all three. Fixed in this branch; see §4 F3. Within a batched
+window each slot still gets `max_c/W` positions, which is the remaining (P3) issue: the
+partition is by *admitted count*, so capacity is spent according to who happened to
+arrive together.
 
 ### 3.5 Branch truth table — the server's scheduling decision
 
@@ -359,11 +366,45 @@ For the agent and RAG workloads that dominate local serving this is the single l
 recoverable cost, and ATOM reports >95% prompt-token reuse from the equivalent
 mechanism *(external)*.
 
-### F3 — `room = max_c / W` is a static partition (P0)
+### F3 — batch width is whatever the server admitted, and an indivisible width failed the batch (P0, FIXED)
 
-`openai_server.cpp:1599`. Silently caps a lone request to `1/W` of the context window.
-No workaround short of `--slot-count 1`, which forfeits batching entirely. These two are
-in direct conflict: the server cannot be both wide and long. **Not in the register.**
+**This finding was originally written wrong, and the correction is more serious than the
+original claim.** The first version said a lone request is capped to `1/W` of the context.
+That is false: a lone request takes `run_serial` (`resident_ < 2`), which goes through
+`generate()` and `moksha_max_context()` — the **full** allocation. Only batched slots are
+sub-windowed, and they are sub-windowed by design (`kv_cache.h`: enabling multiplexing
+costs capacity, which is why it is opt-in).
+
+What is actually wrong, and was found by checking the claim rather than restating it:
+
+`run_batched` passes `W = resident_` — the number of requests the server happened to
+**admit this cycle**, not a reserved width — to `moksha_batch_begin`. `batch_begin`
+forwarded that width to `KvCache::select_slot`, which refuses any width that does not
+divide `max_seq_len` evenly (`kv_cache.h`: an uneven split leaves unreachable positions).
+On refusal the server marks **every** slot failed, so:
+
+| context | refused widths (2..8) | user-visible result |
+|---|---|---|
+| 4096 | 3, 5, 6, 7 | three concurrent requests → **all three error** |
+| 8192 | 3, 5, 6, 7 | same |
+| 32768 | 3, 5, 6, 7 | same |
+| 12288 | 5, 7 | same |
+
+4096 is the most common GGUF context length, and 3 concurrent requests is an ordinary
+load. So the failure is deterministic and ordinary, not exotic. **Not in the register**,
+and invisible to all 30 gates because every batching gate used a context where the
+exercised width divides (Gate M: 1024 with width 2; Gate L: 2048 with width 2 and 4).
+
+Fixed in this branch: `batch_begin` now saturates the width down to the largest divisor
+and reports the fit, `run_batched` uses the accepted width via `moksha_batch_width()`,
+unused resident slots are rotated to the next cycle, and **Gate AC** covers it — a
+4096-context fixture at width 3, asserting the fit, that logits stay bit-identical, that
+an exactly-dividing width is not narrowed, and that the marker does not leak. Gate AC was
+confirmed to go **red** against the old refusal before being accepted.
+
+The P3 (continuous batching) item below still stands, but for a different reason: with a
+fitted width, capacity is now *used* less than asked for, which is precisely the argument
+for scheduling on a reserved width instead of an admitted count.
 
 ### F4 — two residency predictors, neither with a measured hit rate (P2)
 
@@ -909,7 +950,7 @@ above is enforced; none of them can tell you whether the model got worse.
 |---|---|---|---|---|---|
 | P1 | Binder manifest + tier + parity gate (extends `check_doc_claims.sh`) | F1 | 1 wk | prevents the recurring class permanently | none — no runtime change |
 | P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | none — new tool |
-| P3 | Continuous batching (4 steps) | F3, F5 | 3–4 wks | removes the 1/W context cap; short-request amortisation | medium — touches the scheduler |
+| P3 | Continuous batching (4 steps) | F3 (rest), F5 | 3–4 wks | schedule on a reserved width, not an admitted count | medium — touches the scheduler |
 | P4 | Prefix cache, two-axis | F2 | 2–3 wks | ≥50% TTFT on repeated prompts | medium — must stay bit-exact |
 | P5 | DualBand → per-layer far budget | K3, K10 | 1–2 wks | sparse attention at controlled KL | medium — M1 precedent |
 | P6 | Lookahead admission split + attribution gate | F4 | 1 wk | stops paying for an unmeasured GEMV | low — Rung 1 adds no cost |
@@ -1024,7 +1065,8 @@ Every item closes only with a measurement. Format of `opt.md`'s OPTIMISATION REP
 | P6-2 | Real-model hit rate per predictor, and a decision recorded in the register either way | **BLOCKED** on a trained checkpoint with concentrated routing (register M8) |
 | P7 | One reservation object; Gate AA still passes at 2× budget spread; slot growth beyond `n_decode_slots` is refused with a message, not corruption | **NOT RUN** |
 | P3-1 | A 8-token request and a 512-token request in one `--slot-count 4` run: the short one retires without holding a seat for the long one (assert on step counts, not wall clock) | **NOT RUN** |
-| P3-2 | Single request on a `--slot-count 4` server may use the **whole** context window (regression test for F3) | **NOT RUN** |
+| P3-2 | Single request on a `--slot-count 4` server may use the **whole** context window | **PASS** — a lone request takes `run_serial`; my original F3 claim was wrong (see §4 F3) |
+| F3 | `batch_begin` fits an indivisible width instead of refusing; unfitted width stays bit-identical | **PASS** — Gate AC, 20 checks; confirmed to go red against the old refusal |
 | P4 | 20-request shared-system-prompt trace: TTFT of requests 2–20 down ≥50%; `moksha-eval` byte-identical cache on vs off | **NOT RUN** |
 | P5 | Per-layer far budget = 1 on ≥50% of layers with KL within a stated bound of uniform budget | **BLOCKED** on P2 |
 | P8 | `gate_y_lookahead_input.cpp` L198 changes from asserting a call-site order in source text to a type error when the wrong residual is passed | **NOT RUN** |
@@ -1046,6 +1088,10 @@ becomes PASS by waiting, and neither will these.
 | Verify F2 KV reset | **VALIDATED** — `openai_server.cpp:450` |
 | Verify F7 zero quality gates | **VALIDATED** — 30 gate binaries, none computes ppl/KL/top-1 |
 | Run `scripts/check_doc_claims.sh` | **VALIDATED** — rc=0, 4/4 mechanical checks hold |
+| F3 indivisible-width bug | **VALIDATED → FIXED** — `select_slot` refuses; Gate AC red before, green after |
+| Original F3 claim (lone request capped to 1/W) | **REFUTED** — `run_serial` uses the full allocation; corrected in §4 |
+| `make check` after the fix | **VALIDATED** — 31/31, rc=0 |
+| `make check-asan` after the fix | **VALIDATED** — 31/31, rc=0, no sanitizer output |
 | `ServerOptions` / `moksha_config` field counts | **VALIDATED** — 16 and 38, parsed from the headers |
 | Verify both predictors are wired | **VALIDATED** — `engine.cpp:2099`, `:2273` |
 | Verify Edge0 runs a Strata fork + a GGML engine | **VALIDATED** — README, two release notes |

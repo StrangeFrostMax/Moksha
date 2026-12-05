@@ -3256,6 +3256,7 @@ bool MokshaEngine::batch_supported() const noexcept {
 
 bool MokshaEngine::batch_begin(uint32_t width) noexcept {
     if (batch_width_ != 0) batch_end();
+    batch_width_fitted_ = 0;   // cleared here so a fitted batch never leaks into the next one
     // Every refusal states a reason: this is reached from --slot-count and from the
     // server, and "refused ()" with an empty explanation is not actionable.
     if (!batch_supported()) {
@@ -3279,11 +3280,46 @@ bool MokshaEngine::batch_begin(uint32_t width) noexcept {
                       "raise --slot-count", width, cfg_.n_decode_slots);
         return false;
     }
+    // FIX (P0): an indivisible width used to be REFUSED, which took the whole batch down.
+    //
+    // KvCache::select_slot() will not carve a sub-window that does not divide the
+    // allocation evenly, because the remainder positions would be unreachable and an
+    // uneven split cannot be made to address cleanly. Refusing is right for select_slot,
+    // but the way this function used it was wrong: `width` here is the number of
+    // requests the server happens to have ADMITTED this cycle (openai_server.cpp:
+    // `const uint32_t W = resident_`), not a reservation. So an unlucky arrival count
+    // decided the outcome:
+    //
+    //   max_seq_len 4096, three concurrent requests -> 4096 % 3 != 0 -> batch_begin
+    //   returns false -> the server marks EVERY slot failed and answers all three
+    //   requests with an error, on every 4096-context model (Qwen2.5, Llama-3.1-8B,
+    //   most 4K GGUFs). W=5 and W=6 fail the same way; 8192 and 32768 refuse 3, 5, 6, 7.
+    //
+    // Saturating down to the largest width that DOES divide is strictly better: those
+    // requests still get served, they just share the pass three-at-a-time instead of
+    // four-at-a-time. The alternative -- widening the allocation to a common multiple --
+    // would silently change KV memory for every user to protect a case that only hurts
+    // once in a while, so the capacity should stay where the caller set it.
+    //
+    // This is not a silent downgrade: the chosen width is reported through last_err_
+    // (readable via moksha_last_error) and surfaced as a stat, so a caller that asked
+    // for 4 and got 2 can see why.
     if (kv_.max_seq_len() % width != 0) {
+        uint32_t fitted = width;
+        while (fitted > 2 && (kv_.max_seq_len() % fitted != 0)) --fitted;
+        if (fitted < 2 || kv_.max_seq_len() % fitted != 0) {
+            // No divisible width >= 2 at all: fall back to 2 only if it divides, else
+            // this really is unservable and the caller must be told.
+            std::snprintf(last_err_, sizeof(last_err_),
+                          "context %u does not divide evenly by any width in [2,%u]",
+                          kv_.max_seq_len(), width);
+            return false;
+        }
         std::snprintf(last_err_, sizeof(last_err_),
-                      "context %u does not divide evenly by %u slots",
-                      kv_.max_seq_len(), width);
-        return false;
+                      "batch width %u reduced to %u: context %u divides evenly by %u, not %u",
+                      width, fitted, kv_.max_seq_len(), fitted, width);
+        batch_width_fitted_ = width;   // remember the requested width for diagnostics
+        width = fitted;
     }
     if (kv_.slot_capacity(width) < 8) {
         std::snprintf(last_err_, sizeof(last_err_),
@@ -3309,6 +3345,7 @@ bool MokshaEngine::batch_begin(uint32_t width) noexcept {
 void MokshaEngine::batch_end() noexcept {
     if (batch_width_ == 0) return;
     batch_width_ = 0;
+    batch_width_fitted_ = 0;
     exact_batch_ = false;
     // Restoring width 1 rewrites every per-layer offset back to the full allocation
     // and points cur_pos_ at slot 0's cursor, which is the pre-batching state.
