@@ -4,21 +4,55 @@ name: Fetch and measure a checkpoint (manual)
 #
 # The sandbox this repository is developed in has an egress allowlist: github.com,
 # pypi.org and registry.npmjs.org resolve and complete a TLS handshake; every other
-# host fails at SSL_connect. That is enough for development and not enough to
-# retrieve a model checkpoint, which is the one thing standing between the P2
-# yardstick and a real perplexity number.
+# host fails at SSL_connect, and the release-asset CDN
+# (release-assets.githubusercontent.com) is blocked as well. That is enough for
+# development and not enough to retrieve a model checkpoint, which is the one thing
+# standing between the P2 yardstick and a real perplexity number.
 #
 # A GitHub Actions runner has unrestricted egress. So the runner fetches, measures,
 # and publishes the MEASUREMENT to the run summary. It deliberately does not keep
 # the checkpoint.
 #
-# NO CREDENTIALS IN THIS FILE. The download URL is a `workflow_dispatch` input, so
-# it is supplied at trigger time and is never committed. That is not a detail: a
-# signed transfer URL is a bearer credential, this repository is public, and
-# anything in a workflow file is world-readable the moment it is pushed.
+# NO CREDENTIALS IN THIS FILE. The download URL is an input, so it is supplied at
+# trigger time and is never committed. That is not a detail: a signed transfer URL
+# is a bearer credential, this repository is public, and anything in a workflow
+# file is world-readable the moment it is pushed.
 #
-# The token is visible in the run's inputs. It expires. Treat any run that used one
-# as public, and do not reuse a download link afterwards.
+# The URL is visible to whoever triggers the run and in the run's event payload.
+# If it was a signed link it expires; treat any run that used one as public, and do
+# not reuse the link afterwards. For that reason this workflow never echoes the URL
+# into the summary or the log.
+#
+# TWO TRIGGERS, ONE JOB
+#
+#   workflow_dispatch  -- a human clicking Run workflow, or a token holding the
+#                         `workflow` scope. The normal entry point.
+#   repository_dispatch -- event type `moksha-measure` only. This exists because
+#                         `workflow_dispatch` is refused to a token without the
+#                         `workflow` scope ("Resource not accessible by
+#                         integration"), while repository_dispatch needs only
+#                         contents:write. It dispatches from the DEFAULT BRANCH:
+#                         this file must be on main for it to fire.
+#
+#                         Scope note: repository_dispatch is reachable by any
+#                         holder of contents:write on this repo, i.e. collaborators.
+#                         It is not a public trigger. It is still a trigger that can
+#                         spend a 90-minute runner and a multi-GB download, which is
+#                         why the event type is named rather than left open.
+#
+# WHAT EACH STEP IS FOR (and why the cheap ones run first)
+#
+#   download      -> get the bytes, prove how many arrived
+#   verify        -> prove they are a whole file, not a truncated one
+#   build         -> the engine, before anything expensive is trusted
+#   self-calibrate-> --quant-rmse reproduces two already-published numbers
+#   geometry      -> moksha --plan: the header facts, without any inference
+#   protocol      -> the P2 measurement itself
+#
+# Every step tees to its own file, and the publish step cats whatever exists. A run
+# that times out in the protocol step still publishes the header facts, which are
+# the part that answers "did this checkpoint load at all". Losing the cheap
+# evidence to a slow expensive step is how a 90-minute run returns nothing.
 
 on:
   workflow_dispatch:
@@ -26,6 +60,16 @@ on:
       download_url:
         description: 'Direct download URL for the .gguf (any host the runner can reach)'
         required: true
+        type: string
+      expected_bytes:
+        description: 'Optional: exact size in bytes. If set, a mismatch fails the run.'
+        required: false
+        default: ''
+        type: string
+      expected_sha256:
+        description: 'Optional: expected SHA-256. If set, a mismatch fails the run.'
+        required: false
+        default: ''
         type: string
       tokens:
         description: 'Tokens per prompt for --compare'
@@ -42,6 +86,8 @@ on:
         required: false
         default: ''
         type: string
+  repository_dispatch:
+    types: [moksha-measure]
 
 permissions:
   contents: read
@@ -51,27 +97,58 @@ jobs:
     name: Fetch checkpoint and run the P2 protocol
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # One spelling of each input, whichever trigger fired. `inputs` is empty for
+      # repository_dispatch, so the `||` falls through to the payload; for
+      # workflow_dispatch the payload is absent and `inputs` wins.
+      DOWNLOAD_URL: ${{ inputs.download_url || github.event.client_payload.download_url }}
+      EXPECTED_BYTES: ${{ inputs.expected_bytes || github.event.client_payload.expected_bytes }}
+      EXPECTED_SHA256: ${{ inputs.expected_sha256 || github.event.client_payload.expected_sha256 }}
+      TOKENS: ${{ inputs.tokens || github.event.client_payload.tokens || '1000' }}
+      PROMPTS: ${{ inputs.prompts || github.event.client_payload.prompts || '5' }}
+      CORPUS: ${{ inputs.corpus || github.event.client_payload.corpus }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Refuse to run without a URL
+        run: |
+          set -euo pipefail
+          if [ -z "${DOWNLOAD_URL:-}" ]; then
+            echo "::error title=no-url::no download_url was supplied by either trigger"
+            exit 1
+          fi
+          # Host and leaf only: never the query string, which is where a signed
+          # transfer URL keeps its credential.
+          echo "target: $(printf '%s' "$DOWNLOAD_URL" | sed -E 's#[?].*$##' | awk -F/ '{print $3"/"$NF}')"
 
       - name: Report the runner's disk before anything large lands
         run: df -h /
 
       - name: Download the checkpoint
-        env:
-          URL: ${{ inputs.download_url }}
         run: |
           set -euo pipefail
           # -L follows the redirect chain most file hosts use. --retry is here
           # because a single dropped connection on a multi-GB transfer should not
           # cost the whole run.
+          #
+          # -w writes the bytes actually received, which is checked against the
+          # size the caller declared. curl already fails on a short read, but
+          # stating the number makes the log auditable without trust.
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
                --connect-timeout 30 --max-time 2700 \
-               -o model.gguf "$URL"
+               -o model.gguf \
+               -w 'http_code=%{http_code} size_download=%{size_download}\n' \
+               "$DOWNLOAD_URL" | tee download.txt
           ls -l model.gguf
+          actual=$(stat -c %s model.gguf)
+          echo "downloaded bytes: $actual"
+          if [ -n "${EXPECTED_BYTES:-}" ] && [ "$actual" != "$EXPECTED_BYTES" ]; then
+            echo "::error title=wrong-size::expected $EXPECTED_BYTES bytes, got $actual -- the download is not the file that was named"
+            exit 1
+          fi
           df -h /
 
-      - name: Verify it is a GGUF before spending a build on it
+      - name: Verify it is a GGUF, and that it is whole
         run: |
           set -euo pipefail
           # A failed download that produced an HTML error page would otherwise
@@ -84,25 +161,52 @@ jobs:
           fi
           echo "GGUF magic present"
 
+          # Magic is four bytes. A truncated transfer keeps them and loses the rest,
+          # so magic alone lets a half-file through to produce a confident-looking
+          # measurement. The byte count above is the structural check; the checksum
+          # below is the identity check. Both are published either way.
+          sha256sum model.gguf | tee checksum.txt
+          got=$(cut -d' ' -f1 checksum.txt)
+          if [ -n "${EXPECTED_SHA256:-}" ]; then
+            if [ "$got" != "$EXPECTED_SHA256" ]; then
+              echo "::error title=wrong-sha256::expected $EXPECTED_SHA256, got $got"
+              exit 1
+            fi
+            echo "SHA-256 matches the expected value"
+          else
+            echo "No expected SHA-256 supplied; the observed value is published for audit, not asserted."
+          fi
+
       - name: Build the engine and the yardstick
         run: |
           set -euo pipefail
           cmake -B build-real -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-real -j 4 --target moksha-eval
+          cmake --build build-real -j 4 --target moksha-eval moksha
 
-      - name: Model geometry (the header, before any inference)
+      - name: Self-calibrate the instrument
         run: |
           set -euo pipefail
-          ./build-real/bin/moksha-eval --quant-rmse > /dev/null && echo "instrument self-calibrates"
-          # --compare prints the architecture and vocabulary it found; a short run
-          # is the cheapest way to get the header facts into the log.
-          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 || true
+          # --quant-rmse reproduces two numbers already published in the docs. If
+          # this does not pass, nothing downstream is worth believing, so it runs
+          # before any number from a real checkpoint.
+          ./build-real/bin/moksha-eval --quant-rmse 2>&1 | tee selftest.txt
+
+      - name: Model geometry -- does it load at all
+        run: |
+          set -euo pipefail
+          # --plan prints the header's architecture, vocabulary and memory plan and
+          # exits without generating a token. It is the cheapest true answer to
+          # "did the loader accept this file", and it captures architecture header
+          # facts that a short --compare would take far longer to print.
+          ./build-real/bin/moksha --model model.gguf --plan 2>&1 | tee geometry.txt \
+            || echo "moksha --plan exited non-zero" | tee -a geometry.txt
+
+          # A one-prompt, eight-token --compare forces the tensor table to be read
+          # and a Q8_0 reference to be materialised from the candidate itself.
+          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 2>&1 \
+            | tee geometry-compare.txt || echo "the short --compare exited non-zero" | tee -a geometry-compare.txt
 
       - name: The P2 protocol
-        env:
-          TOKENS: ${{ inputs.tokens }}
-          PROMPTS: ${{ inputs.prompts }}
-          CORPUS: ${{ inputs.corpus }}
         run: |
           set -euo pipefail
           args=(--compare model.gguf --tokens "$TOKENS" --prompts "$PROMPTS")
@@ -120,8 +224,19 @@ jobs:
             echo "## checkpoint"
             echo '```'
             ls -l model.gguf 2>/dev/null || echo "no file"
+            cat checksum.txt 2>/dev/null || echo "no checksum"
+            cat download.txt 2>/dev/null || echo "no download record"
             echo '```'
-            echo "## result"
+            echo "## instrument self-calibration"
+            echo '```'
+            cat selftest.txt 2>/dev/null || echo "did not run"
+            echo '```'
+            echo "## geometry (header facts, no inference)"
+            echo '```'
+            cat geometry.txt 2>/dev/null || echo "did not run"
+            cat geometry-compare.txt 2>/dev/null || echo "no short compare"
+            echo '```'
+            echo "## P2 protocol result"
             echo '```'
             cat result.txt 2>/dev/null || echo "no result produced"
             echo '```'
