@@ -106,16 +106,31 @@ bool file_exists(const std::string& p) {
 // "check failed" that costs a round trip to interpret.
 void explain_failure(const char* what, const std::string& cmd, const Run& r) {
     if (r.ran && r.rc == 0) return;
-    std::fprintf(stderr, "[%s] tool invocation FAILED\n", what);
-    std::fprintf(stderr, "[%s]   ran=%d rc=%d\n", what, (int)r.ran, r.rc);
-    std::fprintf(stderr, "[%s]   command: %s\n", what, cmd.c_str());
+    // Prefixed so CI can pick these lines out of a whole ctest log and spend its
+    // limited annotation budget on them rather than on the check-list tail.
+    std::fprintf(stderr, "TOOLFAIL|%s rc=%d ran=%d\n", what, r.rc, (int)r.ran);
+    std::fprintf(stderr, "TOOLFAIL|%s cmd: %s\n", what, cmd.c_str());
     const std::string& o = r.out;
     if (o.empty()) {
-        std::fprintf(stderr, "[%s]   output: (empty -- the process produced nothing)\n", what);
+        std::fprintf(stderr, "TOOLFAIL|%s out: (empty -- the process produced nothing)\n", what);
         return;
     }
-    const std::size_t from = (o.size() > 1200) ? o.size() - 1200 : 0;
-    std::fprintf(stderr, "[%s]   output (tail):\n%s\n", what, o.c_str() + from);
+    // First lines are the interesting ones: the tool prints its mode, its inputs
+    // and then its reason, in that order.
+    for (int i = 0; i < 6; ++i) {
+        const std::size_t nl = o.find('\n', 0);
+        (void)nl;
+        std::size_t pos = 0;
+        for (int k = 0; k < i; ++k) {
+            const std::size_t nxt = o.find('\n', pos);
+            if (nxt == std::string::npos) return;
+            pos = nxt + 1;
+        }
+        const std::size_t nxt = o.find('\n', pos);
+        const std::string line = o.substr(pos, (nxt == std::string::npos ? o.size() : nxt) - pos);
+        std::fprintf(stderr, "TOOLFAIL|%s out: %s\n", what, line.c_str());
+        if (nxt == std::string::npos) return;
+    }
 }
 
 // Derive the tool directory from argv[0], exactly as Gate AE does and for the

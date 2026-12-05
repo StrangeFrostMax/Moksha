@@ -504,10 +504,19 @@ jobs:
           }
           Write-Output "::notice title=ctest-summary::rc=$rc lines=$($lines.Count) failed=$(@($failed).Count)"
           if ($rc -ne 0) {
+            # GitHub keeps at most 10 annotations per step and silently drops the
+            # rest, so priority matters. When a check failed because a SUBPROCESS
+            # failed, the gate writes TOOLFAIL lines naming the command, the exit
+            # code and the tool's own output -- far more useful than the check-list
+            # tail, which only names the assertion. Emit those first.
+            $toolfail = $lines | Where-Object { $_ -match 'TOOLFAIL\|' } |
+                        Select-Object -Unique | Select-Object -First 8
+            foreach ($l in $toolfail) {
+              Write-Output "::error title=toolfail::$l"
+            }
             $shown = 0
             foreach ($l in $failed) {
-              if ($shown -ge 6) { break }
-              if ($lines -contains $l) { }
+              if ($shown -ge 2) { break }
               Write-Output "::error title=ctest::$l"
               $shown++
             }
@@ -524,18 +533,6 @@ jobs:
             $testout = $lines | Where-Object { $_ -match '^\s*\d+: ' } | Select-Object -Last 6
             foreach ($l in $testout) {
               Write-Output "::error title=gate-output::$l"
-            }
-            # Everything from the first [FAIL] marker to the end of the failing
-            # gate's own output. The six lines above are usually enough, but when a
-            # check fails because a SUBPROCESS failed, the six lines name the check
-            # and nothing about why -- which is a round trip per guess. This window
-            # carries the tool's captured output too.
-            $all = $lines | Where-Object { $_ -match '^\s*\d+: ' }
-            $firstFail = -1
-            for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '\[FAIL\]') { $firstFail = $i; break } }
-            if ($firstFail -ge 0) {
-              $win = $all[$firstFail..([Math]::Min($all.Count - 1, $firstFail + 40))]
-              foreach ($l in $win) { Write-Output "::error title=gate-window::$l" }
             }
             # The gate also writes its section markers to stderr, which is unbuffered
             # and therefore survives a crash. ctest does not merge stderr into the
