@@ -522,6 +522,10 @@ private:
     uint32_t          spec_last_batch_          = 1;
     uint32_t          spec_last_yield_          = 1;
     uint32_t          batch_width_              = 0;   // 0 = single-sequence mode
+    // The width the caller ASKED for on the current batch, when it had to be fitted
+    // down to a divisor of max_seq_len (see batch_begin). 0 = the request was honoured
+    // exactly. Diagnostics only: nothing on the hot path reads it.
+    uint32_t          batch_width_fitted_       = 0;
     // When true, a multi-sequence batch reuses weight ROWS but executes the same
     // gemv_rows kernel the single-sequence path uses, so batch results are
     // bit-identical to running each sequence alone on EVERY backend. Set while

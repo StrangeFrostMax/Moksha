@@ -1143,6 +1143,24 @@ struct CoScheduler {
     Slot slots_[4];
     uint32_t resident_ = 0;
 
+    // Left-rotate slots_[0..n) by `by`, i.e. A B C D with by=2 -> C D A B, keeping the
+    // first `n-by` entries in place. Uses move assignment only, so StringBuilder's
+    // owned buffer transfers rather than aliasing. n is at most 4 here.
+    void rotate_slots_left(uint32_t by, uint32_t n) noexcept {
+        if (by == 0 || by >= n) return;
+        for (uint32_t start = 0; start < by; ++start) {
+            Slot tmp = std::move(slots_[start]);
+            uint32_t i = start;
+            for (;;) {
+                const uint32_t src = i + by;
+                if (src >= n) break;
+                slots_[i] = std::move(slots_[src]);
+                i = src;
+            }
+            slots_[i] = std::move(tmp);
+        }
+    }
+
     explicit CoScheduler(OpenAIServer& srv) noexcept : s_(srv) {}
 
     uint32_t width() const noexcept {
@@ -1572,23 +1590,58 @@ struct CoScheduler {
             return;
         }
 
+        // The engine may have accepted a NARROWER batch than requested. `batch_begin`
+        // fits the width down to a divisor of the context length, because the KV
+        // allocation must split evenly: with a 4096-token context, three concurrent
+        // requests used to make batch_begin fail outright and answer all three with an
+        // error (4096 % 3 != 0). It now serves them two-at-a-time instead. Everything
+        // below must therefore use the width the engine actually accepted -- using the
+        // resident count would index slots that were never selected.
+        const uint32_t W_eff = moksha_batch_width(s_.ctx_);
+        if (W_eff < 2 || W_eff > W) {
+            // Defensive: the engine should never widen, and a width below 2 means
+            // batching is not in effect at all.
+            for (uint32_t i = 0; i < W; ++i) slots_[i].failed = true;
+            moksha_batch_end(s_.ctx_);
+            return;
+        }
+        if (W_eff != W) {
+            std::fprintf(stderr,
+                         "[moksha-serve] batch width %u -> %u (context must divide evenly; "
+                         "requests beyond %u wait for the next batch)\n",
+                         W, W_eff, W_eff);
+            std::fflush(stderr);
+        }
+        // Requests that did not fit this batch stay resident for the next cycle.
+        //
+        // NOT a memmove: Slot owns a StringBuilder (malloc'd `buf`) and memmoving it
+        // would duplicate the pointer, leak the overwritten one and double-free on
+        // teardown. Rotate instead -- A B C D -> C D A B -- which uses only the
+        // compiler-generated move assignment and so transfers ownership correctly.
+        // rotate() is std::rotate's forward-iterator form (cycles + swaps), and Slot is
+        // trivially move-assignable apart from the owning StringBuilder.
+        if (W_eff < resident_) {
+            rotate_slots_left(W_eff, resident_);
+            resident_ = W_eff;
+        }
+
         const uint32_t V     = moksha_vocab_size(s_.ctx_);
         const uint32_t max_c = moksha_max_context(s_.ctx_);
         const int32_t  eos   = moksha_eos_token(s_.ctx_);
 
         float* logits = static_cast<float*>(
-            std::malloc(static_cast<size_t>(W) * V * sizeof(float)));
+            std::malloc(static_cast<size_t>(W_eff) * V * sizeof(float)));
         float* one = static_cast<float*>(std::malloc(static_cast<size_t>(V) * sizeof(float)));
         if (!logits || !one) {
             std::free(logits);
             std::free(one);
             moksha_batch_end(s_.ctx_);
-            for (uint32_t i = 0; i < W; ++i) slots_[i].failed = true;
+            for (uint32_t i = 0; i < resident_; ++i) slots_[i].failed = true;
             return;
         }
 
         // --- prefill each slot on its own (unchanged single-sequence routine) ---
-        for (uint32_t i = 0; i < W; ++i) {
+        for (uint32_t i = 0; i < W_eff; ++i) {
             Slot& s = slots_[i];
             if (s.prep.n_prompt >= max_c) { s.failed = true; s.finished = true; continue; }
 
@@ -1596,7 +1649,7 @@ struct CoScheduler {
                                                  : s_.opts_.default_max_tokens;
             if (want > s_.opts_.max_tokens_cap) want = s_.opts_.max_tokens_cap;
             // Leave room for this slot's own generation inside ITS window.
-            const uint32_t room = max_c / W;
+            const uint32_t room = max_c / W_eff;
             if (s.prep.n_prompt + want >= room) {
                 want = (room > s.prep.n_prompt + 1u) ? (room - s.prep.n_prompt - 1u) : 1u;
             }
@@ -1623,7 +1676,7 @@ struct CoScheduler {
         char    text[4096];
         for (;;) {
             bool any = false;
-            for (uint32_t i = 0; i < W; ++i) {
+            for (uint32_t i = 0; i < W_eff; ++i) {
                 if (!slots_[i].finished) { any = true; break; }
             }
             if (!any) break;
@@ -1631,20 +1684,20 @@ struct CoScheduler {
             // A finished slot still has to supply a position; reuse its last token so
             // the KV it appends is a plausible continuation rather than padding noise
             // that could perturb a shared MoE routing decision.
-            for (uint32_t i = 0; i < W; ++i) {
+            for (uint32_t i = 0; i < W_eff; ++i) {
                 step_toks[i] = slots_[i].finished ? (slots_[i].cur >= 0 ? slots_[i].cur : 0)
                                                   : slots_[i].cur;
             }
 
             const uint32_t advanced = moksha_batch_decode_step(s_.ctx_, step_toks, logits);
-            if (advanced != W) {
-                for (uint32_t i = 0; i < W; ++i) {
+            if (advanced != W_eff) {
+                for (uint32_t i = 0; i < W_eff; ++i) {
                     if (!slots_[i].finished) slots_[i].failed = true;
                 }
                 break;
             }
 
-            for (uint32_t i = 0; i < W; ++i) {
+            for (uint32_t i = 0; i < W_eff; ++i) {
                 Slot& s = slots_[i];
                 if (s.finished) continue;
                 float* lgt = logits + static_cast<size_t>(i) * V;

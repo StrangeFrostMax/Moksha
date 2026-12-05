@@ -189,6 +189,7 @@ foreach(t
     test_gateZ_sealkv_block_mean
     test_gateAA_ram_budget
     test_gateAB_ring_depth
+    test_gateAC_batch_width_fit
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
