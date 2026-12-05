@@ -101,7 +101,8 @@ TOOLS := \
 	$(BIN_DIR)/moksha-locality-probe \
 	$(BIN_DIR)/moksha-ee-probe \
 	$(BIN_DIR)/moksha-batch-bench \
-	$(BIN_DIR)/moksha-eval
+	$(BIN_DIR)/moksha-eval \
+	$(BIN_DIR)/moksha-ppl-trace
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
 ifeq ($(UNAME_S),Linux)
@@ -208,6 +209,10 @@ $(BIN_DIR)/moksha-ee-probe: tools/moksha_ee_probe.cpp $(LIB_MOKSHA)
 
 $(BIN_DIR)/moksha-batch-bench: tools/moksha_batch_bench.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $(OPT_FLAGS) $(EXTRA_CXXFLAGS) -o $@ $< $(LIB_MOKSHA) $(LDFLAGS) $(EXTRA_LDFLAGS)
+
+$(BIN_DIR)/moksha-ppl-trace: tools/moksha_ppl_trace.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/moksha-eval: tools/moksha_eval.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $(OPT_FLAGS) $(EXTRA_CXXFLAGS) -o $@ $< $(LIB_MOKSHA) $(LDFLAGS) $(EXTRA_LDFLAGS)

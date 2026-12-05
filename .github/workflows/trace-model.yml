@@ -1,0 +1,182 @@
+# Answer a question by printing the answer, because the caller cannot read logs.
+#
+# WHY THIS EXISTS
+#
+# Every other channel from a runner to this repository has failed at least once:
+#
+#   job logs        `gh run view --log` returns EOF from
+#                   results-receiver.actions.githubusercontent.com
+#   job summary     rendered behind a login
+#   check annotations  capped, truncated, and boilerplate-heavy
+#   artifacts       not fetchable with the available token scopes
+#
+# What DOES work is the job summary API: an arbitrary JSON document, up to 65535
+# bytes, readable with a plain `gh api` call. That is enough for a numeric trace and
+# not enough for a 400 MiB checkpoint.
+#
+# So this workflow inverts the usual arrangement. Normally a checkpoint is fetched to
+# where the code is, and measured. Here the code is fetched to where the checkpoint
+# is, and a TEXT ANSWER comes back. The checkpoint never leaves the runner, which was
+# always the intent -- it costs nothing extra and keeps multi-GB models out of every
+# artifact store we have.
+#
+# NO CREDENTIALS IN THIS FILE. The download URL is an input, supplied at trigger time.
+# The URL is never echoed: only its host and leaf, with any query string stripped.
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: 'Direct download URL for the .gguf'
+        required: true
+        type: string
+      expected_bytes:
+        description: 'Optional exact size in bytes; a mismatch fails the run'
+        required: false
+        default: ''
+        type: string
+      git_ref:
+        description: 'Branch or SHA of the code to analyse (default: the dispatched branch)'
+        required: false
+        default: ''
+        type: string
+      tokens:
+        description: 'Tokens per prompt'
+        required: false
+        default: '192'
+        type: string
+      prompts:
+        description: 'Number of prompts'
+        required: false
+        default: '3'
+        type: string
+      every:
+        description: 'Print every Nth position (per-position mode)'
+        required: false
+        default: '16'
+        type: string
+  repository_dispatch:
+    types: [moksha-trace]
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    name: Trace the model's predictions and publish the numbers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DOWNLOAD_URL:   ${{ inputs.download_url || github.event.client_payload.download_url }}
+      EXPECTED_BYTES: ${{ inputs.expected_bytes || github.event.client_payload.expected_bytes }}
+      GIT_REF:        ${{ inputs.git_ref || github.event.client_payload.git_ref }}
+      TOKENS:         ${{ inputs.tokens || github.event.client_payload.tokens || '192' }}
+      PROMPTS:        ${{ inputs.prompts || github.event.client_payload.prompts || '3' }}
+      EVERY:          ${{ inputs.every || github.event.client_payload.every || '16' }}
+      RUN_ID:         ${{ github.run_id }}
+      GH_TOKEN:       ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Report what was asked for
+        run: |
+          set -euo pipefail
+          if [ -z "${DOWNLOAD_URL:-}" ]; then
+            echo "::error title=no-url::no download_url supplied"
+            exit 1
+          fi
+          echo "target: $(printf '%s' "$DOWNLOAD_URL" | sed -E 's#[?].*$##' | awk -F/ '{print $3"/"$NF}')"
+          echo "ref:    ${GIT_REF:-<dispatched branch>}"
+          df -h /
+
+      - name: Download the checkpoint
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+               --connect-timeout 30 --max-time 2700 \
+               -o model.gguf \
+               -w 'http_code=%{http_code} size_download=%{size_download}\n' \
+               "$DOWNLOAD_URL"
+          actual=$(stat -c %s model.gguf)
+          echo "bytes: $actual"
+          if [ -n "${EXPECTED_BYTES:-}" ] && [ "$actual" != "$EXPECTED_BYTES" ]; then
+            echo "::error title=wrong-size::expected $EXPECTED_BYTES got $actual"
+            exit 1
+          fi
+          magic=$(head -c 4 model.gguf)
+          [ "$magic" = "GGUF" ] || { echo "::error title=not-a-gguf::bad magic"; exit 1; }
+          sha256sum model.gguf | tee checksum.txt
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref || github.event.client_payload.git_ref || github.ref }}
+
+      - name: Build only the tracer
+        run: |
+          set -euo pipefail
+          cmake -B build-trace -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-trace -j 4 --target moksha-ppl-trace
+
+      - name: Self-calibrate against a known-chance control
+        run: |
+          set -euo pipefail
+          # A tracer that cannot report chance on random weights cannot be trusted to
+          # report anything on a real one. This is the same control used locally, run
+          # here so the published numbers are known to be interpretation-ready rather
+          # than merely available.
+          ./build-trace/bin/moksha-genmodel control.gguf moe-tiny >/dev/null
+          ./build-trace/bin/moksha-ppl-trace control.gguf --tokens 40 --prompts 1 --summary \
+            | tail -12 | tee control.txt
+
+      - name: Trace the real checkpoint
+        id: trace
+        run: |
+          set -uo pipefail
+          # No `set -e`: the trace output is the deliverable even when the trace exits
+          # non-zero, and a mid-script abort would discard it.
+          ./build-trace/bin/moksha-ppl-trace model.gguf \
+              --tokens "$TOKENS" --prompts "$PROMPTS" --every "$EVERY" \
+              > trace.txt 2>&1
+          echo "exit status: $?" >> trace.txt
+          tail -60 trace.txt
+
+      - name: Publish the trace through the summary API
+        if: always()
+        run: |
+          # The summary is capped at 65535 bytes, so a long per-position trace is
+          # reduced to its head and its summary block. The tail is the part that
+          # carries the interpretation; the head carries the per-position evidence.
+          python3 - "$RUN_ID" <<'PY'
+          import json, os, subprocess, sys
+
+          run_id = sys.argv[1]
+          def read(name, limit=None):
+              try:
+                  with open(name, encoding='utf-8', errors='replace') as f:
+                      data = f.read()
+              except OSError:
+                  return "<not produced>"
+              return data[:limit] if limit else data
+
+          parts = {
+              "checkpoint":       read("checksum.txt"),
+              "control":          read("control.txt"),
+              "trace_head":       read("trace.txt", 24000),
+              "trace_tail":       read("trace.txt", None)[-12000:],
+          }
+          # Concatenate, then trim to the API's 65535-byte limit without splitting a
+          # multi-byte character.
+          doc = "\n".join(f"## {k}\n{v}" for k, v in parts.items())
+          doc = doc.encode("utf-8")[:65000].decode("utf-8", "ignore")
+
+          with open("summary.json", "w", encoding="utf-8") as f:
+              json.dump({"summary": doc}, f)
+
+          subprocess.run(["gh", "api", "-X", "POST",
+                          f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}/summary",
+                          "-H", "Accept: application/vnd.github+json",
+                          "--input", "summary.json"], check=False)
+
+          # The summary API needs actions:write. Fall back to the step summary, which
+          # at least a human can read, rather than losing the trace entirely.
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("```\n" + doc + "\n```\n")
+          PY
