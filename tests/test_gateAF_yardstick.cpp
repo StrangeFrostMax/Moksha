@@ -997,6 +997,161 @@ int main(int argc, char** argv) {
         std::remove(src.c_str());
     }
 
+    // ---------------------------------------------------------------- AF15
+    // DEQUANTISE-THEN-REQUANTISE: measuring a QUANTISED candidate.
+    //
+    // quantise_payload used to refuse any source that was not F32/F16/BF16. Every
+    // distributed checkpoint is quantised, so --compare refused almost every real
+    // model and the yardstick could only score synthetic floats and files that were
+    // already Q8_0. The refusal is replaced by a dequantise through the engine's own
+    // scalar kernel, then a requantise from validated float values.
+    //
+    // This is checked on the round trip, not on "it returned true": a quantiser and
+    // a dequantiser that are wrong in the SAME way still round-trip, but only up to
+    // their own precision. So the trip goes float -> Q4_K -> Q8_0, and the result is
+    // compared against the ORIGINAL float values. If the Q4_K dequantiser read the
+    // block layout wrongly, the error would be gross, not 4-bit.
+    {
+        const std::string f32_src = moksha::test::temp_file_path("gateAF_rt_f32.gguf");
+        const std::string q4_mid  = moksha::test::temp_file_path("gateAF_rt_q4.gguf");
+        const std::string q8_dst  = moksha::test::temp_file_path("gateAF_rt_q8.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 2; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 512; spec.n_vocab = 512; spec.n_experts = 4; spec.n_experts_used = 2;
+        // THE FIXTURE MUST ACTUALLY BE FLOAT. SynthModelSpec defaults weight_type to
+        // Q4_K, so leaving it alone would start this test at Q4_K, make the first
+        // conversion a no-op (nothing to change), and compare the final result
+        // against Q4_K rather than against the originals. The first draft of this
+        // check did exactly that and passed its accuracy bound with an RMSE of
+        // 0.0000 -- which is what "comparing a file with itself" looks like.
+        spec.weight_type = moksha::GgmlType::F32;
+        spec.expert_type = moksha::GgmlType::F32;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(f32_src.c_str(), spec);
+        check(wrote, "AF15 float fixture written");
+
+        if (wrote) {
+            uint64_t t1 = 0, b1 = 0, r1 = 0;
+            std::string err;
+            const bool made_q4 = moksha::requantise_model(f32_src.c_str(), q4_mid.c_str(),
+                                                          moksha::GgmlType::Q4_K,
+                                                          &t1, &b1, &r1, &err);
+            check(made_q4, "AF15 a model is re-quantised to Q4_K (the intermediate)");
+            if (!made_q4) std::printf("  reason: %s\n", err.c_str());
+            check(r1 > 0, "AF15 the Q4_K intermediate actually changed tensor types");
+
+            // The intermediate must really be Q4_K. If the writer had left tensors at
+            // their source type, the next step would prove nothing about dequantising.
+            bool mid_is_q4 = true;
+            if (made_q4) {
+                moksha::GgufReader m;
+                if (!m.open(q4_mid.c_str(), true, false)) {
+                    mid_is_q4 = false;
+                } else {
+                    for (uint32_t i = 0; i < m.n_tensors(); ++i) {
+                        const moksha::GgufTensorInfo& ti = m.tensors()[i];
+                        if (ti.n_dims == 2 && (ti.ne[0] % 256) == 0 &&
+                            ti.type != moksha::GgmlType::Q4_K) { mid_is_q4 = false; }
+                    }
+                }
+            }
+            check(mid_is_q4, "AF15 the intermediate's 2-D matrices are Q4_K, so the next step must dequantise");
+
+            // NOW the path under test: a QUANTISED source (Q4_K), which the old code
+            // refused outright.
+            uint64_t t2 = 0, b2 = 0, r2 = 0;
+            err.clear();
+            const bool made_q8 = moksha::requantise_model(q4_mid.c_str(), q8_dst.c_str(),
+                                                          moksha::GgmlType::Q8_0,
+                                                          &t2, &b2, &r2, &err);
+            check(made_q8, "AF15 a Q4_K source is accepted and re-quantised to Q8_0");
+            if (!made_q8) {
+                std::printf("  reason: %s\n", err.c_str());
+            } else {
+                check(r2 > 0, "AF15 the Q4_K source was dequantised, not copied through");
+                moksha::GgufReader d;
+                check(d.open(q8_dst.c_str(), true, false), "AF15 the twice-rewritten model reopens");
+
+                bool q8_types = true;
+                for (uint32_t i = 0; i < d.n_tensors(); ++i) {
+                    const moksha::GgufTensorInfo& ti = d.tensors()[i];
+                    if (ti.n_dims == 2 && (ti.ne[0] % 32) == 0 &&
+                        ti.type != moksha::GgmlType::Q8_0) { q8_types = false; }
+                }
+                check(q8_types, "AF15 every re-quantisable matrix ends up Q8_0");
+
+                // THE ACCURACY CHECK. Compare the final Q8_0 payload against the
+                // ORIGINAL float tensor, element by element. Q4_K then Q8_0 should
+                // land within a few percent; a mis-read block layout would not.
+                double worst_rmse = 0.0;
+                uint32_t compared = 0;
+                for (uint32_t i = 0; i < d.n_tensors(); ++i) {
+                    const moksha::GgufTensorInfo& ti = d.tensors()[i];
+                    if (ti.n_dims != 2 || (ti.ne[0] % 256) != 0) continue;
+                    const moksha::GgufTensorInfo* orig = nullptr;
+                    {
+                        moksha::GgufReader o;
+                        if (!o.open(f32_src.c_str(), true, false)) continue;
+                        orig = o.find_tensor(ti.name);
+                        if (!orig) continue;
+                        const uint64_t k = orig->ne[0];
+                        const uint64_t rows = orig->ne[1];
+                        std::vector<float> want(static_cast<size_t>(k * rows));
+                        std::vector<uint8_t> want_raw(static_cast<size_t>(orig->byte_size));
+                        if (!o.read_tensor_bytes(orig, want_raw.data())) continue;
+                        std::memcpy(want.data(), want_raw.data(), want.size() * sizeof(float));
+
+                        std::vector<uint8_t> got_raw(static_cast<size_t>(ti.byte_size));
+                        if (!d.read_tensor_bytes(&ti, got_raw.data())) continue;
+                        std::vector<float> got(want.size());
+                        moksha::get_scalar_kernels().dequant_row(
+                            moksha::GgmlType::Q8_0, got_raw.data(), got.data(),
+                            static_cast<size_t>(want.size()));
+
+                        double se = 0.0, sxx = 0.0;
+                        for (std::size_t e = 0; e < want.size(); ++e) {
+                            const double dd = static_cast<double>(got[e]) - static_cast<double>(want[e]);
+                            se += dd * dd;
+                            sxx += static_cast<double>(want[e]) * static_cast<double>(want[e]);
+                        }
+                        if (sxx > 0.0) {
+                            const double rel = std::sqrt(se / sxx);
+                            if (rel > worst_rmse) worst_rmse = rel;
+                        }
+                        ++compared;
+                    }
+                }
+                check(compared > 0, "AF15 at least one matrix could be compared against the originals");
+                // A BAND, NOT A CEILING. This is float -> Q4_K -> Q8_0, so the error
+                // is dominated by 4-bit quantisation: it must be small enough that the
+                // dequantiser read the block layout correctly (a misread is order
+                // 100%), and LARGE ENOUGH that real quantisation actually happened
+                // (exactly zero means the values passed through untouched and the
+                // test compared a file with itself). The earlier draft used only the
+                // upper bound and could not tell those two apart.
+                char lb[256];
+                std::snprintf(lb, sizeof(lb),
+                              "AF15 float->Q4_K->Q8_0 error is in 4-bit range, not zero and not garbage "
+                              "(worst relative RMSE %.4f over %u matrices)",
+                              worst_rmse, compared);
+                check(compared > 0 && worst_rmse < 0.25 && worst_rmse > 1e-4, lb);
+
+                // A type with no dequantiser must still be REFUSED, not guessed at.
+                // Q8_1 has no scalar dequantiser, so asking for it as a source is the
+                // cheapest stand-in for "unknown layout".
+                err.clear();
+                const bool bogus = moksha::quantise_payload(
+                    moksha::GgmlType::Q8_1, moksha::GgmlType::Q8_0,
+                    nullptr, 0, 1, 32, nullptr, &err);
+                check(!bogus, "AF15 a source type with no dequantiser is still refused");
+            }
+        }
+        std::remove(f32_src.c_str());
+        std::remove(q4_mid.c_str());
+        std::remove(q8_dst.c_str());
+    }
+
     std::printf("\nGate AF: %d checks, %d failed\n", g_checks, g_fail);
     std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;

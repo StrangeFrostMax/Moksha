@@ -293,9 +293,36 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
         return true;
     }
 
-    if (src_type != GgmlType::F32 && src_type != GgmlType::F16 && src_type != GgmlType::BF16) {
-        if (err) *err = "only F32/F16/BF16 sources can be transcoded to another type";
-        return false;
+    // A QUANTISED SOURCE IS DEQUANTISED, NOT REFUSED.
+    //
+    // This used to refuse anything that was not F32/F16/BF16, on the grounds that
+    // "silently treating it as F32 when it is not would produce a plausible-looking
+    // wrong file". That fear was correct; the conclusion was not. There is a third
+    // option between refusing and guessing -- dequantise through the same scalar
+    // kernel the engine already trusts for that type, then requantise from
+    // validated float values.
+    //
+    // The old refusal made the yardstick unable to measure almost anything real.
+    // Every distributed checkpoint is quantised (Q4_K_M, Q6_K, PTQ1_0, Q2_K...), so
+    // --compare refused all of them and only a synthetic float model or an already-
+    // Q8_0 file could be scored. A quality instrument that cannot be pointed at a
+    // real quant is not an instrument.
+    const bool src_is_float = (src_type == GgmlType::F32 || src_type == GgmlType::F16 ||
+                               src_type == GgmlType::BF16);
+    if (!src_is_float) {
+        // The source must tile the row exactly: whole blocks, no remainder. A row
+        // that is not a multiple of the source block size cannot be decoded by a
+        // block-granular dequantiser at all, and the byte geometry below would
+        // silently describe fewer elements than the tensor claims.
+        const size_t src_bs = ggml_blck_size(src_type);
+        if (src_bs == 0) {
+            if (err) *err = "source type has no block geometry";
+            return false;
+        }
+        if ((k % src_bs) != 0) {
+            if (err) *err = "source inner dimension is not a multiple of its block size";
+            return false;
+        }
     }
 
     // ggml_row_bytes() TRUNCATES k/block_size, so a row whose inner dimension is
@@ -310,11 +337,12 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 
     dst->resize(dst_rb * static_cast<size_t>(rows));
     std::vector<float> row_f32(k);
+    const DequantRowFn dequant = get_scalar_kernels().dequant_row;
     for (uint32_t r = 0; r < rows; ++r) {
         const uint8_t* s = src + static_cast<size_t>(r) * src_rb;
         if (src_type == GgmlType::F32) {
             std::memcpy(row_f32.data(), s, k * sizeof(float));
-        } else {
+        } else if (src_type == GgmlType::F16 || src_type == GgmlType::BF16) {
             uint16_t h = 0;
             for (uint32_t j = 0; j < k; ++j) {
                 std::memcpy(&h, s + j * 2, 2);
@@ -326,6 +354,11 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
                     std::memcpy(&row_f32[j], &bits, 4);
                 }
             }
+        } else {
+            // The engine's own scalar dequantiser for this type -- the same one the
+            // reference kernels use in every comparison, not a second implementation
+            // that could disagree with it.
+            dequant(src_type, s, row_f32.data(), k);
         }
         quantize_f32_to_ggml_row(dst_type, row_f32.data(),
                                  dst->data() + static_cast<size_t>(r) * dst_rb, k);
@@ -336,8 +369,9 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 // ---------------------------------------------------------------------------
 // write_q8_reference
 // ---------------------------------------------------------------------------
-bool write_q8_reference(const char* src_path, const char* dst_path,
-                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err) {
+bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_type,
+                      uint64_t* out_tensors, uint64_t* out_bytes,
+                      uint64_t* out_requantised, std::string* err) {
     GgufReader src;
     if (!src.open(src_path, /*enable_mmap=*/true, /*try_direct_io=*/false)) {
         if (err) *err = std::string("cannot open '") + src_path + "'";
@@ -370,8 +404,9 @@ bool write_q8_reference(const char* src_path, const char* dst_path,
     w.ensure_alignment_kv(src.alignment());
 
     const GgufTensorInfo* tis = src.tensors();
-    const size_t q8_bs = ggml_blck_size(GgmlType::Q8_0);
+    const size_t dst_bs = ggml_blck_size(dst_type);
     uint64_t total = 0;
+    uint64_t n_requantised = 0;
 
     for (uint32_t i = 0; i < src.n_tensors(); ++i) {
         const GgufTensorInfo& ti = tis[i];
@@ -391,17 +426,18 @@ bool write_q8_reference(const char* src_path, const char* dst_path,
         // is a norm or a bias and keeps its type: re-encoding a norm would change
         // the model rather than its precision, and a "reference" that differs in
         // more than precision is not a reference.
-        if (ti.n_dims == 2 && q8_bs != 0 && (ti.ne[0] % q8_bs) == 0) {
+        if (ti.n_dims == 2 && dst_bs != 0 && (ti.ne[0] % dst_bs) == 0) {
             std::vector<uint8_t> q8;
             std::string perr;
-            if (!quantise_payload(ti.type, GgmlType::Q8_0, raw.data(), raw.size(),
+            if (!quantise_payload(ti.type, dst_type, raw.data(), raw.size(),
                                   static_cast<uint32_t>(ti.ne[1]),
                                   static_cast<uint32_t>(ti.ne[0]), &q8, &perr)) {
                 if (err) *err = std::string("tensor '") + ti.name + "': " + perr;
                 return false;
             }
-            t.type = GgmlType::Q8_0;
+            t.type = dst_type;
             total += q8.size();
+            if (ti.type != dst_type) ++n_requantised;
             w.add_tensor(t, std::move(q8));
         } else {
             total += raw.size();
@@ -411,9 +447,17 @@ bool write_q8_reference(const char* src_path, const char* dst_path,
 
     if (!w.write(dst_path, err)) return false;
 
-    if (out_tensors) *out_tensors = src.n_tensors();
-    if (out_bytes)   *out_bytes   = total;
+    if (out_tensors)    *out_tensors    = src.n_tensors();
+    if (out_bytes)      *out_bytes      = total;
+    if (out_requantised) *out_requantised = n_requantised;
     return true;
+}
+
+// The yardstick's reference: this general rewriter, pointed at Q8_0.
+bool write_q8_reference(const char* src_path, const char* dst_path,
+                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err) {
+    return requantise_model(src_path, dst_path, GgmlType::Q8_0,
+                            out_tensors, out_bytes, nullptr, err);
 }
 
 } // namespace moksha
