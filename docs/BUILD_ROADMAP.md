@@ -289,7 +289,12 @@ unreliable (~40-50% noise), so only correctness/parity is reported from this env
 `scripts/real_model_matrix.sh` drives every real checkpoint in the workspace and
 compares output **byte-for-byte** between configurations, so "works" means
 identical text or an identical route digest -- not a zero exit code.
-Result: **21/21 checks pass** across 3 dense + 1 routed-expert checkpoint.
+
+> **The `21/21` total is withdrawn.** The script was found to report `PASS` on checkpoints it never
+> opened: a failed capture entered the comparison as if it had decoded, and two identical error
+> messages compared equal. Five passes were reproduced against a single file of random bytes. The
+> script is fixed, but the total has not been re-measured on the real checkpoints.
+> See `TEST_PLAN_AND_STATUS.md` §1.H2 for the reproduction and §5 for what is verified instead.
 
 Dense (Q4_K_M, Q6_K, Q3_K_M TinyLlama):
 
