@@ -222,6 +222,7 @@ $(BIN_DIR)/moksha-locality-probe: tools/moksha_locality_probe.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/moksha-genmodel: tools/moksha_genmodel.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)

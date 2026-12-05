@@ -111,14 +111,32 @@ jobs:
 
       - name: Build the tracer and the model generator
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # Two failures in this step already cost a whole round trip each, and both
+          # were invisible because the job log is unretrievable: exit 127 for asking
+          # cmake to build a target it does not have, then exit 2 from a Makefile rule
+          # that did not create its own output directory. Neither said why in the only
+          # place I could read -- the exit code.
+          #
+          # So each command's output is captured, and on failure the last lines are
+          # emitted as an annotation. A build step that cannot say what it built is a
+          # build step that costs a round trip every time it fails.
+          fail=0
+
+          out=$(cmake -B build-trace -DCMAKE_BUILD_TYPE=Release 2>&1); rc=$?
+          if [ $rc -ne 0 ]; then echo "::error title=cmake-configure::$(printf '%s' "$out" | tail -6)"; fail=1; fi
+
+          out=$(cmake --build build-trace -j 4 --target moksha-ppl-trace 2>&1); rc=$?
+          if [ $rc -ne 0 ]; then echo "::error title=cmake-build-trace::$(printf '%s' "$out" | tail -8)"; fail=1; fi
+
           # moksha-genmodel is a Makefile-only target -- CMakeLists.txt has no rule for
-          # it. Asking cmake for it by name fails the build, which is what happened on
-          # the first run of this workflow. Build it from the Makefile, where it exists,
-          # rather than adding a CMake rule to satisfy one diagnostic workflow.
-          cmake -B build-trace -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-trace -j 4 --target moksha-ppl-trace
-          make -j 2 build/bin/moksha-genmodel
+          # it. Build it where it exists rather than adding a CMake rule to satisfy one
+          # diagnostic workflow.
+          out=$(make -j 2 build/bin/moksha-genmodel 2>&1); rc=$?
+          if [ $rc -ne 0 ]; then echo "::error title=make-genmodel::$(printf '%s' "$out" | tail -8)"; fail=1; fi
+
+          ls -l build-trace/bin/moksha-ppl-trace build/bin/moksha-genmodel 2>&1 || fail=1
+          exit $fail
 
       - name: Self-calibrate against a known-chance control
         run: |
