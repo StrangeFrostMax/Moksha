@@ -1,0 +1,128 @@
+name: Fetch and measure a checkpoint (manual)
+
+# WHY THIS EXISTS
+#
+# The sandbox this repository is developed in has an egress allowlist: github.com,
+# pypi.org and registry.npmjs.org resolve and complete a TLS handshake; every other
+# host fails at SSL_connect. That is enough for development and not enough to
+# retrieve a model checkpoint, which is the one thing standing between the P2
+# yardstick and a real perplexity number.
+#
+# A GitHub Actions runner has unrestricted egress. So the runner fetches, measures,
+# and publishes the MEASUREMENT to the run summary. It deliberately does not keep
+# the checkpoint.
+#
+# NO CREDENTIALS IN THIS FILE. The download URL is a `workflow_dispatch` input, so
+# it is supplied at trigger time and is never committed. That is not a detail: a
+# signed transfer URL is a bearer credential, this repository is public, and
+# anything in a workflow file is world-readable the moment it is pushed.
+#
+# The token is visible in the run's inputs. It expires. Treat any run that used one
+# as public, and do not reuse a download link afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: 'Direct download URL for the .gguf (any host the runner can reach)'
+        required: true
+        type: string
+      tokens:
+        description: 'Tokens per prompt for --compare'
+        required: false
+        default: '1000'
+        type: string
+      prompts:
+        description: 'Number of prompts for --compare'
+        required: false
+        default: '5'
+        type: string
+      corpus:
+        description: 'Optional: URL of a text corpus to train a vocabulary from (enables the corpus mode)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Fetch checkpoint and run the P2 protocol
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report the runner's disk before anything large lands
+        run: df -h /
+
+      - name: Download the checkpoint
+        env:
+          URL: ${{ inputs.download_url }}
+        run: |
+          set -euo pipefail
+          # -L follows the redirect chain most file hosts use. --retry is here
+          # because a single dropped connection on a multi-GB transfer should not
+          # cost the whole run.
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+               --connect-timeout 30 --max-time 2700 \
+               -o model.gguf "$URL"
+          ls -l model.gguf
+          df -h /
+
+      - name: Verify it is a GGUF before spending a build on it
+        run: |
+          set -euo pipefail
+          # A failed download that produced an HTML error page would otherwise
+          # surface as a mysterious engine refusal much later.
+          magic=$(head -c 4 model.gguf)
+          if [ "$magic" != "GGUF" ]; then
+            echo "::error title=not-a-gguf::the download does not begin with the GGUF magic; it is not a model"
+            head -c 400 model.gguf | tr -d '\0' || true
+            exit 1
+          fi
+          echo "GGUF magic present"
+
+      - name: Build the engine and the yardstick
+        run: |
+          set -euo pipefail
+          cmake -B build-real -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-real -j 4 --target moksha-eval
+
+      - name: Model geometry (the header, before any inference)
+        run: |
+          set -euo pipefail
+          ./build-real/bin/moksha-eval --quant-rmse > /dev/null && echo "instrument self-calibrates"
+          # --compare prints the architecture and vocabulary it found; a short run
+          # is the cheapest way to get the header facts into the log.
+          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 || true
+
+      - name: The P2 protocol
+        env:
+          TOKENS: ${{ inputs.tokens }}
+          PROMPTS: ${{ inputs.prompts }}
+          CORPUS: ${{ inputs.corpus }}
+        run: |
+          set -euo pipefail
+          args=(--compare model.gguf --tokens "$TOKENS" --prompts "$PROMPTS")
+          if [ -n "${CORPUS:-}" ]; then
+            curl -fSL --retry 3 -o corpus.txt "$CORPUS"
+            wc -c corpus.txt
+            args+=(--corpus corpus.txt)
+          fi
+          /usr/bin/time -v ./build-real/bin/moksha-eval "${args[@]}" 2>&1 | tee result.txt
+
+      - name: Publish the measurement
+        if: always()
+        run: |
+          {
+            echo "## checkpoint"
+            echo '```'
+            ls -l model.gguf 2>/dev/null || echo "no file"
+            echo '```'
+            echo "## result"
+            echo '```'
+            cat result.txt 2>/dev/null || echo "no result produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

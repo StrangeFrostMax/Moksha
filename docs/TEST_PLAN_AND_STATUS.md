@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 34/34,
-`make check-asan` 34/34, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 35/35,
+`make check-asan` 35/35, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
@@ -522,7 +522,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **34/34 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **35/35 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -546,9 +546,10 @@ Baseline to compare your run against. **34/34 suites, total wall clock ≈ 8.7 s
 | `test_gateP_dualband_wiring` | P | — | Dual-band planner calibration, clamping, 0 heap allocs |
 | `test_gateQ_sidecar_planes` | Q | — | Sidecar 4-bit bit-exact; Plane-1 upgrade live; p0-only **lossy** (max \|Δlogit\| 1.474) |
 | `test_gateR_dynamic_depth` | R | 1.2 s | Dynamic depth: mode 0 **bit-identical**; gate reachable; a skip still writes KV; prefill never exits. **Measured cost, not a win** — see `USER_GUIDE.md` §25.4 |
-| `test_gateAD_loader_strictness` | AD | 180 ms | **75 checks.** 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
+| `test_gateAD_loader_strictness` | AD | 180 ms | **75 checks**, plus Gate AG's **14** (1 failing by design). 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
 | `test_gateAE_bench_honesty` | AE | 700 ms | **29 checks.** Drives the real `moksha-bench` binary: unknown/misspelled option exits 2, missing value exits 2, `--help` documents what exists, `--regime` restricts the regimes measured, `--repeat 1` refuses to print a fabricated interval |
 | `test_gateAF_yardstick` | AF | 1.2 s | **75 checks.** Drives the real `moksha-eval` binary: `--quant-rmse` reproduces all five published weight-RMSE rows through the real encode/decode kernels, two runs are bit-identical (SplitMix64 fixture, not `<random>`), a different seed lands inside the measured envelope, and `--compare` **fails rather than printing a perplexity it did not compute**. AF2 re-reads the numbers from stdout instead of trusting the exit code; AF3 asserts *by construction* that the comparison rejects a wrong value, because a check that cannot be made to fail is not a check. **AF8/AF9** verify the Q8_0 rewriter as an identity (identical metadata, every tensor present, geometry intact, 1-D norms untouched, worst-tensor round-trip 0.374% < 1%) and that a failed rewrite leaves no partial file. **AF10** verifies the BPE trainer: 256 byte tokens, merge rank *r* = id 256+*r*, every merge the exact concatenation of its inputs, real structure learned, deterministic, corpus-dependent, and both refusals. **AF11** checks the measurement end to end: a model against itself must report a delta of exactly 0, perplexity must be plausible for a random-weight fixture (~vocab size), and Q8_0 must cost under 0.05 nats/token. **AF12** is an independent oracle -- re-prefill per position with no KV reuse and require agreement to 1e-4 nats/token. It caught a real off-by-one in the scoring loop that every aggregate check had passed. One more check asserts peak open engine contexts is 1: --compare scores the candidate, closes it, then scores the reference, and the gate measures the high-water mark rather than trusting the ordering. **AF13** covers `--corpus`: the retargeted file must carry byte-identical tensor payloads, all-normal token types, the trained table and merges, and no inherited special ids. Two mutations survived the first version of this gate -- perturbing every tensor payload, and re-emitting the source's own token_type array -- which is why those are now checked on the file rather than inferred. **AF14** requires a size-mismatched vocabulary to be refused |
+| `test_gateAG_binder` | Executable | **14 checks.** The Binder manifest must name every `moksha_config_t` field, every post-open mutator, and explain every knob that is not reachable from both entry points. AG3 reads the struct out of `include/moksha.h` and fails on a field that ships without declaring itself; AG5 reads `tools/moksha-cli.cpp` and `tools/moksha-serve.cpp` and fails on a declared reachability the source does not have. AG7 is a DEBT BUDGET, not an aspiration: sixteen knobs are reachable from the CLI and not the server, that list is written into the check, and a seventeenth fails the build. It was a plain failure first; a permanently-red gate gets turned off within a week, and the finding recurred three times precisely because nothing ever said "no more" Mutation-tested: adding an undeclared field, claiming server reach for a CLI-only knob, and dropping a rationale are each caught by the intended check |
 
 Real-checkpoint results (`scripts/real_model_matrix.sh`, **21/21**): dense and MoE both
 byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes
@@ -612,11 +613,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 34/34 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 35/35 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 34/34 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 35/35 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

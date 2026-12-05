@@ -27,6 +27,7 @@ CORE_SRCS := \
 	src/gguf/gguf_reader.cpp \
 	src/gguf/gguf_writer.cpp \
 	src/gguf/tokenizer_retarget.cpp \
+	src/config/binder.cpp \
 	src/gguf/arch_registry.cpp \
 	src/gguf/bitplane_pack.cpp \
 	src/tokenizer/tokenizer.cpp \
@@ -141,7 +142,11 @@ TESTS := \
 	$(BIN_DIR)/test_gateAC_batch_width_fit \
 	$(BIN_DIR)/test_gateAD_loader_strictness \
 	$(BIN_DIR)/test_gateAE_bench_honesty \
-	$(BIN_DIR)/test_gateAF_yardstick
+	$(BIN_DIR)/test_gateAF_yardstick \
+	$(BIN_DIR)/test_gateAG_binder
+
+# Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
+NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 # Run every recipe line under `bash -eu -o pipefail`.
 #
@@ -223,9 +228,12 @@ $(BIN_DIR)/moksha-serve: tools/moksha_serve.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
+# Every gate also carries an absolute repo root. Gate AG compares the Binder
+# manifest against tools/*.cpp and include/moksha.h, and it must work no matter
+# which directory it is launched from or which build tree produced it.
 $(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) -DMOKSHA_REPO_ROOT='"$(CURDIR)"' $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 # Gate P's P6 replaces global operator new to count heap allocations. No extra link
 # flags are needed; the override lives in the test. (--wrap=malloc was tried first and
@@ -266,12 +274,18 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAD_loader_strictness
 	$(BIN_DIR)/test_gateAE_bench_honesty
 	$(BIN_DIR)/test_gateAF_yardstick
+	$(BIN_DIR)/test_gateAG_binder
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
 
+# -j is not a luxury here. This target rebuilds every gate binary in a separate
+# tree, and the recursive make inherited NO job control, so 35 gates compiled one
+# after another: measured at well over eight minutes of single-core compiling
+# before the first gate even ran. It looked like a hang, and it was reported as
+# one. Parallelism does not change what is built or what is asserted.
 check-asan:
-	$(MAKE) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
+	$(MAKE) -j$(NPROC) BUILD_DIR=build-asan OPT_FLAGS="-O1 -g -fno-omit-frame-pointer" \
 		EXTRA_CXXFLAGS="-fsanitize=address,undefined" \
 		EXTRA_LDFLAGS="-fsanitize=address,undefined" check
 
