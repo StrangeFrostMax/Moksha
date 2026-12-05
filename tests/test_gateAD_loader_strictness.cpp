@@ -68,6 +68,12 @@ namespace {
 int g_fail   = 0;
 int g_checks = 0;
 
+// Flushed per line, not left to exit(). A gate that crashes must still say which
+// check it died on: stdout is block-buffered when redirected to a pipe, so a
+// segfault discards everything written since the last flush and ctest reports the
+// crash with no preceding output at all. That is exactly what happened on the
+// Windows runner -- the gate segfaulted and the eleven assertions before it were
+// lost, so the failure named nothing.
 void check(bool cond, const char* what) {
     ++g_checks;
     if (cond) {
@@ -76,6 +82,7 @@ void check(bool cond, const char* what) {
         std::printf("  [FAIL] %s\n", what);
         ++g_fail;
     }
+    std::fflush(stdout);
 }
 
 moksha::test::SynthModelSpec moe_spec() {
@@ -221,10 +228,8 @@ int main() {
     // that only checks the count would fail the second.
     const char* shexp[] = {"ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"};
     for (const char* leaf : shexp) {
-        std::string path, tname;
         moksha::test::SynthModelSpec s = moe_spec();
         // Tensor names carry the layer index in the writer; build the real one.
-        std::snprintf(tname.empty() ? nullptr : nullptr, 0, "%s", leaf);
         char full[96];
         std::snprintf(full, sizeof(full), "blk.0.%s.weight", leaf);
         std::string p;
@@ -245,7 +250,6 @@ int main() {
             continue;
         }
         check_refusal(label, try_open(p.c_str()), full);
-        (void)path;
     }
 
     // ------------------------------------------------------------- AD4/AD5 dense FFN
@@ -479,7 +483,7 @@ int main() {
             moksha::GgufReader g;
             moksha::ModelHParams hp{};
             auto spec_ptr = std::make_unique<moksha::BindingSpec>();
-        moksha::BindingSpec& spec = *spec_ptr;
+            moksha::BindingSpec& spec = *spec_ptr;
             const bool built = g.open(p.c_str(), true, false) &&
                                moksha::parse_model_hparams(g, &hp) &&
                                moksha::build_binding_spec(g, hp, false, &spec);
@@ -502,6 +506,11 @@ int main() {
         }
     }
 
+    // Print the failure count BEFORE returning either way, and flush. A gate that
+    // exits non-zero with no summary is the pattern this suite is trying to eliminate:
+    // "Gate AC: all checks passed" on the success path only means a failure arrives
+    // as a bare exit status.
     std::printf("\nGate AD: %d checks, %d failed\n", g_checks, g_fail);
+    std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;
 }

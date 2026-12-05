@@ -58,6 +58,12 @@ namespace {
 int g_fail   = 0;
 int g_checks = 0;
 
+// Flushed per line, not left to exit(). A gate that crashes must still say which
+// check it died on: stdout is block-buffered when redirected to a pipe, so a
+// segfault discards everything written since the last flush and ctest reports the
+// crash with no preceding output at all. That is exactly what happened on the
+// Windows runner -- the gate segfaulted and the eleven assertions before it were
+// lost, so the failure named nothing.
 void check(bool cond, const char* what) {
     ++g_checks;
     if (cond) {
@@ -66,6 +72,7 @@ void check(bool cond, const char* what) {
         std::printf("  [FAIL] %s\n", what);
         ++g_fail;
     }
+    std::fflush(stdout);
 }
 
 struct Run {
@@ -284,5 +291,6 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\nGate AE: %d checks, %d failed\n", g_checks, g_fail);
+    std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;
 }
