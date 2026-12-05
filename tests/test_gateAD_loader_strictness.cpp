@@ -74,6 +74,11 @@ int g_checks = 0;
 // crash with no preceding output at all. That is exactly what happened on the
 // Windows runner -- the gate segfaulted and the eleven assertions before it were
 // lost, so the failure named nothing.
+// Also written to stderr with a monotonic sequence number. stdout is block-buffered
+// when redirected and a crash discards it; stderr is not and survives. The sequence
+// number matters because the annotations arrive OUT OF ORDER -- the same section
+// marker appeared twice in one dump -- so "the last line" is ambiguous but "the
+// highest number" is not.
 void check(bool cond, const char* what) {
     ++g_checks;
     if (cond) {
@@ -83,6 +88,7 @@ void check(bool cond, const char* what) {
         ++g_fail;
     }
     std::fflush(stdout);
+    std::fprintf(stderr, "  [%03d] %s %s\n", g_checks, cond ? "PASS" : "FAIL", what);
 }
 
 moksha::test::SynthModelSpec moe_spec() {

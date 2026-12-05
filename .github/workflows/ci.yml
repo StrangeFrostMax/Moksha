@@ -535,8 +535,8 @@ jobs:
               if ($c -match '^\s*\d+ - (\S+) \(SEGFAULT\)') {
                 $name = $Matches[1]
                 Write-Output "::error title=rerun::$name crashed under ctest; re-running it directly for its stderr"
-                & "build-win64/bin/Release/$name.exe" 2>&1 | Select-Object -Last 8 | ForEach-Object {
-                  Write-Output "::error title=stderr::$($_)"
+                & "build-win64/bin/Release/$name.exe" 2>&1 | Select-String -Pattern '\[[0-9]{3}\]' | Select-Object -Last 5 | ForEach-Object {
+                  Write-Output "::error title=lastcheck::$($_)"
                 }
               }
             }
