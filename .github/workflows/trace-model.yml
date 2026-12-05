@@ -109,22 +109,35 @@ jobs:
         with:
           ref: ${{ inputs.git_ref || github.event.client_payload.git_ref || github.ref }}
 
-      - name: Build only the tracer
+      - name: Build the tracer and the model generator
         run: |
           set -euo pipefail
+          # moksha-genmodel is a Makefile-only target -- CMakeLists.txt has no rule for
+          # it. Asking cmake for it by name fails the build, which is what happened on
+          # the first run of this workflow. Build it from the Makefile, where it exists,
+          # rather than adding a CMake rule to satisfy one diagnostic workflow.
           cmake -B build-trace -DCMAKE_BUILD_TYPE=Release
           cmake --build build-trace -j 4 --target moksha-ppl-trace
+          make -j 2 build/bin/moksha-genmodel
 
       - name: Self-calibrate against a known-chance control
         run: |
-          set -euo pipefail
+          set -uo pipefail
           # A tracer that cannot report chance on random weights cannot be trusted to
           # report anything on a real one. This is the same control used locally, run
           # here so the published numbers are known to be interpretation-ready rather
           # than merely available.
-          ./build-trace/bin/moksha-genmodel control.gguf moe-tiny >/dev/null
-          ./build-trace/bin/moksha-ppl-trace control.gguf --tokens 40 --prompts 1 --summary \
-            | tail -12 | tee control.txt
+          #
+          # NOT fail-fast. If the control cannot run, that is a fact worth publishing
+          # alongside the trace -- with a marker saying the trace is unvalidated --
+          # rather than aborting and publishing nothing at all.
+          if ./build/bin/moksha-genmodel control.gguf moe-tiny >/dev/null 2>&1; then
+            ./build-trace/bin/moksha-ppl-trace control.gguf --tokens 40 --prompts 1 --summary \
+              > control.txt 2>&1 || echo "control trace exited non-zero" >> control.txt
+          else
+            echo "CONTROL DID NOT RUN -- the trace below is UNVALIDATED" > control.txt
+          fi
+          tail -12 control.txt
 
       - name: Trace the real checkpoint
         id: trace
