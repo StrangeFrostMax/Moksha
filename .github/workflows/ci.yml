@@ -525,6 +525,21 @@ jobs:
             foreach ($l in $testout) {
               Write-Output "::error title=gate-output::$l"
             }
+            # The gate also writes its section markers to stderr, which is unbuffered
+            # and therefore survives a crash. ctest does not merge stderr into the
+            # captured stream for a passing test, so run the crashed gate directly to
+            # get the marker lines -- this is the only channel that can name the block
+            # a segfault happened in.
+            $crash = $lines | Where-Object { $_ -match '^\s*\d+ - (\S+) \(SEGFAULT\)' }
+            foreach ($c in $crash) {
+              if ($c -match '^\s*\d+ - (\S+) \(SEGFAULT\)') {
+                $name = $Matches[1]
+                Write-Output "::error title=rerun::$name crashed under ctest; re-running it directly for its stderr"
+                & "build-win64/bin/Release/$name.exe" 2>&1 | Select-Object -Last 8 | ForEach-Object {
+                  Write-Output "::error title=stderr::$($_)"
+                }
+              }
+            }
             exit $rc
           }
 

@@ -188,6 +188,17 @@ void check_refusal(const char* label, const OpenResult& r, const char* expect_na
     check(!r.err.empty() && r.err.find(expect_name) != std::string::npos, buf);
 }
 
+// Announce a section on stdout AND stderr, flushed. A crash takes the buffered
+// stdout with it; stderr is unbuffered, so the last section printed here is the one
+// that faulted. This exists because a Windows-only crash in this gate arrived at CI
+// as a bare "(SEGFAULT)" with no preceding output at all, and narrowing it by
+// re-running the whole pipeline is a five-minute experiment per hypothesis.
+void section(const char* what) {
+    std::printf("  --- %s\n", what);
+    std::fflush(stdout);
+    std::fprintf(stderr, "  --- %s\n", what);
+}
+
 void check_accepts(const char* label, const OpenResult& r) {
     char buf[256];
     std::snprintf(buf, sizeof(buf), "%s -- opens and prefills", label);
@@ -199,8 +210,11 @@ void check_accepts(const char* label, const OpenResult& r) {
 int main() {
     using Kind = moksha::test::SynthModelSpec::Fault::Kind;
     std::printf("Gate AD -- loader refusal on mutated fixtures\n");
+    std::fflush(stdout);
+    std::fprintf(stderr, "Gate AD -- loader refusal on mutated fixtures\n");
 
     // ------------------------------------------------------------------ AD1 control
+    section("AD1 control: an unmutated fixture must open");
     // If the control does not pass, every refusal below is meaningless: a loader that
     // rejects everything would satisfy AD2..AD9. This is the single most important
     // assertion in the file.
@@ -222,6 +236,7 @@ int main() {
     }
 
     // ------------------------------------------------- AD2/AD3 shared expert, by name
+    section("AD2/AD3 shared expert: dropped and renamed");
     // R1 reproduced through the CLI by renaming these three names in a real file.
     // Here they are dropped and renamed, because those are two different questions:
     // "is the tensor missing" and "is the tensor there under another name". A loader
@@ -253,6 +268,7 @@ int main() {
     }
 
     // ------------------------------------------------------------- AD4/AD5 dense FFN
+    section("AD4/AD5 dense FFN: gate, up, down");
     // R2 is AD4. AD5 is the guard that AD4's fix did not weaken its neighbours: those
     // two bindings were already checked, and the gate asserts they still are.
     {
@@ -274,6 +290,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------- AD6/AD9 shape
+    section("AD6/AD9 contradictory row counts");
     // Presence is not correctness. AD6 shrinks a declared row count so the extents
     // contradict the architecture block while every tensor is still there; AD9 does it
     // to a 3-D expert stack, where the row count is the per-expert FFN width.
@@ -295,6 +312,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------------ AD8
+    section("AD8 tolerated GDN fallbacks");
     // The tolerated case. A GDN layer without ssm_alpha/ssm_beta runs the documented
     // constant-decay recurrence instead of a missing one, so the file loads -- but the
     // absence must be REPORTED, because before this change it was indistinguishable
@@ -318,6 +336,7 @@ int main() {
     }
 
     // ----------------------------------------------------------------------- AD11
+    section("AD11 the complete hybrid file must still open");
     // The gate must not be TOO strict. This is the half that is easy to get wrong:
     // a validator that rejects a good file is worse than no validator, because it
     // breaks working deployments. Adding the declaration above initially rejected
@@ -340,6 +359,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------------ AD7
+    section("AD7 container-truncated file");
     // A refusal on a file that is corrupt at the CONTAINER level must still be a
     // refusal, and it need not name a tensor -- the container is rejected before any
     // tensor is consulted. This separates the two rejection layers so a future change
@@ -389,6 +409,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------------ AD10
+    section("AD10 the declaration itself");
     // The declaration itself: it must mention every tensor that the four `(void)`
     // sites used to bind silently. This is the assertion that survives a future
     // refactor of the binder -- if someone re-introduces a tolerated bind, the spec
@@ -443,6 +464,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------------ AD12
+    section("AD12 array and streaming checkers agree");
     // The two checker forms must agree. check_binding_spec() materialises the
     // declaration and check_required_tensors() streams it; open() uses the streaming
     // one so it carries no 1 MiB object, and Gate AD uses the array one so it can see
