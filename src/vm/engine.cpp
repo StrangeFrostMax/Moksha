@@ -157,6 +157,29 @@ bool is_routed_expert_tensor(const char* nm) noexcept {
 //   Dense Ping-Pong plan, MoE slot pool and scratch floor. Used both by
 //   moksha_plan_memory() (pre-flight, no allocation) and by open() itself.
 // ============================================================================
+void ArenaReservation::reserve_ring_floor(size_t slot_stride_bytes) {
+    // Depth 2 is the floor: the ring exists to overlap one layer's DMA with another's compute,
+    // and depth 1 has nothing to overlap with. Nothing here can go below it.
+    pingpong_ring_depth = 2;
+    if (spare == 0 || slot_stride_bytes == 0) return;
+    const uint32_t affordable = DensePingPongStore::slot_count_for_bytes(spare, slot_stride_bytes);
+    if (affordable > pingpong_ring_depth) pingpong_ring_depth = affordable;
+    // Take what the ring floor used off the top so experts see the truth.
+    const uint64_t used = static_cast<uint64_t>(pingpong_ring_depth) * slot_stride_bytes;
+    spare = (spare > used) ? (spare - used) : 0;
+}
+
+void ArenaReservation::spend_remainder_on_ring(size_t slot_stride_bytes) {
+    // Called AFTER the expert pool has taken its share. Whatever survives buys ring depth,
+    // because a deeper ring is strictly faster and the alternative is returning the bytes.
+    if (spare == 0 || slot_stride_bytes == 0) return;
+    const uint64_t per_level = slot_stride_bytes;
+    while (pingpong_ring_depth < DensePingPongStore::kMaxSlots && spare >= per_level) {
+        ++pingpong_ring_depth;
+        spare -= per_level;
+    }
+}
+
 bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
                 const moksha_config_t& cfg, ArenaPlanResult* out_plan) noexcept {
     if (!out_plan) return false;
@@ -264,6 +287,7 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
 
     size_t backbone_est = 0;
     size_t streamed_est = 0;
+    ArenaReservation reserve{};
     // Planner safety margins. These are deliberately generous, which is right for sizing an arena
     // that must not fail to allocate, but wrong for answering "will this run": measured on a
     // 24-layer dense fixture the margin alone was the difference between a predicted 185.6 MiB
@@ -277,19 +301,22 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         const size_t res_non_exp = (non_expert_bytes > dplan.streamed_ffn_bytes)
                                        ? (non_expert_bytes - dplan.streamed_ffn_bytes)
                                        : 0u;
-        const size_t bp_extra    = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0])
-                                       ? (DensePingPongStore::slot_count_from_env() * dplan.slot_stride_bytes)
-                                       : 0u;
         // u + v are [slots * d_model] f32; xnorm is [slots] f32. Sized over the full
         // (pass, layer) key space, matching the live allocation in open().
         const uint32_t plan_passes = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
         const size_t secant_slots = MokshaEngine::secant_slots_for(hp.n_layers, plan_passes);
         const size_t secant_est   = secant_slots * (2u * static_cast<size_t>(hp.d_model) + 1u) * sizeof(float);
         safety_margin = (56ULL << 20);
-        // The ring is sized at init from MOKSHA_PREFETCH_SLOTS; the planner must reserve
-        // for the same count or open() OOMs on a deeper ring.
-        const size_t ring_slots = DensePingPongStore::slot_count_from_env();
-        backbone_est  = res_non_exp + ring_slots * dplan.slot_stride_bytes + bp_extra + secant_est + safety_margin;
+        // Ring depth. The ring is the double-buffered window through which streamed FFN
+        // weights are read, and depth is a pure speed/RAM trade: measured on an 8-layer
+        // 4096-n_ff streamed fixture, 16 steps took 68.8 ms at depth 2 and 42.1 ms at depth 6
+        // (1.63x) for +4 MiB of RSS. It used to be 2 always, decided by an environment
+        // variable that knew nothing about the budget. Now the budget buys depth, and what is
+        // left over after the mandatory reservations is what it spends.
+        reserve.mandatory = min_req + res_non_exp + secant_est + safety_margin;
+        reserve.spare     = (cfg.ram_budget_bytes > reserve.mandatory)
+                                ? (cfg.ram_budget_bytes - reserve.mandatory) : 0ULL;
+        reserve.reserve_ring_floor(dplan.slot_stride_bytes);
         streamed_est = dplan.streamed_ffn_bytes;
     } else {
         safety_margin = (48ULL << 20);
@@ -297,13 +324,71 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
     }
 
     size_t moe_est = 0;
+    p.expert_slot_fraction_used = 0.0f;
     if (hp.is_moe()) {
         if (!use_mmap || (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0]) ||
             eff_regime != MOKSHA_IO_RESIDENT) {
             float frac = cfg.expert_slot_fraction;
-            if (frac <= 0.0f || frac > 1.0f) {
+            // An explicit --slot-frac always wins. Otherwise the fraction is DERIVED FROM THE
+            // BUDGET, not from a constant.
+            //
+            // It used to be a hardcoded 0.25 here whatever the budget said, and the effect was
+            // that `--ram-mb` shrank `arena_cap` while `resident_weight_bytes` and the streamed
+            // figure stayed frozen -- so the plan answered "does not fit" for every budget below
+            // full residency instead of trading RAM for I/O. Measured on a 32-expert/12-layer
+            // fixture: 512 MiB budget -> fits, resident 528.25 MiB, streamed 0; 16 MiB budget ->
+            // resident 528.25 MiB, streamed 0, does not fit. Identical residency claims for a 32x
+            // difference in budget. That is not a conservative estimate, it is an unanswered
+            // question, and it is exactly the question Strata answers by mapping experts from
+            // disk. See docs/RAM_FLOOR_VS_STRATA.md.
+            const bool frac_explicit = (frac > 0.0f && frac <= 1.0f);
+            if (!frac_explicit) {
                 frac = (!use_mmap && total_expert_bytes > (512ULL << 20)) ? 0.25f : 1.0f;
+                if (cfg.ram_budget_bytes > 0 && total_expert_bytes > 0) {
+                    // Reserve what cannot be traded away: KV + scratch, the backbone, and the
+                    // slot-table overhead term. What is left sizes the expert pool.
+                    // The ring floor has ALREADY been taken from `reserve.spare` (it is a
+                    // streaming precondition, not a luxury). What is left is what experts can
+                    // have; then any residual goes back to the ring, because a deeper ring is
+                    // strictly faster and unspent budget helps nobody.
+                    const size_t fixed_part = min_req + backbone_est + (64ULL << 20);
+                    const uint64_t spare = (cfg.ram_budget_bytes > fixed_part)
+                                               ? (cfg.ram_budget_bytes - fixed_part) : 0ULL;
+                    // slot_pool = total_expert_bytes * frac * 1.25, inverted:
+                    double fit = static_cast<double>(spare) /
+                                 (static_cast<double>(total_expert_bytes) * 1.25);
+                    // Never size the pool below the store's own floor (n_experts_used*2+4 slots),
+                    // because a pool that cannot hold one layer's top-k is not a smaller cache,
+                    // it is a broken one.
+                    // The store's floor is n_experts_used*2+4 slots TOTAL (across all layers),
+                    // computed in PhysicalStore::init. Mirror exactly that, or the plan and the
+                    // allocator disagree about the smallest legal pool.
+                    // Count MoE layers from the tensors, the same way the planner obtained
+                    // total_expert_bytes a few lines above -- there is no ExpertIndex here.
+                    uint32_t moe_layers = 0;
+                    if (gguf.tensors()) {
+                        for (uint32_t ti = 0; ti < gguf.n_tensors(); ++ti) {
+                            if (!is_routed_expert_tensor(gguf.tensors()[ti].name)) continue;
+                            const char* blk = std::strstr(gguf.tensors()[ti].name, "blk.");
+                            if (!blk) continue;
+                            const uint32_t l = static_cast<uint32_t>(std::strtoul(blk + 4, nullptr, 10));
+                            if (l >= moe_layers) moe_layers = l + 1u;
+                        }
+                    }
+                    const uint32_t total_slots_avail = moe_layers * hp.n_experts;
+                    double floor_frac = 0.0;
+                    if (total_slots_avail > 0) {
+                        floor_frac = static_cast<double>(hp.n_experts_used * 2u + 4u) /
+                                     static_cast<double>(total_slots_avail);
+                    }
+                    if (fit < floor_frac) fit = floor_frac;
+                    if (fit > 1.0) fit = 1.0;
+                    frac = static_cast<float>(fit);
+                }
             }
+            p.expert_slot_fraction_used = frac;  // always report what was actually used
+            // Hand the leftover back to the ring now that the expert pool has been sized.
+            reserve.spend_remainder_on_ring(dplan.slot_stride_bytes);
             const size_t slot_pool = static_cast<size_t>(
                 static_cast<double>(total_expert_bytes) * static_cast<double>(frac) * 1.25);
             moe_est       = slot_pool + (64ULL << 20);
@@ -311,8 +396,27 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
                                                 static_cast<double>(1.0f - frac));
         } else {
             moe_est = (32ULL << 20);
+            p.expert_slot_fraction_used = 1.0f;
         }
     }
+
+    // The ring depth is final only now: the MoE branch above may have handed its leftover back.
+    // Re-derive the backbone term from the final depth, and publish the depth on the plan so
+    // open() builds the store at the size the report describes.
+    if (dplan.active && !use_mmap) {
+        const size_t res_non_exp2 = (non_expert_bytes > dplan.streamed_ffn_bytes)
+                                        ? (non_expert_bytes - dplan.streamed_ffn_bytes)
+                                        : 0u;
+        const size_t bp_extra2 = (cfg.bitplane_sidecar_path && cfg.bitplane_sidecar_path[0])
+                                     ? (DensePingPongStore::slot_count_from_env() * dplan.slot_stride_bytes)
+                                     : 0u;
+        const uint32_t plan_passes2 = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
+        const size_t secant_slots2 = MokshaEngine::secant_slots_for(hp.n_layers, plan_passes2);
+        const size_t secant_est2 = secant_slots2 * (2u * static_cast<size_t>(hp.d_model) + 1u) * sizeof(float);
+        backbone_est = res_non_exp2 + reserve.pingpong_ring_depth * dplan.slot_stride_bytes +
+                       bp_extra2 + secant_est2 + safety_margin;
+    }
+    p.pingpong_ring_depth = reserve.pingpong_ring_depth;
 
     // `need` is what the plan genuinely requires: the KV+scratch floor, plus whatever has to be
     // resident (backbone + expert slot pool), plus the mmap'd weights when RESIDENT keeps the
@@ -497,7 +601,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     if (dplan.active || (!hp_.is_moe() && cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0])) {
         const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
         if (!dense_store_.init(gguf_, hp_, dplan, io_t, arena_, cfg_.bitplane_sidecar_path,
-                               try_direct, cfg_.bitplane_tail_threshold)) {
+                               try_direct, cfg_.bitplane_tail_threshold,
+                               plan.pingpong_ring_depth)) {
             if (cfg_.bitplane_sidecar_path && cfg_.bitplane_sidecar_path[0]) {
                 std::snprintf(last_err_, sizeof(last_err_), "Invalid or mismatched Dense .moksha.bp sidecar: %s",
                               cfg_.bitplane_sidecar_path);
@@ -590,8 +695,14 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         }
         const bool policy_on = (cfg_.expert_policy_mask & 7u) != 0 || epc.pinned_experts > 0 ||
                                want_substitution;
+        // The fraction the store is built with must be the fraction the plan reported, or the
+        // plan is describing a cache the process does not actually have. `plan` is the same
+        // ArenaPlanResult moksha_plan_memory() returns, so this cannot drift from the report.
+        const float slot_frac_for_store = (plan.expert_slot_fraction_used > 0.0f)
+                                              ? plan.expert_slot_fraction_used
+                                              : cfg_.expert_slot_fraction;
         if (!physical_store_.init(gguf_, hp_, expert_idx_, eff_regime,
-                                  cfg_.expert_slot_fraction, io_t, arena_,
+                                  slot_frac_for_store, io_t, arena_,
                                   cfg_.bitplane_tail_threshold,
                                   policy_on ? &epc : nullptr)) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
@@ -4719,6 +4830,8 @@ moksha_status_t moksha_plan_memory(const char* gguf_path, const moksha_config_t*
     out_plan->loop_unroll           = plan.loop_unroll;
     out_plan->paged_regime          = plan.paged ? 1u : 0u;
     out_plan->fits                  = plan.fits;
+    out_plan->expert_slot_fraction_used = plan.expert_slot_fraction_used;
+    out_plan->pingpong_ring_depth       = plan.pingpong_ring_depth;
     return MOKSHA_OK;
 }
 
