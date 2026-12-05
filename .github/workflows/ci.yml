@@ -80,6 +80,16 @@ jobs:
             grep -E '\[FAIL\]' /tmp/check.log | head -6 | while IFS= read -r l; do
               echo "::error title=gate-fail::$l"
             done
+            # The DIAGNOSIS lines matter more than the FAIL lines: a FAIL says which
+            # assertion tripped, a DIAGNOSIS says by how much, against what noise, and
+            # whether the host or the code is responsible. They were being written and
+            # then dropped here. The gate J failures on this runner have now been at
+            # least two DIFFERENT assertions (line 718 pins, line 691 admission), so
+            # the numbers that decide them are the only way to tell a tolerance that is
+            # too tight for this host from a real policy regression.
+            grep -E 'DIAGNOSIS|\[J7c' /tmp/check.log | head -8 | while IFS= read -r l; do
+              echo "::error title=gate-diagnosis::$l"
+            done
             tail -25 /tmp/check.log
           fi
           exit "$rc"
