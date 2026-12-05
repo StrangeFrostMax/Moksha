@@ -1,0 +1,17 @@
+moksha-eval --quant-rmse  (seed=1234567, K=256, rows=2048)
+protocol: N(0,0.02) + 64 outliers at 0.25, evenly spread, encode+decode through the real kernels
+
+  type      measured  published     delta      tol  verdict
+  Q4_K         7.93%      7.95%    -0.02     0.08  ok   (4.50 bpw)
+  [PASS] --quant-rmse reproduces Q4_K = 7.93% (published 7.95%, tol 0.08)
+  Q2_K        33.18%     33.10%    +0.08     0.33  ok   (2.62 bpw)
+  [PASS] --quant-rmse reproduces Q2_K = 33.18% (published 33.10%, tol 0.33)
+  PQ2_0       71.74%     71.60%    +0.14     0.72  ok   (2.12 bpw)
+  [PASS] --quant-rmse reproduces PQ2_0 = 71.74% (published 71.60%, tol 0.72)
+  PTQ1_0      76.44%     76.40%    +0.04     0.76  ok   (1.75 bpw)
+  [PASS] --quant-rmse reproduces PTQ1_0 = 76.44% (published 76.40%, tol 0.76)
+  Q1_0        60.81%     60.90%    -0.09     0.61  ok   (1.12 bpw)
+  [PASS] --quant-rmse reproduces Q1_0 = 60.81% (published 60.90%, tol 0.61)
+  [PASS] --quant-rmse shows ternary is >5x worse than Q4_K on trained weights
+
+moksha-eval: 6 checks, 0 failed
