@@ -1,0 +1,20 @@
+opening control.gguf ...
+model   : control.gguf
+vocab   : 512   max context: 4096
+protocol: 1 prompts x 40 tokens, the eval corpus --compare scores
+
+=== prompt 0: 42 tokens ===
+
+--- summary over 41 scored positions ---
+  true-token rank: #1 0 | <5 2 | <10 3 | <100 10 | <1000 26 | else 0
+  mean rank of the true token: 257.9 of 512  (0.5037 of the vocabulary;
+    uniform guessing would give 256.0, i.e. 0.5 of the vocabulary)
+  top1-top2 margin: mean 0.178  min 0.000  max 0.600
+  probability on the top-1 token: mean 0.0108
+  probability on the TRUE token:  mean 0.0025
+  most frequent top-1 id appears at 19.5% of positions
+
+  reading (heuristic, not a gate):
+    near-chance ranking with small margins -- the forward pass is
+    producing close to a uniform distribution. That is a broken or
+    degenerate pass, not a weak model.

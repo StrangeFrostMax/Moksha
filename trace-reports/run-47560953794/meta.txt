@@ -1,0 +1,5 @@
+run: 47560953794
+sha: b69a178fe94fda6e7400033f4439bba83b4c20df
+target: github.com/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+tokens: 192 prompts: 3 every: 16
+control ran: yes
