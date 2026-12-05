@@ -143,6 +143,14 @@ if(MSVC)
     target_compile_options(moksha-eval PRIVATE /EHsc)
 endif()
 
+# Diagnostic: per-position predictions, ranks and margins. Asserts nothing; it exists
+# so a suspicious perplexity can be read rather than guessed at.
+add_executable(moksha-ppl-trace tools/moksha_ppl_trace.cpp)
+target_link_libraries(moksha-ppl-trace PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-ppl-trace PRIVATE /EHsc)
+endif()
+
 # Dynamic-depth measurement: logits agreement + wall clock, per threshold.
 add_executable(moksha-ee-probe tools/moksha_ee_probe.cpp)
 target_link_libraries(moksha-ee-probe PRIVATE moksha_lib)
