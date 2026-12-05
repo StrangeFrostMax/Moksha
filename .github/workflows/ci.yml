@@ -62,7 +62,27 @@ jobs:
           test "${ZMM_CNT}" -eq 0
 
       - name: Run Gate 0, A, B, C, D, E, F, G, H, I, J, K & KV MRR Suites (13 suites)
-        run: make check
+        run: |
+          # Captured to a file so a failure can name the gate that failed and quote
+          # its own output. `make check` prints gate banners and assertions to
+          # stdout; when a step fails, the annotation channel is the only place CI
+          # reliably shows anything, and the raw job log has repeatedly been
+          # unretrievable. A bare "exit code 2" cost a full round trip.
+          set +e
+          make check > /tmp/check.log 2>&1
+          rc=$?
+          set -e
+          # Which gate was running when it stopped: the last banner, plus every
+          # FAIL line anywhere in the log.
+          if [ "$rc" -ne 0 ]; then
+            last_banner=$(grep -E '^Gate [0-9A-Za-z]+ ' /tmp/check.log | tail -1 || true)
+            echo "::error title=gate::make check failed rc=${rc} -- last gate started: ${last_banner:-none}"
+            grep -E '\[FAIL\]' /tmp/check.log | head -6 | while IFS= read -r l; do
+              echo "::error title=gate-fail::$l"
+            done
+            tail -25 /tmp/check.log
+          fi
+          exit "$rc"
 
       - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Gate Suite
         run: make check-asan
