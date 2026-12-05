@@ -1,0 +1,4 @@
+run: 47548897591
+sha: 71485c790268eed891e83644eb074d8ccfe63f8e
+target: github.com/Tiny-Moe.Q8_0.gguf
+trigger: repository_dispatch
