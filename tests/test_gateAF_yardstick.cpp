@@ -99,6 +99,25 @@ bool file_exists(const std::string& p) {
     return true;
 }
 
+// When a tool invocation fails, the gate's own output is all CI can see: the
+// Windows job echoes only the last few gate lines into its annotations, and the
+// raw log stream is not always retrievable. So a failed launch explains *itself*
+// here -- path, exit code, captured output -- instead of leaving a bare
+// "check failed" that costs a round trip to interpret.
+void explain_failure(const char* what, const std::string& cmd, const Run& r) {
+    if (r.ran && r.rc == 0) return;
+    std::fprintf(stderr, "[%s] tool invocation FAILED\n", what);
+    std::fprintf(stderr, "[%s]   ran=%d rc=%d\n", what, (int)r.ran, r.rc);
+    std::fprintf(stderr, "[%s]   command: %s\n", what, cmd.c_str());
+    const std::string& o = r.out;
+    if (o.empty()) {
+        std::fprintf(stderr, "[%s]   output: (empty -- the process produced nothing)\n", what);
+        return;
+    }
+    const std::size_t from = (o.size() > 1200) ? o.size() - 1200 : 0;
+    std::fprintf(stderr, "[%s]   output (tail):\n%s\n", what, o.c_str() + from);
+}
+
 // Derive the tool directory from argv[0], exactly as Gate AE does and for the
 // same reason: every build system here puts tools and gates in one directory, so
 // this works by construction on Make, CMake+Ninja and MSVC rather than by a list
@@ -301,8 +320,33 @@ int main(int argc, char** argv) {
 
         if (wrote) {
             // Self-comparison: the exactness control.
-            const Run self = run(shell_quote(tool) + " --compare " + shell_quote(src) +
-                                 " --ref " + shell_quote(src) + " --tokens 32 --prompts 1");
+            const std::string self_cmd = shell_quote(tool) + " --compare " + shell_quote(src) +
+                                         " --ref " + shell_quote(src) + " --tokens 32 --prompts 1";
+            const Run self = run(self_cmd);
+            // Peak residency: --compare must not need the candidate and the
+            // reference resident at the same time. This is checked as output
+            // because that is where the ordering is observable -- the tool prints
+            // the candidate pass, then the reference pass. A tool that held both
+            // open would be free to interleave, and did: the interleaved version
+            // needed two StaticArenas and failed every model-opening check on the
+            // Windows runner while the in-process checks passed.
+            if (self.ran && self.rc == 0) {
+                double peak = -1.0;
+                const std::size_t at = self.out.find("peak contexts open at once");
+                if (at != std::string::npos) {
+                    const std::size_t colon = self.out.find(':', at);
+                    if (colon != std::string::npos) peak = std::atof(self.out.c_str() + colon + 1);
+                }
+                // MEASURED, not asserted: the tool reports the high-water mark of
+                // open engine contexts, and each one costs its own StaticArena.
+                // The interleaved version of this tool held two.
+                char lp[200];
+                std::snprintf(lp, sizeof(lp),
+                              "AF11 peak open contexts is 1, not 2 -- one model resident at a time (%.0f)",
+                              peak);
+                check(peak == 1.0, lp);
+            }
+            explain_failure("AF11", self_cmd, self);
             check(self.ran && self.rc == 0, "AF11 --compare runs a measurement end to end");
             check(self.out.find("perplexity") != std::string::npos,
                   "AF11 a perplexity figure is actually reported");
@@ -332,8 +376,11 @@ int main(int argc, char** argv) {
             // closely. This is the knob the whole tool exists for: if re-quantising
             // to Q8_0 moved the log-probs much, the reference would be the wrong
             // yardstick.
-            const Run derived = run(shell_quote(tool) + " --compare " + shell_quote(src) +
-                                    " --tokens 32 --prompts 1");
+            const std::string derived_cmd =
+                shell_quote(tool) + " --compare " + shell_quote(src) +
+                " --tokens 32 --prompts 1";
+            const Run derived = run(derived_cmd);
+            explain_failure("AF11-auto", derived_cmd, derived);
             check(derived.ran && derived.rc == 0, "AF11 the auto-derived Q8_0 reference is usable");
             const std::size_t at = derived.out.find("mean log-prob delta");
             double d2 = -99.0;
@@ -645,8 +692,10 @@ int main(int argc, char** argv) {
             check(oracle_n > 0, "AF12 the oracle scored at least one token");
 
             // --- the tool, on the same corpus and length -----------------------
-            const Run tool_run = run(shell_quote(tool) + " --compare " + shell_quote(src) +
-                                     " --ref " + shell_quote(src) + " --tokens 33 --prompts 1");
+            const std::string tool_cmd = shell_quote(tool) + " --compare " + shell_quote(src) +
+                                         " --ref " + shell_quote(src) + " --tokens 33 --prompts 1";
+            const Run tool_run = run(tool_cmd);
+            explain_failure("AF12", tool_cmd, tool_run);
             check(tool_run.ran && tool_run.rc == 0, "AF12 the tool scores the same fixture");
 
             double tool_ppl = -1.0;

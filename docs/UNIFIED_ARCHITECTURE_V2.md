@@ -781,6 +781,13 @@ independent oracle (re-prefill per position, no KV reuse) and requiring exact
 agreement, now **2.3e-09 nats/token**. Two off-by-one mutations are caught by that
 check and by nothing else in the gate.
 
+**One model resident at a time.** `--compare` scores the candidate, closes it, then
+scores the reference over the same token ids. Holding both open needs two
+StaticArenas at once, which is what made every model-opening check in Gate AF fail
+on the Windows runner while the in-process checks passed. The tool now reports its
+peak open-context count and the gate asserts it is 1 — measured through
+`moksha_live_contexts()`, not inferred from log ordering.
+
 **The corpus caveat is unchanged and still matters.** This repository has no
 training data, so a vocabulary trained on its own C++ and Markdown is a genuine
 vocabulary *for that distribution* and nothing else. A perplexity computed with it

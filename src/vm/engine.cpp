@@ -4818,6 +4818,16 @@ void moksha_default_sample_params(moksha_sample_params_t* sp) {
     sp->rng_seed        = 0x9E3779B97F4A7C15ULL;
 }
 
+// How many engine contexts this process currently holds open. Each one reserves
+// its own StaticArena, so this is the number that decides whether a machine with
+// modest RAM can run a comparison at all -- and the number that a tool which opens
+// the candidate and the reference together gets wrong. Cheap to expose, and having
+// it observable is what makes "one model at a time" a measured property rather
+// than a comment.
+static uint32_t g_live_contexts = 0;
+
+uint32_t moksha_live_contexts(void) { return g_live_contexts; }
+
 moksha_status_t moksha_open(const char* gguf_path, const moksha_config_t* cfg,
                             moksha_context_t** out_ctx) {
     if (!out_ctx) {
@@ -4840,11 +4850,13 @@ moksha_status_t moksha_open(const char* gguf_path, const moksha_config_t* cfg,
     }
     g_tls_last_open_err[0] = '\0';
     *out_ctx = ctx;
+    ++g_live_contexts;
     return MOKSHA_OK;
 }
 
 void moksha_close(moksha_context_t* ctx) {
     if (!ctx) return;
+    if (g_live_contexts > 0) --g_live_contexts;
     ctx->~moksha_context();
     moksha::pal::vm_free(ctx, sizeof(moksha_context));
 }

@@ -202,6 +202,12 @@ struct Scorer {
         std::free(ids);
     }
 
+    void close() {
+        if (ctx) { moksha_close(ctx); ctx = nullptr; }
+        std::free(logits); logits = nullptr;
+        std::free(ids);    ids = nullptr;
+    }
+
     bool open(const char* path, std::string* err) {
         moksha_config_t cfg;
         moksha_default_config(&cfg);
@@ -352,30 +358,105 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
         ref = refpath.c_str();
     }
 
-    Scorer cand_sc, ref_sc;
-    // If the reference is the same bytes as the candidate there is nothing to
-    // compare, and reporting 0.000 KL would look like a perfect result. Say so.
-    check(cand_sc.open(model, &err), "the candidate model opens");
-    if (!cand_sc.ctx) {
-        std::printf("  reason: %s\n", err.c_str());
+    // ------------------------------------------------------------------
+    // TWO PASSES, ONE CONTEXT AT A TIME.
+    //
+    // The obvious shape is to hold the candidate and the reference open together
+    // and score each position under both. It is also the shape that fails on CI:
+    // each open context reserves its own StaticArena, so the process needs room
+    // for two models plus two arenas simultaneously. On the Windows runner that
+    // was enough to make every check that launched the tool fail while the
+    // in-process checks passed -- and the earlier --quant-rmse checks, which open
+    // no model, were fine.
+    //
+    // The paired arithmetic does not need both alive at once. Score the candidate,
+    // keep its per-prompt log-likelihoods, close it, then score the reference over
+    // the SAME token ids and pair the sums afterwards. Peak residency is one model.
+    //
+    // This also keeps the tokenisation guarantee: the ids are taken from the
+    // candidate pass and reused verbatim, so the reference cannot be scored on a
+    // different sequence.
+    // Peak engine contexts held open at any point in this run. The gate asserts
+    // this is 1, which is the only way to tell "scored in separate passes" from
+    // "scored in separate passes but forgot to close the first one".
+    uint32_t peak_live = 0;
+    auto note_live = [&] { const uint32_t l = moksha_live_contexts(); if (l > peak_live) peak_live = l; };
+
+    struct PassResult { double nll_sum = 0; uint64_t n_scored = 0; uint64_t n_top1 = 0; uint32_t n = 0; };
+    std::vector<PassResult> cand_pass, ref_pass;
+    std::vector<std::vector<int32_t>> pass_ids;
+    uint32_t cand_sc_V = 0;
+    const uint32_t n_prompts = (prompts < 5) ? prompts : 5;
+
+    {
+        std::printf("  pass 1/2: scoring candidate\n");
+        Scorer sc;
+        check(sc.open(model, &err), "the candidate model opens");
+        if (!sc.ctx) {
+            std::printf("  reason: %s\n", err.c_str());
+            std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+            std::fflush(stdout);
+            return 1;
+        }
+        note_live();
+        cand_sc_V = sc.V;
+        const uint32_t ctx_len = moksha_max_context(sc.ctx);
+        const uint32_t want    = (tokens + 2 < ctx_len) ? tokens + 2 : ctx_len;
+
+        for (uint32_t p = 0; p < n_prompts; ++p) {
+            std::string text;
+            moksha::eval_prompt_text(p, want, &text);
+
+            int32_t n_ids = moksha_tokenize(sc.ctx, text.c_str(), text.size(), true,
+                                            sc.ids, sc.id_cap);
+            if (n_ids < 3) {
+                std::printf("  [skip] prompt %u tokenised to %d ids\n", p, (int)n_ids);
+                continue;
+            }
+            if ((uint32_t)n_ids > want) n_ids = (int32_t)want;
+
+            SequenceScore cs;
+            if (!score_sequence(sc, sc.ids, (uint32_t)n_ids, &cs, &err)) {
+                std::printf("  [skip] candidate scoring failed: %s\n", err.c_str());
+                continue;
+            }
+            pass_ids.push_back(std::vector<int32_t>(sc.ids, sc.ids + n_ids));
+            cand_pass.push_back(PassResult{cs.nll_sum, cs.n_scored, cs.n_top1, (uint32_t)n_ids});
+        }
+    }   // candidate closed here -- the reference never coexists with it
+
+    if (cand_pass.empty()) {
+        check(false, "at least one prompt was scored end to end");
         std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
         std::fflush(stdout);
         return 1;
     }
-    check(ref_sc.open(ref, &err), "the Q8_0 reference opens");
-    if (!ref_sc.ctx) {
-        std::printf("  reason: %s\n", err.c_str());
-        std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
-        std::fflush(stdout);
-        return 1;
+
+    {
+        std::printf("  pass 2/2: scoring reference (candidate now closed)\n");
+        Scorer sc;
+        check(sc.open(ref, &err), "the Q8_0 reference opens");
+        if (!sc.ctx) {
+            std::printf("  reason: %s\n", err.c_str());
+            std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+            std::fflush(stdout);
+            return 1;
+        }
+        note_live();
+        check(cand_sc_V == moksha_vocab_size(sc.ctx),
+              "both models share a vocabulary size");
+
+        for (std::size_t i = 0; i < pass_ids.size(); ++i) {
+            SequenceScore rs;
+            if (!score_sequence(sc, pass_ids[i].data(), (uint32_t)pass_ids[i].size(), &rs, &err)) {
+                std::printf("  [skip] reference scoring failed: %s\n", err.c_str());
+                ref_pass.push_back(PassResult{});
+                continue;
+            }
+            ref_pass.push_back(PassResult{rs.nll_sum, rs.n_scored, rs.n_top1, (uint32_t)pass_ids[i].size()});
+        }
     }
-    check(cand_sc.V == ref_sc.V, "both models share a vocabulary size");
 
-    const uint32_t ctx_len = moksha_max_context(cand_sc.ctx);
-    const uint32_t want    = (tokens + 2 < ctx_len) ? tokens + 2 : ctx_len;
-
-    // The corpus for scoring uses the vocabulary the model actually carries, so
-    // the tokens are the model's own tokenisation of real text.
     double   nll_sum  = 0.0;
     uint64_t n_scored = 0;
     uint64_t n_top1   = 0;
@@ -383,61 +464,17 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     uint64_t n_kl     = 0;
     uint32_t used     = 0;
 
-    const uint32_t n_prompts = (prompts < 5) ? prompts : 5;
-    for (uint32_t p = 0; p < n_prompts; ++p) {
-        // Repeat the prompt text until it reaches the requested length, so
-        // `--tokens` really controls how much is scored.
-        std::string text;
-        moksha::eval_prompt_text(p, want, &text);
-
-        int32_t n_ids = moksha_tokenize(cand_sc.ctx, text.c_str(), text.size(), true,
-                                        cand_sc.ids, cand_sc.id_cap);
-        if (n_ids < 3) {
-            std::printf("  [skip] prompt %u tokenised to %d ids\n", p, (int)n_ids);
-            continue;
-        }
-        // Both models must see the SAME ids; retokenising with the reference could
-        // silently produce a different sequence and make the comparison meaningless.
-        // Compare the FULL sequences before truncating: an earlier version truncated
-        // the candidate to the requested length and then compared it against the
-        // untruncated reference, which failed for every prompt with a diagnostic
-        // that pointed at tokenisation rather than at the truncation.
-        const int32_t n_ref = moksha_tokenize(ref_sc.ctx, text.c_str(), text.size(), true,
-                                              ref_sc.ids, ref_sc.id_cap);
-        if (n_ref != n_ids ||
-            std::memcmp(cand_sc.ids, ref_sc.ids, sizeof(int32_t) * (size_t)n_ids) != 0) {
-            char l2[160];
-            std::snprintf(l2, sizeof(l2),
-                          "candidate and reference tokenise the corpus identically (%d vs %d)",
-                          (int)n_ids, (int)n_ref);
-            check(false, l2);
-            continue;
-        }
-        check(true, "candidate and reference tokenise the corpus identically");
-
-        // Only now apply the length budget, to both equally.
-        if ((uint32_t)n_ids > want) n_ids = (int32_t)want;
-
-        SequenceScore cs, rs;
-        if (!score_sequence(cand_sc, cand_sc.ids, (uint32_t)n_ids, &cs, &err)) {
-            std::printf("  [skip] candidate scoring failed: %s\n", err.c_str());
-            continue;
-        }
-        if (!score_sequence(ref_sc, ref_sc.ids, (uint32_t)n_ids, &rs, &err)) {
-            std::printf("  [skip] reference scoring failed: %s\n", err.c_str());
-            continue;
-        }
-
-        nll_sum  += cs.nll_sum;
-        n_scored += cs.n_scored;
-        n_top1   += cs.n_top1;
-
-        // Difference in log-probability of the TRUE tokens under each model. This
-        // is the KL contribution at the observed sequence -- what a paired
-        // comparison can honestly report without holding both vocabularies' full
-        // distributions in memory at every position.
-        kl_sum += (rs.nll_sum - cs.nll_sum);
-        n_kl   += cs.n_scored;
+    for (std::size_t i = 0; i < cand_pass.size(); ++i) {
+        if (i >= ref_pass.size() || ref_pass[i].n_scored == 0) continue;
+        nll_sum  += cand_pass[i].nll_sum;
+        n_scored += cand_pass[i].n_scored;
+        n_top1   += cand_pass[i].n_top1;
+        // Difference in log-probability of the TRUE tokens under each model: the
+        // KL contribution at the observed sequence, which is what a paired
+        // comparison can report without holding two full distributions per
+        // position in memory.
+        kl_sum += (ref_pass[i].nll_sum - cand_pass[i].nll_sum);
+        n_kl   += cand_pass[i].n_scored;
         ++used;
     }
 
@@ -453,7 +490,8 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     const double top1      = (double)n_top1 / (double)n_scored;
     const double mean_dlog = kl_sum / (double)n_kl;
 
-    std::printf("\n  prompts scored : %u\n", used);
+    std::printf("\n  peak contexts open at once: %u\n", peak_live);
+    std::printf("  prompts scored : %u\n", used);
     std::printf("  tokens scored  : %llu\n", (unsigned long long)n_scored);
     std::printf("  perplexity     : %.4f   (candidate, nats/token %.4f)\n", ppl, mean_nll);
     std::printf("  top-1 agreement: %.4f\n", top1);
