@@ -163,6 +163,19 @@ struct BindingSpec {
     static constexpr uint32_t kMaxPerLayer = 32;
     static constexpr uint32_t kMaxGroups   = ModelHParams::kMaxLayers;
 
+    // Zeroes only the live parts. Deliberately NOT "BindingSpec{}" assigned into an
+    // existing object: that constructs a whole spec on the stack and memcpys from it,
+    // which gave build_binding_spec a 115 KiB frame -- measured, not guessed, with
+    // -fstack-usage -- and a segfault at a 96 KiB stack. build_binding_spec takes an
+    // out-parameter precisely so the caller owns the storage; reintroducing a
+    // temporary of the same size defeats the point of the signature.
+    void reset() noexcept {
+        n_model         = 0;
+        n_groups        = 0;
+        n_layer_entries = 0;
+        for (uint32_t l = 0; l < ModelHParams::kMaxLayers; ++l) n_layers[l] = 0;
+    }
+
     TensorRequirement model[kMaxPerLayer] = {};
     uint32_t          n_model             = 0;
 

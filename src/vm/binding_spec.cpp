@@ -354,7 +354,10 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
 bool build_binding_spec(const GgufReader& gguf, const ModelHParams& hp,
                         bool stream_dense_ffn, BindingSpec* out) noexcept {
     if (!out) return false;
-    *out = BindingSpec{};
+    // reset(), not "*out = BindingSpec{}" -- see the comment on reset(). The spec is
+    // ~1 MiB and the caller owns it; building a second one here to copy from is what
+    // made this function's frame 115 KiB and crashed the Windows runner.
+    out->reset();
     FillState st{out, true};
     RequirementSink sink{fill_on_tensor, fill_on_group, &st};
     if (!enumerate_binding_requirements(gguf, hp, stream_dense_ffn, sink)) return false;

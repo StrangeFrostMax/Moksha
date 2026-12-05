@@ -3137,8 +3137,16 @@ void MokshaEngine::ensure_lm_shortlist_ready() noexcept {
 
     auto fn = [](uint32_t g, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<LmClusterCtx*>(raw);
-        float acc[8192];
-        float tmp[8192];
+        // thread_local, not automatic: these two arrays are 64 KiB together, and this
+        // lambda runs on a pool worker whose stack size this code does not set
+        // (pthread_create with default attributes). 64 KiB is 6% of a 1 MiB stack and
+        // 0.8% of the 8 MiB Linux default, so it survives here and would be the first
+        // thing to fail wherever the default is smaller. Per-thread storage keeps the
+        // hot path allocation-free -- which an automatic array also was -- while
+        // taking the bytes out of the frame. One thread cannot be inside this lambda
+        // twice at once, so per-thread is sufficient and re-entrancy is not a concern.
+        static thread_local float acc[8192];
+        static thread_local float tmp[8192];
         if (c->d_model > 8192) return;
         std::memset(acc, 0, c->d_model * sizeof(float));
         const uint32_t v0 = g * kLmClusterSize;
