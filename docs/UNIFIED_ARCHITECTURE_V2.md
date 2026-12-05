@@ -720,6 +720,39 @@ defensible.**
 and Q2_K = 33.1% (row Q2_K) as a sanity check that the harness measures what it claims.
 Two numbers, already known, used to validate the instrument before trusting new ones.
 
+**Status: the instrument is built and calibrated; the model-level half is not.**
+
+`moksha-eval --quant-rmse` exists, is wired into both build systems, and is exercised
+by Gate AF (20 checks). It reproduces all five published rows through the real
+`quantize_f32_to_ggml_row` / `dequant_row` path:
+
+| type | measured | published | delta |
+|---|---|---|---|
+| Q4_K | 7.93% | 7.95% | −0.02 |
+| Q2_K | 33.18% | 33.10% | +0.08 |
+| PQ2_0 | 71.74% | 71.60% | +0.14 |
+| PTQ1_0 | 76.44% | 76.40% | +0.04 |
+| Q1_0 | 60.81% | 60.90% | −0.09 |
+
+The acceptance tolerance is **1% relative**, which is derived rather than chosen: over
+64 seeds the spread is 0.44% relative on every row (Q4_K 7.9123–7.9478, Q2_K
+33.1018–33.2430). An earlier flat 0.25 pp tolerance was ~7x that noise and, when the
+fixture was deliberately mutated to cluster its outliers (7.93 → 7.77, a genuine
+protocol change), the Q4_K row still passed. Only Q2_K caught it. 1% rejects both
+measured mutations.
+
+Still missing, and deliberately not faked: perplexity, top-1 agreement and KL
+divergence. `--compare` refuses to print a figure it has not computed, and Gate AF
+asserts that refusal. Two real obstacles, neither of them "no model":
+
+1. The Q8_0 reference must be materialised by rewriting every tensor through the
+   reader/writer. That is straightforward but unbuilt.
+2. **Perplexity needs a vocabulary.** `tests/synthetic_gguf.h` emits a toy BPE
+   (256 byte tokens plus a few merges) that is explicitly not a corpus distribution,
+   so a ppl number over it is a relative comparison, not an absolute quality figure,
+   and is not comparable to Strata's. A real trainer is the prerequisite for the ppl
+   column to mean what the protocol says it means.
+
 ### 6.3 P3 — The Scheduler: continuous batching
 
 **Fixes:** F3, F5.
@@ -949,7 +982,7 @@ above is enforced; none of them can tell you whether the model got worse.
 | # | Item | Fixes | Cost | Prize | Risk |
 |---|---|---|---|---|---|
 | P1 | Binder manifest + tier + parity gate (extends `check_doc_claims.sh`) | F1 | 1 wk | prevents the recurring class permanently | none — no runtime change |
-| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | none — new tool |
+| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | **partly done**: `--quant-rmse` calibrated against 5 published rows, Gate AF guards it. ppl/top-1/KL need a Q8_0 rewriter and a real BPE vocab |
 | P3 | Continuous batching (4 steps) | F3 (rest), F5 | 3–4 wks | schedule on a reserved width, not an admitted count | medium — touches the scheduler |
 | P4 | Prefix cache, two-axis | F2 | 2–3 wks | ≥50% TTFT on repeated prompts | medium — must stay bit-exact |
 | P5 | DualBand → per-layer far budget | K3, K10 | 1–2 wks | sparse attention at controlled KL | medium — M1 precedent |

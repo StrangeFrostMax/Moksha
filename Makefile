@@ -95,7 +95,8 @@ TOOLS := \
 	$(BIN_DIR)/moksha-genmodel \
 	$(BIN_DIR)/moksha-locality-probe \
 	$(BIN_DIR)/moksha-ee-probe \
-	$(BIN_DIR)/moksha-batch-bench
+	$(BIN_DIR)/moksha-batch-bench \
+	$(BIN_DIR)/moksha-eval
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
 ifeq ($(UNAME_S),Linux)
@@ -135,7 +136,36 @@ TESTS := \
 	$(BIN_DIR)/test_gateAB_ring_depth \
 	$(BIN_DIR)/test_gateAC_batch_width_fit \
 	$(BIN_DIR)/test_gateAD_loader_strictness \
-	$(BIN_DIR)/test_gateAE_bench_honesty
+	$(BIN_DIR)/test_gateAE_bench_honesty \
+	$(BIN_DIR)/test_gateAF_yardstick
+
+# Run every recipe line under `bash -eu -o pipefail`.
+#
+#  -e        a multi-command line stops at the first failure rather than reporting
+#            the status of its last command.
+#  -o pipefail  stops `cmd | head` from masking a failure. That exact pattern has
+#            already cost this project debugging time.
+#  -u        an unset variable in a path becomes an error instead of an empty
+#            string, so `$(BIN_DIR)/test_x` cannot degrade into `/test_x`.
+#
+# WHAT THIS DOES NOT FIX, stated plainly because the distinction matters: a lost
+# line-continuation does not produce a command that fails. In the real case that
+# motivated this block, the shell received
+#
+#     build/bin/test_gateAE_bench_honesty build/bin/test_gateAF_yardstick
+#
+# i.e. the second gate as an ARGUMENT to the first. Verified: "/bin/true \" +
+# "/bin/false" on one line exits 0, because true ignores its arguments. In the
+# actual Makefile the argument-less gate rejects the extra argv and the line fails,
+# so the gate was reported rather than silently skipped -- but it still never RAN,
+# and both a 34-suite count and a green `make check` were still wrong.
+#
+# That case is therefore caught statically, not at runtime: check 6 in
+# scripts/check_doc_claims.sh requires every gate the Makefile builds to START its
+# own command line in the expanded recipe. Confirmed able to fail by commenting a
+# gate out of the recipe.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
 
 .PHONY: all tools tests check check-asan clean
 
@@ -168,6 +198,9 @@ $(BIN_DIR)/moksha-ee-probe: tools/moksha_ee_probe.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/moksha-batch-bench: tools/moksha_batch_bench.cpp $(LIB_MOKSHA)
+	$(CXX) $(CXXFLAGS) $(OPT_FLAGS) $(EXTRA_CXXFLAGS) -o $@ $< $(LIB_MOKSHA) $(LDFLAGS) $(EXTRA_LDFLAGS)
+
+$(BIN_DIR)/moksha-eval: tools/moksha_eval.cpp $(LIB_MOKSHA)
 	$(CXX) $(CXXFLAGS) $(OPT_FLAGS) $(EXTRA_CXXFLAGS) -o $@ $< $(LIB_MOKSHA) $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 $(BIN_DIR)/moksha-locality-probe: tools/moksha_locality_probe.cpp $(LIB_MOKSHA)
@@ -228,6 +261,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAC_batch_width_fit
 	$(BIN_DIR)/test_gateAD_loader_strictness
 	$(BIN_DIR)/test_gateAE_bench_honesty
+	$(BIN_DIR)/test_gateAF_yardstick
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

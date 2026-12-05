@@ -177,6 +177,38 @@ if [[ -f CMakeLists.txt ]]; then
     [[ $fail -eq $prev ]] && ok "Makefile and CMake agree on the gate list (${#CMAKE_GATES[@]} gates)"
 fi
 
+# --- 6. every gate the Makefile BUILDS must also be RUN -----------------------
+# Found the hard way: Gate AF was added to the TESTS list and to the `check`
+# recipe, but a lost line-continuation turned the recipe entry into a no-op, so
+# `make check` built the gate, ran the other 33, and reported success. Gate AF
+# never executed once and the suite count in every doc still said 34.
+#
+# Sections 1-5 all passed in that state, because they compare LISTS. A gate can be
+# listed, built, documented, and counted while never being executed -- which is the
+# same class of bug as Gate AD's discarded truncate() and Gate AE's stat-only AE0:
+# the artifact existed, the check did not.
+#
+# `make -n check` prints the commands the recipe would run; count the distinct
+# gate binaries among them.
+# The gate must START its own command line. grepping for the name anywhere in
+# `make -n check` output is not enough: a lost continuation joins two lines with a
+# trailing backslash, and the second gate then appears as an ARGUMENT to the first.
+# Written that way the recipe still exits non-zero on the first gate's failure, so
+# the gate silently stops being run while still being visible to grep. (Measured:
+# a name-anywhere version of this check passed the exact bug it was written for.)
+mapfile -t RUN_GATES < <(make -n check 2>/dev/null \
+    | grep -oE '^[^ ]*test_(gate[0-9A-Za-z_]+|kv_mrr)' \
+    | grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' | sort -u)
+running_silent=""
+for g in "${GATES[@]}"; do
+    printf '%s\n' "${RUN_GATES[@]}" | grep -qx "$g" || running_silent="$running_silent $g"
+done
+if [[ -n "$running_silent" ]]; then
+    err "these gates are built but NEVER EXECUTED by 'make check':$running_silent"
+else
+    [[ $fail -eq $prev ]] && ok "'make check' executes every gate it builds (${#RUN_GATES[@]} gates)"
+fi
+
 if (( fail )); then
     echo "doc claims: CONTRADICTED" >&2
     exit 1

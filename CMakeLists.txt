@@ -129,6 +129,15 @@ if(MSVC)
     target_compile_options(moksha-bench PRIVATE /EHsc)
 endif()
 
+# The Yardstick (P2): quality becomes measurable. Self-validates against two
+# numbers already published, then measures ppl / top-1 / KL against a Q8_0
+# reference derived from the candidate itself -- never downloaded.
+add_executable(moksha-eval tools/moksha_eval.cpp)
+target_link_libraries(moksha-eval PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-eval PRIVATE /EHsc)
+endif()
+
 # Dynamic-depth measurement: logits agreement + wall clock, per threshold.
 add_executable(moksha-ee-probe tools/moksha_ee_probe.cpp)
 target_link_libraries(moksha-ee-probe PRIVATE moksha_lib)
@@ -193,6 +202,7 @@ foreach(t
     test_gateAC_batch_width_fit
     test_gateAD_loader_strictness
     test_gateAE_bench_honesty
+    test_gateAF_yardstick
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
