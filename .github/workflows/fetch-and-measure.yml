@@ -89,8 +89,15 @@ on:
   repository_dispatch:
     types: [moksha-measure]
 
+# contents: write, and only for this: the evidence is committed to a branch so it
+# can be read back. Run logs and the rendered job summary have both proved
+# unreachable from the environment that starts this workflow -- `gh run view --log`
+# returns EOF from results-receiver.actions.githubusercontent.com, and the HTML
+# summary is behind a login. Any evidence that exists ONLY in the log is therefore
+# evidence nobody outside GitHub's UI can check. The engine's output is small text;
+# committing it costs nothing and makes the claim auditable with `git fetch`.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   measure:
@@ -193,31 +200,43 @@ jobs:
 
       - name: Model geometry -- does it load at all
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # NOT `set -e`. This step exists to record what happened, including a
+          # refusal. Letting a non-zero exit abort the script would discard the
+          # very output that explains the refusal.
+          #
           # --plan prints the header's architecture, vocabulary and memory plan and
           # exits without generating a token. It is the cheapest true answer to
-          # "did the loader accept this file", and it captures architecture header
-          # facts that a short --compare would take far longer to print.
-          ./build-real/bin/moksha --model model.gguf --plan 2>&1 | tee geometry.txt \
-            || echo "moksha --plan exited non-zero" | tee -a geometry.txt
+          # "did the loader accept this file".
+          ./build-real/bin/moksha --model model.gguf --plan > geometry.txt 2>&1
+          echo "exit status: $?" >> geometry.txt
+          cat geometry.txt
 
           # A one-prompt, eight-token --compare forces the tensor table to be read
           # and a Q8_0 reference to be materialised from the candidate itself.
-          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 2>&1 \
-            | tee geometry-compare.txt || echo "the short --compare exited non-zero" | tee -a geometry-compare.txt
+          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 > geometry-compare.txt 2>&1
+          echo "exit status: $?" >> geometry-compare.txt
+          cat geometry-compare.txt
 
       - name: The P2 protocol
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # NOT `set -e`: the exit status is recorded into result.txt below and the
+          # step fails at the very end. A non-zero exit mid-script would skip the
+          # recording and leave a failed run with no explanation in it.
           args=(--compare model.gguf --tokens "$TOKENS" --prompts "$PROMPTS")
           if [ -n "${CORPUS:-}" ]; then
             curl -fSL --retry 3 -o corpus.txt "$CORPUS"
             wc -c corpus.txt
             args+=(--corpus corpus.txt)
           fi
-          /usr/bin/time -v ./build-real/bin/moksha-eval "${args[@]}" 2>&1 | tee result.txt
+          /usr/bin/time -v ./build-real/bin/moksha-eval "${args[@]}" > result.txt 2>&1
+          rc=$?
+          echo "exit status: $rc" >> result.txt
+          cat result.txt
+          exit $rc
 
-      - name: Publish the measurement
+      - name: Publish the measurement to the runner summary
         if: always()
         run: |
           {
@@ -241,3 +260,38 @@ jobs:
             cat result.txt 2>/dev/null || echo "no result produced"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit the evidence to a branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # The summary above is for a human reading the UI. This is for anyone who
+          # cannot: the same text, in a branch, fetchable with plain git.
+          #
+          # Model blobs are never committed. *.gguf is gitignored, and every
+          # `cat` below names a small text file explicitly -- a `git add` over the
+          # whole directory would be the one way this step could push 400 MB.
+          mkdir -p "reports/run-${RUN_ID}"
+          for f in download.txt checksum.txt selftest.txt geometry.txt \
+                   geometry-compare.txt result.txt; do
+            if [ -f "$f" ]; then cp "$f" "reports/run-${RUN_ID}/"; fi
+          done
+          {
+            echo "run: ${RUN_ID}"
+            echo "sha: ${GITHUB_SHA}"
+            echo "target: $(printf '%s' "${DOWNLOAD_URL:-}" | sed -E 's#[?].*$##' | awk -F/ '{print $3"/"$NF}')"
+            echo "trigger: ${GITHUB_EVENT_NAME}"
+          } > "reports/run-${RUN_ID}/meta.txt"
+          ls -l "reports/run-${RUN_ID}/"
+
+          git config user.name  'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git checkout -B "measure-report/${RUN_ID}"
+          git add "reports/run-${RUN_ID}"
+          git commit -m "measure: evidence for run ${RUN_ID}"
+          # A force push to a per-run branch name: the branch is derived from the
+          # run id, so a re-run of the commit step can only ever overwrite itself.
+          git push --force origin "measure-report/${RUN_ID}"

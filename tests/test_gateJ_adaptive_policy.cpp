@@ -715,7 +715,29 @@ int main() {
                         "misses %llu); grading pin cost against the baseline only\n",
                         (unsigned long long)cold_pins, (unsigned long long)miss_pins);
         }
-        CHECK(!pins_distinguishable || cold_pins <= cold_rank + cold_rank / 50u,
+        // Same rule as the admission bound above: when this trips, the numbers that
+        // decide it must reach the failure annotation, because the job log is not
+        // always retrievable (the AVX2 runner's log has returned EOF every time).
+        //
+        // This check had no such output, and it is the one that failed on AVX2 --
+        // so the failing run reported a tolerance breach with none of base/rank/pins
+        // in it, and there was no way to tell a 2.1% breach sitting inside the
+        // host's own run-to-run noise from a real regression. Print the quantities.
+        const uint64_t pin_tol = cold_rank + cold_rank / 50u;
+        if (pins_distinguishable && cold_pins > pin_tol) {
+            std::fprintf(stderr,
+                         "  [J7c-pins] DIAGNOSIS: base=%llu rank=%llu pins=%llu "
+                         "miss(base=%llu rank=%llu pins=%llu) noise=%llu tol(rank+2%%)=%llu "
+                         "overshoot=%lld B pins_excess_over_base=%lld B\n",
+                         (unsigned long long)cold_base, (unsigned long long)cold_rank,
+                         (unsigned long long)cold_pins,
+                         (unsigned long long)miss_base, (unsigned long long)miss_rank,
+                         (unsigned long long)miss_pins,
+                         (unsigned long long)base_noise, (unsigned long long)pin_tol,
+                         (long long)(cold_pins - pin_tol),
+                         (long long)cold_pins - (long long)cold_base);
+        }
+        CHECK(!pins_distinguishable || cold_pins <= pin_tol,
               "pinning lost more than 2% of the activation-ranking win");
     }
 
