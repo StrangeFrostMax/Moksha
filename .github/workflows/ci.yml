@@ -35,6 +35,17 @@ jobs:
             grep -E '^make.*Error [0-9]' /tmp/build.log | head -10 | while IFS= read -r line; do
               echo "::error title=build-target::$line"
             done
+            # FALLBACK, and the reason this exists: on a run where nothing matched
+            # either pattern the job failed with one bare "exit code 1" annotation,
+            # and the diagnostic was unreadable from the checks API. A filter that
+            # can match nothing is not a diagnosis channel. If no specific line was
+            # found, the tail of the log is annotated verbatim -- noisy, but the
+            # alternative is a red X with no text.
+            if ! grep -qE 'error:|Error [0-9]|undefined reference|No rule to make' /tmp/build.log; then
+              grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -20 | while IFS= read -r line; do
+                echo "::error title=build-log-tail::$line"
+              done
+            fi
             grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -40
             exit $rc
           }
@@ -476,7 +487,16 @@ jobs:
               Write-Output "::error::$line"
             }
           }
-          if ($rc -ne 0) { exit $rc }
+          if ($rc -ne 0) {
+            # Same fallback as the Linux build step: if no assertion line matched,
+            # annotate the tail so the failure is readable from the checks API.
+            if (-not ($out | Select-String -Pattern '\[FAIL\]' -Quiet)) {
+              $out | Select-Object -Last 25 | ForEach-Object {
+                Write-Output "::error title=ctest-tail::$($_.ToString())"
+              }
+            }
+            exit $rc
+          }
 
   android-arm64-ndk:
     name: Android NDK Cross-Compile (arm64-v8a Bionic + NEON/I8MM)
