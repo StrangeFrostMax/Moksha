@@ -246,6 +246,11 @@ struct SequenceScore {
     double   nll_sum   = 0.0;
     uint32_t n_scored  = 0;
     uint32_t n_top1    = 0;
+    // The argmax chosen at each scored position, so the candidate and the reference
+    // can be compared position by position. Filled only when the caller asks for it
+    // (see score_sequence's `argmax_out`), because a scoring pass that does not need
+    // it should not pay to allocate it.
+    std::vector<int32_t> argmax;
 };
 
 // Score n ids. The model predicts token i from tokens [0,i), so the first token is
@@ -253,7 +258,7 @@ struct SequenceScore {
 // each prediction the TRUE next token is fed, so the model never drifts onto its
 // own output.
 bool score_sequence(Scorer& sc, const int32_t* ids, uint32_t n, SequenceScore* out,
-                    std::string* err) {
+                    std::string* err, bool want_argmax = false) {
     *out = SequenceScore{};
     if (n < 2) { if (err) *err = "sequence too short to score"; return false; }
 
@@ -289,7 +294,12 @@ bool score_sequence(Scorer& sc, const int32_t* ids, uint32_t n, SequenceScore* o
         for (uint32_t i = 1; i < sc.V; ++i) {
             if (sc.logits[i] > best) { best = sc.logits[i]; best_i = (int32_t)i; }
         }
+        // NOTE: this is ACCURACY, not agreement -- it counts positions where the
+        // model's argmax happens to be the true next token. The number the Strata
+        // protocol calls "top-1 agreement" is candidate argmax vs reference argmax,
+        // and is computed by the caller from `argmax` below.
         if (best_i == target) ++out->n_top1;
+        if (want_argmax) out->argmax.push_back(best_i);
 
         if (q + 1 < n) {
             if (moksha_decode_step(sc.ctx, target, sc.logits) != MOKSHA_OK) {
@@ -347,7 +357,14 @@ static int run_vocab_score(const char* model, const char* ref_arg, const char* c
 struct CompareSummary {
     double   ppl       = 0.0;
     double   mean_nll  = 0.0;
-    double   top1      = 0.0;
+    // top1_correct: the candidate's argmax equals the TRUE next token. Accuracy.
+    // top1_agree:   the candidate's argmax equals the REFERENCE's argmax. This is
+    //               the "top-1 agreement vs Q8_0" the Strata comparison asks for,
+    //               and on a bit-identical reference it must be exactly 1.0.
+    // These are different quantities and this tool used to print the first under
+    // the second one's name.
+    double   top1_correct = 0.0;
+    double   top1_agree   = 0.0;
     double   mean_dlog = 0.0;
     uint64_t n_scored  = 0;
     uint32_t n_prompts = 0;
@@ -405,7 +422,8 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     uint32_t peak_live = 0;
     auto note_live = [&] { const uint32_t l = moksha_live_contexts(); if (l > peak_live) peak_live = l; };
 
-    struct PassResult { double nll_sum = 0; uint64_t n_scored = 0; uint64_t n_top1 = 0; uint32_t n = 0; };
+    struct PassResult { double nll_sum = 0; uint64_t n_scored = 0; uint64_t n_top1 = 0; uint32_t n = 0;
+                        std::vector<int32_t> argmax; };
     std::vector<PassResult> cand_pass, ref_pass;
     std::vector<std::vector<int32_t>> pass_ids;
     std::vector<uint64_t> pass_content_bytes;
@@ -440,7 +458,7 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
             if ((uint32_t)n_ids > want) n_ids = (int32_t)want;
 
             SequenceScore cs;
-            if (!score_sequence(sc, sc.ids, (uint32_t)n_ids, &cs, &err)) {
+            if (!score_sequence(sc, sc.ids, (uint32_t)n_ids, &cs, &err, /*want_argmax=*/true)) {
                 std::printf("  [skip] candidate scoring failed: %s\n", err.c_str());
                 continue;
             }
@@ -468,7 +486,8 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
                 }
             }
             pass_content_bytes.push_back(covered);
-            cand_pass.push_back(PassResult{cs.nll_sum, cs.n_scored, cs.n_top1, (uint32_t)n_ids});
+            cand_pass.push_back(PassResult{cs.nll_sum, cs.n_scored, cs.n_top1, (uint32_t)n_ids,
+                                           std::move(cs.argmax)});
         }
     }   // candidate closed here -- the reference never coexists with it
 
@@ -495,18 +514,20 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
 
         for (std::size_t i = 0; i < pass_ids.size(); ++i) {
             SequenceScore rs;
-            if (!score_sequence(sc, pass_ids[i].data(), (uint32_t)pass_ids[i].size(), &rs, &err)) {
+            if (!score_sequence(sc, pass_ids[i].data(), (uint32_t)pass_ids[i].size(), &rs, &err, /*want_argmax=*/true)) {
                 std::printf("  [skip] reference scoring failed: %s\n", err.c_str());
                 ref_pass.push_back(PassResult{});
                 continue;
             }
-            ref_pass.push_back(PassResult{rs.nll_sum, rs.n_scored, rs.n_top1, (uint32_t)pass_ids[i].size()});
+            ref_pass.push_back(PassResult{rs.nll_sum, rs.n_scored, rs.n_top1, (uint32_t)pass_ids[i].size(),
+                                          std::move(rs.argmax)});
         }
     }
 
     double   nll_sum  = 0.0;
     uint64_t n_scored = 0;
     uint64_t n_top1   = 0;
+    uint64_t n_agree  = 0;
     double   kl_sum   = 0.0;
     uint64_t n_kl     = 0;
     uint32_t used     = 0;
@@ -516,6 +537,18 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
         nll_sum  += cand_pass[i].nll_sum;
         n_scored += cand_pass[i].n_scored;
         n_top1   += cand_pass[i].n_top1;
+        // Top-1 AGREEMENT: did the two models pick the same token at this position?
+        // Both vectors are indexed by position q-1 because score_sequence appends
+        // exactly one argmax per scored position, in order. Sizes must match for the
+        // comparison to mean anything; a mismatch is a bug in the loop above, not
+        // something to paper over by taking the shorter one.
+        if (cand_pass[i].argmax.size() != ref_pass[i].argmax.size()) {
+            check(false, "both passes produced one argmax per scored position");
+        } else {
+            for (std::size_t q = 0; q < cand_pass[i].argmax.size(); ++q) {
+                if (cand_pass[i].argmax[q] == ref_pass[i].argmax[q]) ++n_agree;
+            }
+        }
         // Difference in log-probability of the TRUE tokens under each model: the
         // KL contribution at the observed sequence, which is what a paired
         // comparison can report without holding two full distributions per
@@ -532,10 +565,11 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
         return 1;
     }
 
-    const double mean_nll  = nll_sum / (double)n_scored;
-    const double ppl       = std::exp(mean_nll);
-    const double top1      = (double)n_top1 / (double)n_scored;
-    const double mean_dlog = kl_sum / (double)n_kl;
+    const double mean_nll      = nll_sum / (double)n_scored;
+    const double ppl           = std::exp(mean_nll);
+    const double top1_correct  = (double)n_top1 / (double)n_scored;
+    const double top1_agree    = (double)n_agree / (double)n_scored;
+    const double mean_dlog     = kl_sum / (double)n_kl;
 
     uint64_t content_bytes = 0, byte_tokens = 0;
     for (std::size_t i = 0; i < pass_ids.size(); ++i) {
@@ -547,7 +581,8 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     if (summary) {
         summary->ppl = std::exp(nll_sum / (double)(n_scored ? n_scored : 1));
         summary->mean_nll = nll_sum / (double)(n_scored ? n_scored : 1);
-        summary->top1 = (double)n_top1 / (double)(n_scored ? n_scored : 1);
+        summary->top1_correct = (double)n_top1 / (double)(n_scored ? n_scored : 1);
+        summary->top1_agree   = (double)n_agree / (double)(n_scored ? n_scored : 1);
         summary->mean_dlog = (n_kl ? kl_sum / (double)n_kl : 0.0);
         summary->n_scored = n_scored;
         summary->n_prompts = used;
@@ -569,20 +604,38 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     std::printf("  prompts scored : %u\n", used);
     std::printf("  tokens scored  : %llu\n", (unsigned long long)n_scored);
     std::printf("  perplexity     : %.4f   (candidate, nats/token %.4f)\n", ppl, mean_nll);
-    std::printf("  top-1 agreement: %.4f\n", top1);
+    std::printf("  top-1 agreement: %.4f   (candidate argmax == reference argmax)\n", top1_agree);
+    std::printf("  top-1 accuracy : %.4f   (candidate argmax == the true next token)\n", top1_correct);
     std::printf("  mean log-prob delta vs reference: %+.6f nats/token\n", mean_dlog);
 
     // Sanity assertions on the measurement itself. A perplexity of exactly 1.0, or
-    // a top-1 of exactly 1.0, means the scoring loop is degenerate (it scored the
+    // an ACCURACY of exactly 1.0, means the scoring loop is degenerate (it scored the
     // token it had just fed in), not that the model is clairvoyant.
+    //
+    // The accuracy bound is checked, not the agreement bound, and the distinction is
+    // the whole point of splitting them. Agreement of 1.0 is not degenerate -- it is
+    // the CORRECT answer when the reference is a faithful copy of the candidate, and
+    // this tool used to fail its own check on a perfect measurement.
     char l[192];
     std::snprintf(l, sizeof(l), "perplexity is a real measurement, not degenerate (%.4f > 1)", ppl);
     check(ppl > 1.0, l);
     check(ppl < 1e6, "perplexity is finite and bounded");
-    std::snprintf(l, sizeof(l), "top-1 agreement is not 100%% (%.4f)", top1);
-    check(top1 < 1.0, l);
+    std::snprintf(l, sizeof(l), "top-1 accuracy is not 100%% (%.4f) -- a degenerate loop", top1_correct);
+    check(top1_correct < 1.0, l);
     check(mean_dlog >= -1.0 && mean_dlog <= 1.0,
           "the candidate and reference agree to within 1 nat/token (Q8_0 is near-lossless here)");
+    // REPORTED, NOT ASSERTED. When candidate and reference carry identical weights
+    // -- which happens on any checkpoint already stored as Q8_0, since the reference
+    // is then a byte copy -- agreement MUST be 1.0, and a value below it is a defect
+    // in the comparison rather than a property of the model. A Q8_0-vs-Q4_K
+    // comparison will legitimately sit below 1.0, so this cannot be an assertion
+    // without knowing what the reference was derived from. Print it and let the
+    // reader see whether it is consistent with the delta above.
+    if (n_agree != n_scored) {
+        std::printf("  note: %llu of %llu scored positions disagreed. On a bit-identical "
+                    "reference this should be zero.\n",
+                    (unsigned long long)(n_scored - n_agree), (unsigned long long)n_scored);
+    }
 
     std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
     std::fflush(stdout);
