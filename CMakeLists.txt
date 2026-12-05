@@ -1,6 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(moksha VERSION 1.5.0 LANGUAGES CXX)
 
+# Same provenance contract as the Makefile: the binary records the revision and the
+# flags that built it, so a benchmark can name its own origin. Falls back to an
+# explicit "unknown" rather than to a guess.
+execute_process(COMMAND git rev-parse --short=12 HEAD
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE MOKSHA_GIT_REVISION
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+if(NOT MOKSHA_GIT_REVISION)
+  set(MOKSHA_GIT_REVISION "unknown (built outside git)")
+endif()
+add_compile_definitions(MOKSHA_GIT_REVISION="${MOKSHA_GIT_REVISION}")
+add_compile_definitions(MOKSHA_BUILD_FLAGS="${CMAKE_BUILD_TYPE}")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
