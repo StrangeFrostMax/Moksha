@@ -104,6 +104,22 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 bool write_q8_reference(const char* src_path, const char* dst_path,
                         uint64_t* out_tensors, uint64_t* out_bytes, std::string* err);
 
+// The general form of the same operation: rewrite every re-quantisable 2-D matrix
+// of `src_path` at `dst_type` and write the result to `dst_path`.
+//
+// write_q8_reference is this with dst_type = Q8_0, and is kept because the
+// yardstick names its reference type explicitly. The general form exists so a test
+// can produce a QUANTISED candidate -- run it with Q4_K or PTQ1_0 and feed the
+// result back in -- which is the only way to prove the dequantise-then-requantise
+// path without downloading a real checkpoint.
+//
+// Any source type the engine can dequantise is accepted, including already-
+// quantised ones. A source type with no dequantiser is refused with a message
+// naming it, never silently re-encoded.
+bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_type,
+                      uint64_t* out_tensors, uint64_t* out_bytes,
+                      uint64_t* out_requantised, std::string* err);
+
 } // namespace moksha
 
 #endif // MOKSHA_GGUF_WRITER_H
