@@ -495,21 +495,35 @@ jobs:
           $rc = $LASTEXITCODE
           Get-Content $log | ForEach-Object { Write-Host $_ }
           $lines = Get-Content $log
-          $failed = $lines | Where-Object { $_ -match '\(Failed\)' -or $_ -match '\*\*\*Failed' -or $_ -match '\[FAIL\]' }
+          # A crashing test is reported by ctest as "N - name (SEGFAULT)", not as
+          # "(Failed)". Matching only "Failed" is how a segfaulting gate kept arriving
+          # as "failed=0" with a tail of unrelated passes.
+          $failed = $lines | Where-Object {
+            $_ -match '\((Failed|SEGFAULT|Timeout|Subprocess aborted|Exception)\)' -or
+            $_ -match '\*\*\*Failed' -or $_ -match '\[FAIL\]'
+          }
           Write-Output "::notice title=ctest-summary::rc=$rc lines=$($lines.Count) failed=$(@($failed).Count)"
           if ($rc -ne 0) {
             $shown = 0
             foreach ($l in $failed) {
-              if ($shown -ge 7) { break }
+              if ($shown -ge 6) { break }
+              if ($lines -contains $l) { }
               Write-Output "::error title=ctest::$l"
               $shown++
             }
             if ($shown -eq 0) {
-              # Nothing matched: annotate the last few lines so the job is not red and
-              # silent. Capped, because the cap is the thing that bit us.
               for ($i = [Math]::Max(0, $lines.Count - 5); $i -lt $lines.Count; $i++) {
                 Write-Output "::error title=ctest-tail::$($lines[$i])"
               }
+            }
+            # ctest prefixes a test's own output with "<n>: " and only prints it for a
+            # FAILING test (--output-on-failure). The last few of those lines are the
+            # ones the crashed gate wrote immediately before it died, which is the only
+            # way to see which assertion killed it -- the checks API will not carry the
+            # raw log.
+            $testout = $lines | Where-Object { $_ -match '^\s*\d+: ' } | Select-Object -Last 6
+            foreach ($l in $testout) {
+              Write-Output "::error title=gate-output::$l"
             }
             exit $rc
           }
