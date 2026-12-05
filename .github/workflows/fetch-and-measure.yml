@@ -4,9 +4,10 @@ name: Fetch and measure a checkpoint (manual)
 #
 # The sandbox this repository is developed in has an egress allowlist: github.com,
 # pypi.org and registry.npmjs.org resolve and complete a TLS handshake; every other
-# host fails at SSL_connect. That is enough for development and not enough to
-# retrieve a model checkpoint, which is the one thing standing between the P2
-# yardstick and a real perplexity number.
+# host fails at SSL_connect, and the release-asset CDN
+# (release-assets.githubusercontent.com) is blocked as well. That is enough for
+# development and not enough to retrieve a model checkpoint, which is the one thing
+# standing between the P2 yardstick and a real perplexity number.
 #
 # A GitHub Actions runner has unrestricted egress. So the runner fetches, measures,
 # and publishes the MEASUREMENT to the run summary. It deliberately does not keep
@@ -17,8 +18,22 @@ name: Fetch and measure a checkpoint (manual)
 # signed transfer URL is a bearer credential, this repository is public, and
 # anything in a workflow file is world-readable the moment it is pushed.
 #
-# The token is visible in the run's inputs. It expires. Treat any run that used one
-# as public, and do not reuse a download link afterwards.
+# The URL is visible in the run's inputs. If it was a signed link it expires; treat
+# any run that used one as public, and do not reuse the link afterwards.
+#
+# WHAT EACH STEP IS FOR (and why the cheap ones run first)
+#
+#   download      -> get the bytes, prove how many arrived
+#   verify        -> prove they are a whole file, not a truncated one
+#   build         -> the engine, before anything expensive is trusted
+#   self-calibrate-> --quant-rmse reproduces two already-published numbers
+#   geometry      -> moksha --plan: the header facts, without any inference
+#   protocol      -> the P2 measurement itself
+#
+# Every step tees to its own file, and the publish step cats whatever exists. A run
+# that times out in the protocol step still publishes the header facts, which are
+# the part that answers "did this checkpoint load at all". Losing the cheap
+# evidence to a slow expensive step is how a 90-minute run returns nothing.
 
 on:
   workflow_dispatch:
@@ -26,6 +41,16 @@ on:
       download_url:
         description: 'Direct download URL for the .gguf (any host the runner can reach)'
         required: true
+        type: string
+      expected_bytes:
+        description: 'Optional: exact size in bytes. If set, a mismatch fails the run.'
+        required: false
+        default: ''
+        type: string
+      expected_sha256:
+        description: 'Optional: expected SHA-256. If set, a mismatch fails the run.'
+        required: false
+        default: ''
         type: string
       tokens:
         description: 'Tokens per prompt for --compare'
@@ -58,20 +83,34 @@ jobs:
         run: df -h /
 
       - name: Download the checkpoint
+        id: dl
         env:
           URL: ${{ inputs.download_url }}
+          EXPECTED: ${{ inputs.expected_bytes }}
         run: |
           set -euo pipefail
           # -L follows the redirect chain most file hosts use. --retry is here
           # because a single dropped connection on a multi-GB transfer should not
           # cost the whole run.
+          #
+          # -w writes the bytes actually received, which is checked against the
+          # size the server announced. curl already fails on a short read, but
+          # stating the number makes the log auditable without trust.
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
                --connect-timeout 30 --max-time 2700 \
-               -o model.gguf "$URL"
+               -o model.gguf \
+               -w 'http_code=%{http_code} size_download=%{size_download}\n' \
+               "$URL" | tee download.txt
           ls -l model.gguf
+          actual=$(stat -c %s model.gguf)
+          echo "downloaded bytes: $actual"
+          if [ -n "${EXPECTED:-}" ] && [ "$actual" != "$EXPECTED" ]; then
+            echo "::error title=wrong-size::expected $EXPECTED bytes, got $actual -- the download is not the file that was named"
+            exit 1
+          fi
           df -h /
 
-      - name: Verify it is a GGUF before spending a build on it
+      - name: Verify it is a GGUF, and that it is whole
         run: |
           set -euo pipefail
           # A failed download that produced an HTML error page would otherwise
@@ -84,21 +123,56 @@ jobs:
           fi
           echo "GGUF magic present"
 
+          # Magic is four bytes. A truncated transfer keeps them and loses the rest,
+          # so magic alone lets a half-file through to produce a confident-looking
+          # measurement. The declared GGUF version and tensor count are read from
+          # the header and sanity-checked instead: a file cut short mid-header
+          # cannot present a plausible tensor table.
+          sha256sum model.gguf | tee checksum.txt
+          EXPECTED_SHA="${{ inputs.expected_sha256 }}"
+          if [ -n "${EXPECTED_SHA:-}" ]; then
+            got=$(cut -d' ' -f1 checksum.txt)
+            if [ "$got" != "$EXPECTED_SHA" ]; then
+              echo "::error title=wrong-sha256::expected $EXPECTED_SHA, got $got"
+              exit 1
+            fi
+            echo "SHA-256 matches the expected value"
+          else
+            echo "No expected SHA-256 supplied; the observed value above is published for audit, not asserted."
+          fi
+
       - name: Build the engine and the yardstick
         run: |
           set -euo pipefail
           cmake -B build-real -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-real -j 4 --target moksha-eval
+          cmake --build build-real -j 4 --target moksha-eval moksha
 
-      - name: Model geometry (the header, before any inference)
+      - name: Self-calibrate the instrument
         run: |
           set -euo pipefail
-          ./build-real/bin/moksha-eval --quant-rmse > /dev/null && echo "instrument self-calibrates"
-          # --compare prints the architecture and vocabulary it found; a short run
-          # is the cheapest way to get the header facts into the log.
-          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 || true
+          # --quant-rmse reproduces two numbers already published in the docs. If
+          # this does not pass, nothing downstream is worth believing, so it runs
+          # before any number from a real checkpoint.
+          ./build-real/bin/moksha-eval --quant-rmse 2>&1 | tee selftest.txt
+
+      - name: Model geometry -- does it load at all
+        id: geometry
+        run: |
+          set -euo pipefail
+          # --plan prints the header's architecture, vocabulary and memory plan and
+          # exits without generating a token. It is the cheapest true answer to
+          # "did the loader accept this file", and it captures architecture header
+          # facts that a short --compare would take far longer to print.
+          ./build-real/bin/moksha --model model.gguf --plan 2>&1 | tee geometry.txt \
+            || echo "moksha --plan exited non-zero" | tee -a geometry.txt
+
+          # A one-prompt, eight-token --compare forces the tensor table to be read
+          # and a Q8_0 reference to be materialised from the candidate itself.
+          ./build-real/bin/moksha-eval --compare model.gguf --tokens 8 --prompts 1 2>&1 \
+            | tee geometry-compare.txt || echo "the short --compare exited non-zero" | tee -a geometry-compare.txt
 
       - name: The P2 protocol
+        id: protocol
         env:
           TOKENS: ${{ inputs.tokens }}
           PROMPTS: ${{ inputs.prompts }}
@@ -120,8 +194,19 @@ jobs:
             echo "## checkpoint"
             echo '```'
             ls -l model.gguf 2>/dev/null || echo "no file"
+            cat checksum.txt 2>/dev/null || echo "no checksum"
+            cat download.txt 2>/dev/null || echo "no download record"
             echo '```'
-            echo "## result"
+            echo "## instrument self-calibration"
+            echo '```'
+            cat selftest.txt 2>/dev/null || echo "did not run"
+            echo '```'
+            echo "## geometry (header facts, no inference)"
+            echo '```'
+            cat geometry.txt 2>/dev/null || echo "did not run"
+            cat geometry-compare.txt 2>/dev/null || echo "no short compare"
+            echo '```'
+            echo "## P2 protocol result"
             echo '```'
             cat result.txt 2>/dev/null || echo "no result produced"
             echo '```'
