@@ -48,6 +48,15 @@ void print_usage(const char* prog) {
         "  --transition-pred <N> MoE transition predictor lookahead in sequences (default: 0 = off)\n"
         "  --transition-topk <N> Per-node top-k for the transition predictor's expert set\n"
         "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall, 0 = dense (max %u)\n"
+        // The autotune API has existed since v1.7 with no caller in any tool, so
+        // DualBandPlanner -- a complete, tested band-mass estimator -- could only be
+        // reached from a unit test. A working API nobody can call is the same gap as
+        // a flag that parses and does nothing, which is what the audit found next to
+        // it. This is its first real caller.
+        "  --kv-autotune <N>     Calibrate the recall budget over N decode steps, then\n"
+        "                        apply the measured suggestion (default: off). Applies once\n"
+        "                        per run, post-open (0 = off)\n"
+        "  --kv-autotune-report  Print the calibrated budget and near-band mass to stderr\n"
         "  --expert-policy <m>   Adaptive expert residency (v1.6): csv of lease,victims,admission\n"
         "  --expert-pins <K>     Pin the K hottest experts per MoE layer (0 = none)\n"
         "  --vulkan-uma          Probe zero-copy Vulkan 1.3 UMA iGPU co-processor\n"
@@ -203,6 +212,10 @@ int main(int argc, char** argv) {
     bool        emit_plan   = false;
     bool        emit_ctx    = false;
     bool        ram_gb_set  = false;
+    // First caller of the v1.7 adaptive recall API. Zero steps means off, so the
+    // default path is byte-identical to before this flag existed.
+    uint32_t    autotune_steps  = 0;
+    bool        autotune_report = false;
     bool        ram_mb_set  = false;
     bool        ctx_set     = false;
 
@@ -367,6 +380,10 @@ int main(int argc, char** argv) {
                              "[moksha] --kv-top-m %u clamped to the recall-index cap of %u positions\n",
                              requested, MOKSHA_KV_MAX_RECALL);
             }
+        } else if (!std::strcmp(a, "--kv-autotune") && i + 1 < argc) {
+            autotune_steps = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (!std::strcmp(a, "--kv-autotune-report")) {
+            autotune_report = true;
         } else if (!std::strcmp(a, "--expert-policy") && i + 1 < argc) {
             const char* m = argv[++i];
             uint32_t mask = 0;
@@ -480,6 +497,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s", w);
         }
     }
+
+    // The calibration window is opened AFTER prefill, not here -- see below. It needs
+    // a KV span longer than one position, and before prefill there is none.
+    bool autotune_open = false;
 
     const uint32_t max_seq = moksha_max_context(ctx);
     const size_t   plen    = std::strlen(prompt);
@@ -637,6 +658,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Now there is a KV span to measure. The engine arms and collects by itself while
+    // a window is open, so the host only opens it and applies what comes back -- which
+    // is the part nothing did until now.
+    //
+    // A refusal is reported, not fatal: a one-token prompt has no far band, so there
+    // is nothing to calibrate and the run proceeds with the budget unchanged.
+    if (autotune_steps > 0) {
+        const moksha_status_t as = moksha_kv_autotune_begin(ctx, autotune_steps);
+        if (as == MOKSHA_OK) {
+            autotune_open = true;
+            std::fprintf(stderr, "[moksha] kv-autotune: calibrating over %u decode steps\n",
+                         autotune_steps);
+        } else {
+            std::fprintf(stderr,
+                         "[moksha] kv-autotune unavailable (%s): needs more than one "
+                         "prefilled token to have a far band to measure; running with "
+                         "the recall budget unchanged\n",
+                         moksha_status_string(as));
+        }
+    }
+
     const int32_t eos = moksha_eos_token(ctx);
     uint32_t n_recent = 0;
     for (int32_t i = 0; i < n_prompt; ++i) {
@@ -680,6 +722,71 @@ int main(int argc, char** argv) {
                 break;
             }
             cur = moksha_sample(ctx, logits, &sp, recent, n_recent);
+        }
+    }
+
+    // Close the loop: apply what the planner measured. Applying changes which far
+    // positions are recalled, so it is deliberately done ONCE, after generation,
+    // rather than mid-stream -- a budget that moved between tokens would make the
+    // output depend on where the calibration happened to land, which is precisely
+    // the kind of silent nondeterminism this engine refuses elsewhere.
+    //
+    // MEASURED LIMITATION, stated here because it is invisible otherwise: an applied
+    // budget does NOT change the run it was measured on. KvCache records its recall
+    // sketches at WRITE time and only when sparse_top_m_ > 0 at that moment
+    // (kv_cache.cpp: `if (sparse_top_m_ > 0 && (kd % 16 == 0))`), so a prefill that
+    // ran dense leaves no sketches for those positions to recall -- applying 5
+    // afterwards recalls nothing, and the route digest is bit-identical to a run
+    // with no budget at all. Verified: --kv-top-m 5 at open DOES change the digest
+    // (890dd2... vs 139dee...), while the same 5 applied post-hoc does not.
+    //
+    // So this flag's value is the MEASUREMENT and the size it reports, which a user
+    // can then pass as --kv-top-m on the next run. Moving the budget earlier -- open
+    // with a provisional budget, calibrate, then resize -- would make a single run
+    // adaptive, but it would also mean the KV writes during calibration were made
+    // under a budget that was never measured, which is the same guess in a new
+    // place. Reporting the number is the honest half; the user applies it.
+    if (autotune_open || autotune_report) {
+        const moksha_kv_autotune_state_t ast = moksha_kv_autotune_state(ctx);
+        const uint32_t suggested = moksha_kv_autotune_suggest(ctx);
+        const float near_mass = moksha_kv_autotune_near_mass(ctx);
+        if (autotune_report) {
+            std::fprintf(stderr,
+                         "[moksha] kv-autotune: state=%d suggested_top_m=%u near_band_mass=%.4f\n",
+                         static_cast<int>(ast), suggested, static_cast<double>(near_mass));
+        }
+        // DONE means the window completed and applied its own budget inside the
+        // engine; READY means it completed but the result is not yet applied. Both are
+        // success. The first version tested only READY, so a completed calibration
+        // (state=2, suggested=5) was reported as "the window did not complete", which
+        // is the opposite of what had just happened.
+        if (autotune_open && suggested > 0 &&
+            (ast == MOKSHA_KV_AUTOTUNE_READY || ast == MOKSHA_KV_AUTOTUNE_DONE)) {
+            const moksha_status_t ap = moksha_set_kv_top_m(ctx, suggested);
+            if (ap == MOKSHA_OK) {
+                std::fprintf(stderr,
+                             "[moksha] kv-autotune: applied recall budget %u from a "
+                             "near-band mass of %.4f\n",
+                             moksha_kv_top_m(ctx), static_cast<double>(near_mass));
+            } else {
+                std::fprintf(stderr, "[moksha] kv-autotune: apply rejected: %s\n",
+                             moksha_status_string(ap));
+            }
+        } else if (autotune_open) {
+            // Say which of the two "nothing" cases this is. A window that opened and
+            // never collected a step is a different problem from a window that saw
+            // nothing worth budgeting, and conflating them is how a real wiring bug
+            // (speculative decoding never arming the capture) hid behind a plausible
+            // message.
+            std::fprintf(stderr,
+                         "[moksha] kv-autotune: no budget applied (state=%d suggested=%u) -- "
+                         "%s\n",
+                         static_cast<int>(ast), suggested,
+                         ast == MOKSHA_KV_AUTOTUNE_OFF
+                             ? "the calibration window never collected a decode step; "
+                               "speculative decoding bypasses the capture hook, so use "
+                               "--no-spec with --kv-autotune"
+                             : "the measurement found no far band worth budgeting");
         }
     }
 

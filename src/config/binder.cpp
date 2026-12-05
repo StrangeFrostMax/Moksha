@@ -167,8 +167,13 @@ static const Knob kKnobs[] = {
       "post-open recall budget; the config field kv_sparse_top_m covers the same knob "
       "at open time, so a flag is not needed. Listed so the gate can prove the "
       "duplication is deliberate"),
-    K("moksha_kv_autotune_begin", MUTATOR, PERF, nullptr,     false, false, false,
-      "calibration sweep a caller drives; no flag is appropriate"),
+    K("moksha_kv_autotune_begin", MUTATOR, PERF, "--kv-autotune",  true, false, true,
+      "PARTIAL: the CLI now opens the window (--kv-autotune N) and reports what the "
+      "planner measured, which is the first caller this API has ever had. The server "
+      "is deliberately not wired: an applied budget does not change the run it was "
+      "measured on, because recall sketches are written only when the budget was "
+      "already nonzero at prefill time. Shipping that through HTTP would let an "
+      "operator believe a server was adapting when it was reporting"),
 
     // ---- COMPILE ---------------------------------------------------------
     K("MOKSHA_ARD_EXACT_ZERO", COMPILE, CORE, nullptr,        true, true, true,
