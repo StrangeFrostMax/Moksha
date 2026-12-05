@@ -25,10 +25,17 @@ jobs:
           make clean
           make -j"$(nproc)" > /tmp/build.log 2>&1 || {
             rc=$?
-            grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -60
-            grep -E 'error:|Error [0-9]|undefined reference' /tmp/build.log | head -25 | while IFS= read -r line; do
-              echo "::error title=build::$line"
+            # Two separate patterns on purpose. A COMPILER error says "error:", but
+            # make's own summary says "Error 1" / "Error 2" and contains the failing
+            # target -- which is the only line that identifies WHICH unit failed when
+            # the diagnostic itself scrolled out of the captured window.
+            grep -E 'error:|Error [0-9]|undefined reference|No rule to make' /tmp/build.log | head -25 | while IFS= read -r line; do
+              echo "::error title=build-diagnostic::$line"
             done
+            grep -E '^make.*Error [0-9]' /tmp/build.log | head -10 | while IFS= read -r line; do
+              echo "::error title=build-target::$line"
+            done
+            grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -40
             exit $rc
           }
           grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -5
@@ -461,7 +468,11 @@ jobs:
           $out | ForEach-Object {
             $line = $_.ToString()
             Write-Host $line
-            if ($line -match '\[FAIL\]' -or $line -match 'Failed') {
+            # ctest's own summary is "N - test_name (Failed)"; the [FAIL] lines come
+            # from the gate itself. Annotating both means the checks API names the
+            # gate AND the assertion, instead of reporting "1 tests failed out of 33"
+            # and leaving the reader to open the raw log for the name.
+            if ($line -match '\[FAIL\]' -or $line -match '\(Failed\)' -or $line -match '\*\*\*Failed') {
               Write-Output "::error::$line"
             }
           }
