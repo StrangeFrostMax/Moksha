@@ -209,9 +209,12 @@ jobs:
 
           emit "=== TRACE ==="
           if [ -f trace.txt ]; then
-            # The per-position evidence first, then the summary, so the summary is not
-            # the part that gets cut when the annotation budget runs out.
-            while IFS= read -r l; do emit "$l"; done < <(grep -E '^(model|vocab|protocol|=== prompt)' trace.txt | head -6)
+            # THE FIRST LINES, UNFILTERED. The previous version grepped for known
+            # patterns and emitted only those, so when the tracer failed before
+            # printing anything matching them, the entire trace section was empty and
+            # the failure explained nothing. A diagnostic that only relays what it
+            # expected is not a diagnostic.
+            while IFS= read -r l; do emit "$l"; done < <(head -8 trace.txt)
             while IFS= read -r l; do emit "$l"; done < <(grep -E '^  q=' trace.txt | head -10)
             while IFS= read -r l; do emit "$l"; done < <(sed -n '/--- summary/,$p' trace.txt)
           else
