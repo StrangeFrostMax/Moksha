@@ -186,11 +186,19 @@ foreach(t
     test_gateW_transition_prediction
     test_gateX_kv_axis
     test_gateY_lookahead_input
+    test_gateZ_sealkv_block_mean
+    test_gateAA_ram_budget
+    test_gateAB_ring_depth
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
     if(MSVC)
         target_compile_options(${t} PRIVATE /EHsc)
+    endif()
+    # Gate AA reads its own peak working set via K32GetProcessMemoryInfo. On current SDKs that
+    # lives in kernel32, but psapi.lib is the documented home and is harmless to link either way.
+    if(WIN32 AND (t STREQUAL "test_gateAA_ram_budget"))
+        target_link_libraries(${t} PRIVATE psapi)
     endif()
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()

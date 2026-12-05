@@ -38,7 +38,13 @@ fi
 echo "Measured: $N_GATES gate binaries"
 
 # The highest gate letter that exists, for the range check.
-HIGHEST=$(printf '%s\n' "${GATES[@]}" | sed -n 's/^test_gate\([A-Z]\).*/\1/p' | sort | tail -1)
+# Gates are suffixed, not single letters, once the alphabet runs out: Z is followed by
+# AA, AB, ... A one-letter pattern silently drops those, which made the range check
+# report "highest = Z" while Gate AA existed -- and "AA" sorts BEFORE "Z" in a plain
+# string sort, so even capturing it would have ranked it wrong. Compare (length, name).
+HIGHEST=$(printf '%s\n' "${GATES[@]}" \
+    | sed -n 's/^test_gate\([A-Z][A-Z]*\)_.*/\1/p' \
+    | awk '{print length($0)"\t"$0}' | sort -k1,1n -k2,2 | cut -f2 | tail -1)
 echo "Measured: highest gate letter = ${HIGHEST:-none}"
 
 DOCS="README.md docs/USER_GUIDE.md docs/TEST_PLAN_AND_STATUS.md docs/BUILD_ROADMAP.md"
@@ -96,13 +102,14 @@ for d in $DOCS; do
         top="${r##*..}"
         top="${top%%[^A-Z ]*}"
         top="$(printf '%s' "$top" | tr -d ' ')"
-        # Compare letters only when both are single letters.
-        if [[ "$top" =~ ^[A-Z]$ && -n "${HIGHEST:-}" ]]; then
-            if [[ "$top" < "$HIGHEST" ]]; then
+        # Compare as (length, name) so Z < AA, matching how the suite is actually ordered.
+        if [[ "$top" =~ ^[A-Z][A-Z]*$ && -n "${HIGHEST:-}" ]]; then
+            if (( ${#top} < ${#HIGHEST} )) ||
+               { (( ${#top} == ${#HIGHEST} )) && [[ "$top" < "$HIGHEST" ]]; }; then
                 err "$d claims gates up to $top but Gate $HIGHEST exists"
             fi
         fi
-    done < <(grep -oE 'Gate [0A-Z]\.\.[A-Z]' "$d" 2>/dev/null)
+    done < <(grep -oE 'Gate [0A-Z]\.\.[A-Z][A-Z]*' "$d" 2>/dev/null)
 done
 [[ $fail -eq $prev ]] && ok "gate ranges cover every gate that exists"
 

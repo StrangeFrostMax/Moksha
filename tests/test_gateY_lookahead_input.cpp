@@ -184,7 +184,7 @@ int main() {
         s.weight_type      = moksha::GgmlType::Q4_K;
         s.expert_type      = moksha::GgmlType::Q4_0;
         const std::string path = moksha::test::temp_file_path("gateY.gguf");
-        CHECK(moksha::test::write_synthetic_model_gguf(path.c_str(), s), "write fixture failed");
+        CHECK(moksha::test::write_synthetic_model_gguf(path.c_str(), s), "Y2 fixture written");
 
         moksha_config_t cfg;
         moksha_default_config(&cfg);
@@ -194,7 +194,16 @@ int main() {
 
         std::vector<int32_t> prompt(32);
         for (int i = 0; i < 32; ++i) prompt[static_cast<size_t>(i)] = 1 + (i * 7) % 200;
-        std::vector<float> lg(256, 0.0f);
+        // The buffer must hold the model's ACTUAL vocab, not the one this file asked for. The
+        // synthetic vocab builder always emits 3 special tokens plus 256 byte tokens before any
+        // merged token, so a spec of n_vocab=256 produces 259. This was 256 floats against a
+        // 259-wide logit vector: a 3-float heap overflow that release builds happened to hide
+        // because engine.cpp redundantly memcpys logits_buf_ into the caller's buffer, reading
+        // past the caller's allocation before writing past it. ASan caught it once the Makefile
+        // stopped skipping this gate. Ask the engine instead of assuming.
+        const uint32_t vocab_n = moksha_vocab_size(ctx);
+        CHECK(vocab_n >= 259u, "Y2 the fixture's vocab is at least the byte-token floor");
+        std::vector<float> lg(vocab_n, 0.0f);
         CHECK(moksha_prefill(ctx, prompt.data(), 32, lg.data()) == MOKSHA_OK, "Y2b prefill");
 
         moksha_stats_t st{};

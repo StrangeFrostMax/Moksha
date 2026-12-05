@@ -606,6 +606,14 @@ struct ArenaPlanResult {
     uint64_t weights_bytes          = 0;
     uint64_t kv_bytes               = 0;
     uint64_t recall_index_bytes     = 0;
+    // Fraction of experts the plan expects to hold in the arena. 0 when the model is dense or
+    // the plan did not reach the expert-sizing branch. When the caller sets an explicit
+    // --slot-frac this echoes it; otherwise it is what the RAM budget could afford.
+    float    expert_slot_fraction_used = 0.0f;
+    // Ping-pong ring depth the plan chose (2..kMaxSlots). The ring is the double-buffered
+    // window streamed FFN weights are read through; deeper is faster and costs one
+    // slot_stride per extra level.
+    uint32_t pingpong_ring_depth   = 2;
     uint64_t resident_weight_bytes  = 0;
     uint64_t streamed_weight_bytes  = 0;
     uint64_t arena_cap              = 0;
@@ -619,6 +627,28 @@ struct ArenaPlanResult {
     bool     paged                  = false;
     bool     fits                   = true;
     bool     below_floor            = false; // explicit budget < KV+scratch floor (Gate F0)
+};
+
+// ----------------------------------------------------------------------------
+// ArenaReservation -- what a budget is spent on, in priority order.
+//
+// The ring depth and the expert slot fraction both want the same spare bytes, and before this
+// existed each one computed its own share from the full budget, so the two could overdraw it
+// together. Spending is therefore centralised here: mandatory first, then a ring floor, then
+// experts, then anything left buys ring depth.
+//
+// The ring floor is depth 2 rather than depth 3 on purpose: a shallow ring costs I/O
+// parallelism, a starved expert pool costs model quality, and quality is not a tunable.
+// ----------------------------------------------------------------------------
+struct ArenaReservation {
+    uint64_t mandatory   = 0; // KV + scratch + backbone + safety margin: cannot be traded
+    uint64_t spare       = 0; // budget - mandatory (0 when no budget was given)
+    uint32_t pingpong_ring_depth = 2;
+
+    // Depth affordable for one ring level, before any expert pool is carved out.
+    void reserve_ring_floor(size_t slot_stride_bytes);
+    // Depth upgrade bought with whatever the expert pool did not take.
+    void spend_remainder_on_ring(size_t slot_stride_bytes);
 };
 
 bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,

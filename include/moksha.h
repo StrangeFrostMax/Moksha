@@ -36,7 +36,15 @@ typedef enum moksha_kv_mode {
     MOKSHA_KV_ROTO4  = 1,  // FWHT + per-32 RMS sigma + 4-bit Gaussian Lloyd-Max (3.56x)
     MOKSHA_KV_ROTO3  = 2,  // FWHT + per-32 RMS sigma + 3-bit Gaussian Lloyd-Max (4.57x)
     MOKSHA_KV_TURBO3 = 3,  // FWHT + per-head sigma + 3-bit Lloyd-Max + 1-bit QJL (4.74x-5.12x)
-    MOKSHA_KV_TURBO4 = 4   // FWHT + per-head fp16 sigma + 4-bit 16-level Lloyd-Max (3.88x-3.94x)
+    MOKSHA_KV_TURBO4 = 4,  // FWHT + per-head fp16 sigma + 4-bit 16-level Lloyd-Max (3.88x-3.94x)
+    // SealKV (arXiv:2612.02036) block-mean subtraction, applied ON TOP of ROTO4's layout:
+    // one fp8 per-channel offset per completed block, subtracted in the rotated domain
+    // before the per-32 RMS sigma and the 4-bit Lloyd-Max code. Byte width is unchanged
+    // from ROTO4 (the offset costs a fixed block header, not a per-token byte), so this is
+    // a codec variant rather than a format break. A rotated mean cannot be removed by the
+    // rotation itself -- ||mu R||_2 = ||mu||_2 for orthogonal R -- which is exactly why the
+    // offset has to be carried explicitly. Measured in docs/SEALKV_BLOCK_MEAN.md.
+    MOKSHA_KV_SEAL4  = 5
 } moksha_kv_mode_t;
 
 typedef enum moksha_io_regime {
@@ -307,6 +315,13 @@ typedef struct moksha_mem_plan {
     uint32_t loop_unroll;            // Layer passes executed per token (loop_count x stack)
     uint32_t paged_regime;           // 1 = PAGED_ASYNC resolved, 0 = RESIDENT
     bool     fits;                   // true when the plan is within ram_budget_bytes
+    // Fraction of routed experts the plan holds in the arena. 0 for dense models. When the
+    // caller passes --slot-frac this echoes it; otherwise it is what the budget could afford,
+    // so a caller can report what it is being traded down to instead of guessing.
+    float    expert_slot_fraction_used;
+    // Depth of the streaming ping-pong ring (2..6). Deeper means better I/O overlap: measured
+    // 1.63x on a streamed dense fixture going from 2 to 6. Chosen from the budget.
+    uint32_t pingpong_ring_depth;
 } moksha_mem_plan_t;
 
 typedef struct moksha_context moksha_context_t;
