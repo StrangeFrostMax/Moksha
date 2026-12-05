@@ -435,7 +435,16 @@ jobs:
               # boilerplate and the annotation arrived empty of the one thing it
               # exists for. `tail -40` plus an explicit last-15-lines fallback covers
               # both a short test and a long one, and the assertion is what matters.
-              detail="$(ctest --test-dir build-cmake -R "^${name}$" --output-on-failure 2>&1 | tail -40)"
+              # A re-run that PASSES produces no failure output at all, so the tail is
+              # pure preamble. That case is itself evidence -- it means the test failed
+              # under load and succeeds alone, i.e. the result depends on machine state
+              # rather than on the code -- so it is reported as such instead of as an
+              # empty annotation.
+              detail="$(ctest --test-dir build-cmake -R "^${name}$" --output-on-failure 2>&1)"
+              if ! printf '%s' "$detail" | grep -qE '\[FAIL\]|FAILED|Assertion|\(Failed\)'; then
+                detail="RE-RUN PASSED IN ISOLATION. The failure above is load-dependent, not deterministic: the same binary on the same machine succeeds when it is not competing with ctest's other tests. Investigate the timing or contention assumptions of this test."
+              fi
+              detail="$(printf '%s' "$detail" | tail -40)"
               echo "::error title=CTest detail: ${name}::$(printf '%s' "$detail" | head -c 3000)"
             done
             exit $rc
