@@ -4,15 +4,17 @@
 #
 # Every other channel from a runner to this repository has failed at least once:
 #
-#   job logs        `gh run view --log` returns EOF from
-#                   results-receiver.actions.githubusercontent.com
-#   job summary     rendered behind a login
-#   check annotations  capped, truncated, and boilerplate-heavy
-#   artifacts       not fetchable with the available token scopes
+#   job logs          `gh run view --log` returns EOF from
+#                     results-receiver.actions.githubusercontent.com
+#   job summary       rendered behind a login
+#   artifacts         not fetchable with the available token scopes
+#   run summary API   POST needs actions:write (this token lacks it) and
+#                     there is no GET at all -- verified 404. An earlier
+#                     version of this file claimed otherwise without testing it.
 #
-# What DOES work is the job summary API: an arbitrary JSON document, up to 65535
-# bytes, readable with a plain `gh api` call. That is enough for a numeric trace and
-# not enough for a 400 MiB checkpoint.
+# Check annotations are the one channel that has actually carried information here,
+# so that is what this workflow publishes through: the control block and the trace,
+# as numbered single-line annotations.
 #
 # So this workflow inverts the usual arrangement. Normally a checkpoint is fetched to
 # where the code is, and measured. Here the code is fetched to where the checkpoint
@@ -169,45 +171,53 @@ jobs:
           echo "exit status: $?" >> trace.txt
           tail -60 trace.txt
 
-      - name: Publish the trace through the summary API
+      - name: Publish the trace as annotations
         if: always()
         run: |
-          # The summary is capped at 65535 bytes, so a long per-position trace is
-          # reduced to its head and its summary block. The tail is the part that
-          # carries the interpretation; the head carries the per-position evidence.
-          python3 - "$RUN_ID" <<'PY'
-          import json, os, subprocess, sys
-
-          run_id = sys.argv[1]
-          def read(name, limit=None):
-              try:
-                  with open(name, encoding='utf-8', errors='replace') as f:
-                      data = f.read()
-              except OSError:
-                  return "<not produced>"
-              return data[:limit] if limit else data
-
-          parts = {
-              "checkpoint":       read("checksum.txt"),
-              "control":          read("control.txt"),
-              "trace_head":       read("trace.txt", 24000),
-              "trace_tail":       read("trace.txt", None)[-12000:],
+          # ANNOTATIONS, NOT THE SUMMARY API.
+          #
+          # The previous version of this step POSTed to
+          # /repos/{owner}/{repo}/actions/runs/{id}/summary and claimed that channel
+          # worked. It does not. There is no GET for it -- `gh api .../summary` returns
+          # 404 -- and the POST needs actions:write, which this token does not have. The
+          # claim was asserted without being tested, in a commit message and a PR body,
+          # and it costs one more round trip to find out.
+          #
+          # Annotations are the channel that has actually carried information all
+          # session: they are what named the Gate J assertion and the second assertion
+          # after it. They are truncated per annotation, so the trace is emitted as
+          # numbered single-line annotations rather than one blob.
+          set -uo pipefail
+          n=0
+          emit() {
+            local line="$1"
+            [ -n "$line" ] || return 0
+            n=$((n + 1))
+            # Cap the count: an unbounded number of annotations is rejected by the API
+            # and useless to read.
+            [ "$n" -le 40 ] || return 0
+            printf '::error title=trace-%02d::%s\n' "$n" "$line"
           }
-          # Concatenate, then trim to the API's 65535-byte limit without splitting a
-          # multi-byte character.
-          doc = "\n".join(f"## {k}\n{v}" for k, v in parts.items())
-          doc = doc.encode("utf-8")[:65000].decode("utf-8", "ignore")
 
-          with open("summary.json", "w", encoding="utf-8") as f:
-              json.dump({"summary": doc}, f)
+          # The control block first: without it a trace is not interpretation-ready.
+          if [ -f control.txt ]; then
+            emit "=== CONTROL (random weights, must show rank near vocab/2) ==="
+            while IFS= read -r l; do emit "$l"; done < control.txt
+          else
+            emit "control did not run -- the trace below is UNVALIDATED"
+          fi
 
-          subprocess.run(["gh", "api", "-X", "POST",
-                          f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}/summary",
-                          "-H", "Accept: application/vnd.github+json",
-                          "--input", "summary.json"], check=False)
+          emit "=== TRACE ==="
+          if [ -f trace.txt ]; then
+            # The per-position evidence first, then the summary, so the summary is not
+            # the part that gets cut when the annotation budget runs out.
+            while IFS= read -r l; do emit "$l"; done < <(grep -E '^(model|vocab|protocol|=== prompt)' trace.txt | head -6)
+            while IFS= read -r l; do emit "$l"; done < <(grep -E '^  q=' trace.txt | head -10)
+            while IFS= read -r l; do emit "$l"; done < <(sed -n '/--- summary/,$p' trace.txt)
+          else
+            emit "trace.txt was not produced"
+          fi
 
-          # The summary API needs actions:write. Fall back to the step summary, which
-          # at least a human can read, rather than losing the trace entirely.
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write("```\n" + doc + "\n```\n")
-          PY
+          # Keep the plain-text copy in the step summary too, for a human who can see it.
+          { echo '```'; cat control.txt 2>/dev/null; echo; cat trace.txt 2>/dev/null; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY" || true
