@@ -29,6 +29,8 @@ public:
     static constexpr uint32_t kMaxSlots = 6;
     static constexpr uint32_t default_slot_count() noexcept { return 2u; }
     static uint32_t slot_count_from_env() noexcept;  // MOKSHA_PREFETCH_SLOTS, clamped [2, kMaxSlots]
+    // Depth that `bytes` can afford: floor(bytes / slot_stride), clamped [2, kMaxSlots].
+    static uint32_t slot_count_for_bytes(size_t bytes, size_t slot_stride) noexcept;
     uint32_t slot_count() const noexcept { return n_slots_; }  // ring depth actually allocated
 
     struct Plan {
@@ -54,10 +56,15 @@ public:
     DensePingPongStore(const DensePingPongStore&) = delete;
     DensePingPongStore& operator=(const DensePingPongStore&) = delete;
 
+    // `requested_depth` (0 = decide) is the ring depth the memory plan chose. It exists because
+    // the ring was previously sized ONLY by MOKSHA_PREFETCH_SLOTS: an environment variable that
+    // knows nothing about the budget or the model. Measured, 8-layer/4096-n_ff streamed fixture:
+    // depth 2 = 68.8 ms, depth 6 = 42.1 ms for 16 steps (1.63x) at +4 MiB of RSS. A fixed depth
+    // of 2 left that on the table at every budget. The env var still overrides, for testing.
     bool init(const GgufReader& gguf, const ModelHParams& hp, const Plan& plan,
               uint32_t io_threads, StaticArena& arena,
               const char* sidecar_path = nullptr, bool try_direct_io = false,
-              float bitplane_tail_threshold = 0.0f) noexcept;
+              float bitplane_tail_threshold = 0.0f, uint32_t requested_depth = 0) noexcept;
     void shutdown() noexcept;
 
     bool     enabled() const noexcept { return active_; }
@@ -75,7 +82,9 @@ public:
     uint32_t total_dense_layers() const noexcept { return n_dense_layers_; }
     uint32_t pinned_count() const noexcept { return n_pinned_; }
     uint32_t streamed_count() const noexcept { return n_streamed_; }
-    size_t   pingpong_arena_bytes() const noexcept { return active_ ? (2 * slot_stride_) : 0; }
+    // Was `2 *` while the arena allocates `n_slots_ *`. Unused at the time, so it never lied to
+    // anyone -- but it was one call site away from under-reporting RSS by 3x at depth 6.
+    size_t   pingpong_arena_bytes() const noexcept { return active_ ? (n_slots_ * slot_stride_) : 0; }
 
     bool is_dense_layer(uint32_t layer) const noexcept {
         return (layer < n_layers_) && is_dense_[layer];

@@ -185,10 +185,19 @@ DensePingPongStore::Plan DensePingPongStore::compute_plan(
     return p;
 }
 
+uint32_t DensePingPongStore::slot_count_for_bytes(size_t bytes, size_t slot_stride) noexcept {
+    if (slot_stride == 0) return default_slot_count();
+    size_t n = bytes / slot_stride;
+    if (n < 2) n = 2;
+    if (n > kMaxSlots) n = kMaxSlots;
+    return static_cast<uint32_t>(n);
+}
+
 bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
                               const Plan& plan, uint32_t io_threads,
                               StaticArena& arena, const char* sidecar_path,
-                              bool try_direct_io, float bitplane_tail_threshold) noexcept {
+                              bool try_direct_io, float bitplane_tail_threshold,
+                              uint32_t requested_depth) noexcept {
     shutdown();
     gguf_           = &gguf;
     n_layers_       = hp.n_layers;
@@ -361,7 +370,19 @@ bool DensePingPongStore::init(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
 
-    n_slots_ = slot_count_from_env();
+    // An explicit environment variable is a test/debug override and always wins; otherwise take
+    // the planner's depth, falling back to the fixed default only when the planner offered
+    // nothing (e.g. the full-RAM path never computes one).
+    {
+        const char* env_depth = std::getenv("MOKSHA_PREFETCH_SLOTS");
+        if (env_depth && env_depth[0]) {
+            n_slots_ = slot_count_from_env();
+        } else if (requested_depth >= 2u) {
+            n_slots_ = (requested_depth > kMaxSlots) ? kMaxSlots : requested_depth;
+        } else {
+            n_slots_ = slot_count_from_env();
+        }
+    }
     uint8_t* raw_pool = static_cast<uint8_t*>(arena.alloc(n_slots_ * slot_stride_, kPageAlign));
     if (!raw_pool) {
         if (bp_active_) { pal::file_close(&bp_file_); bp_active_ = false; }
