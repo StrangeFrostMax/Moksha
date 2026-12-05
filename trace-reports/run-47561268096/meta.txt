@@ -1,0 +1,5 @@
+run: 47561268096
+sha: b69a178fe94fda6e7400033f4439bba83b4c20df
+target: github.com/TinyLLama-4x1.1B-MoE-Q2_K.gguf
+tokens: 192 prompts: 3 every: 16
+control ran: yes

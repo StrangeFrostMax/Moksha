@@ -1,0 +1,60 @@
+opening model.gguf ...
+model   : model.gguf
+vocab   : 32000   max context: 4096
+protocol: 3 prompts x 192 tokens, the eval corpus --compare scores
+
+=== prompt 0: 190 tokens ===
+  q=1    true=#530    [ An] rank=8755    p=7.90e-06 margin=0.807 | 5299:(+0.00)>< 26862:(-0.81)EMA 13171:(-0.81)PER 1050:(-1.35)mer 1516:(-1.40)ms
+  q=17   true=#322    [ and] rank=0       p=9.37e-02 margin=0.413 | 322:(+0.00) and 278:(-0.41) the 372:(-0.42) it 541:(-0.74) but 13:(-0.81).
+  q=33   true=#27611  [ Pref] rank=13000   p=1.48e-08 margin=4.635 | 13:(+0.00). 29871:(-4.63)  2:(-4.78)<2> 313:(-4.91) ( 306:(-5.70) I
+  q=49   true=#3307   [ enough] rank=4       p=2.92e-02 margin=1.854 | 470:(+0.00) or 29892:(-1.85), 297:(-2.64) in 313:(-2.93) ( 3307:(-3.16) enough
+  q=65   true=#2217   [ little] rank=0       p=4.99e-01 margin=1.800 | 2217:(+0.00) little 2846:(-1.80) few 4688:(-2.36) early 4482:(-2.95) low 1422:(-3.30) different
+  q=81   true=#29892  [,] rank=0       p=4.74e-01 margin=0.596 | 29892:(+0.00), 29889:(-0.60). 29871:(-2.21)  322:(-2.22) and 310:(-2.71) of
+  q=97   true=#338    [ is] rank=0       p=4.41e-01 margin=2.163 | 338:(+0.00) is 508:(-2.16) can 278:(-2.47) the 756:(-2.86) has 297:(-2.95) in
+  q=113  true=#338    [ is] rank=0       p=2.78e-01 margin=1.086 | 338:(+0.00) is 29892:(-1.09), 310:(-1.91) of 322:(-2.25) and 756:(-2.65) has
+  q=129  true=#2189   [ perform] rank=22      p=5.20e-03 margin=0.058 | 263:(+0.00) a 278:(-0.06) the 367:(-0.87) be 679:(-1.18) get 697:(-1.62) one
+  q=145  true=#640    [ cont] rank=307     p=3.33e-04 margin=0.241 | 304:(+0.00) to 901:(-0.24) more 263:(-0.37) a 278:(-1.04) the 701:(-1.19) up
+  q=161  true=#322    [ and] rank=0       p=7.45e-01 margin=2.980 | 322:(+0.00) and 541:(-2.98) but 278:(-3.57) the 607:(-3.98) which 565:(-4.13) if
+  q=177  true=#5305   [ direction] rank=7       p=1.87e-02 margin=1.620 | 982:(+0.00) way 5837:(-1.62) ways 8214:(-1.84) manner 29892:(-1.88), 310:(-2.42) of
+
+=== prompt 1: 189 tokens ===
+  q=1    true=#269    [ s] rank=14671   p=2.88e-06 margin=0.807 | 5299:(+0.00)>< 26862:(-0.81)EMA 13171:(-0.81)PER 1050:(-1.35)mer 1516:(-1.40)ms
+  q=17   true=#384    [ck] rank=0       p=6.12e-01 margin=2.004 | 384:(+0.00)ck 4684:(-2.00)cks 29871:(-3.33)  338:(-4.09) is 413:(-4.29) k
+  q=33   true=#297    [ in] rank=1       p=1.52e-01 margin=0.716 | 363:(+0.00) for 297:(-0.72) in 373:(-1.61) on 304:(-2.07) to 472:(-2.65) at
+  q=49   true=#491    [ by] rank=12      p=1.08e-02 margin=1.251 | 29889:(+0.00). 29892:(-1.25), 2745:(-1.27) until 368:(-1.67)ly 1363:(-1.69) because
+  q=65   true=#18414  [ accum] rank=294     p=5.35e-04 margin=0.879 | 278:(+0.00) the 769:(-0.88) then 752:(-1.13) comp 756:(-1.53) has 1959:(-1.80) correct
+  q=81   true=#278    [ the] rank=0       p=3.50e-01 margin=0.992 | 278:(+0.00) the 920:(-0.99) how 825:(-1.07) what 3692:(-1.19) whether 596:(-1.89) your
+  q=97   true=#1059   [ error] rank=2       p=2.47e-02 margin=0.608 | 338:(+0.00) is 310:(-0.61) of 1059:(-1.88) error 3438:(-2.05) cost 508:(-2.43) can
+  q=113  true=#29889  [.] rank=0       p=8.22e-01 margin=3.214 | 29889:(+0.00). 29892:(-3.21), 297:(-4.18) in 363:(-4.21) for 278:(-4.44) the
+  q=129  true=#6416   [ fall] rank=88      p=1.85e-03 margin=0.001 | 1369:(+0.00) start 1072:(-0.00) reg 679:(-0.16) get 9792:(-0.33) recover 748:(-0.38) go
+  q=145  true=#1372   [ts] rank=0       p=9.55e-01 margin=4.581 | 1372:(+0.00)ts 993:(-4.58)ient 29875:(-5.49)i 326:(-5.72)im 10070:(-5.73)ients
+  q=161  true=#367    [ be] rank=0       p=5.73e-01 margin=2.189 | 367:(+0.00) be 505:(-2.19) have 451:(-2.25) not 2360:(-3.17) never 437:(-4.10) do
+  q=177  true=#1319   [ful] rank=0       p=2.90e-01 margin=1.040 | 1319:(+0.00)ful 845:(-1.04)sh 29891:(-1.75)y 449:(-1.91)out 304:(-2.00) to
+
+=== prompt 2: 188 tokens ===
+  q=1    true=#373    [ on] rank=16013   p=2.31e-06 margin=0.807 | 5299:(+0.00)>< 26862:(-0.81)EMA 13171:(-0.81)PER 1050:(-1.35)mer 1516:(-1.40)ms
+  q=17   true=#263    [ a] rank=0       p=4.12e-01 margin=1.596 | 263:(+0.00) a 385:(-1.60) an 925:(-1.98) just 278:(-2.30) the 3763:(-3.75) simply
+  q=33   true=#322    [ and] rank=0       p=4.50e-01 margin=1.488 | 322:(+0.00) and 577:(-1.49) so 408:(-2.19) as 278:(-2.68) the 1951:(-2.85) since
+  q=49   true=#263    [ a] rank=0       p=7.12e-01 margin=2.256 | 263:(+0.00) a 385:(-2.26) an 278:(-2.84) the 1554:(-5.02) something 5232:(-5.25) slow
+  q=65   true=#297    [ in] rank=5       p=3.01e-02 margin=0.846 | 29892:(+0.00), 29871:(-0.85)  29889:(-1.11). 322:(-1.66) and 313:(-2.38) (
+  q=81   true=#267    [es] rank=0       p=8.93e-02 margin=0.960 | 267:(+0.00)es 9678:(-0.96) convers 6931:(-1.48) operations 287:(-1.52)ed 9068:(-1.61) processing
+  q=97   true=#278    [ the] rank=0       p=2.44e-01 margin=1.384 | 278:(+0.00) the 263:(-1.38) a 338:(-1.86) is 322:(-2.15) and 373:(-2.27) on
+  q=113  true=#871    [ only] rank=12      p=5.84e-03 margin=0.491 | 263:(+0.00) a 451:(-0.49) not 278:(-1.02) the 297:(-1.93) in 443:(-2.01) un
+  q=129  true=#263    [ a] rank=1       p=6.70e-02 margin=1.512 | 278:(+0.00) the 263:(-1.51) a 338:(-2.10) is 373:(-2.38) on 445:(-3.06) this
+  q=145  true=#338    [ is] rank=0       p=1.52e-01 margin=1.008 | 338:(+0.00) is 508:(-1.01) can 29915:(-1.07)' 756:(-1.68) has 723:(-1.86) would
+  q=161  true=#263    [ a] rank=0       p=3.71e-01 margin=2.221 | 263:(+0.00) a 17005:(-2.22) measured 278:(-2.47) the 385:(-2.51) an 1304:(-3.65) used
+  q=177  true=#278    [ the] rank=0       p=4.60e-01 margin=0.778 | 278:(+0.00) the 322:(-0.78) and 526:(-2.67) are 338:(-2.89) is 541:(-3.09) but
+
+--- summary over 564 scored positions ---
+  true-token rank: #1 157 | <5 127 | <10 44 | <100 106 | <1000 94 | else 36
+  mean rank of the true token: 278.7 of 32000  (0.0087 of the vocabulary;
+    uniform guessing would give 16000.0, i.e. 0.5 of the vocabulary)
+  top1-top2 margin: mean 0.989  min 0.000  max 7.955
+  probability on the top-1 token: mean 0.2752
+  probability on the TRUE token:  mean 0.1447
+  most frequent top-1 id appears at 11.9% of positions
+
+  reading (heuristic, not a gate):
+    ranking is far below chance and the true token is often among the
+    top predictions -- the forward pass is working on this corpus.
+exit status: 0
