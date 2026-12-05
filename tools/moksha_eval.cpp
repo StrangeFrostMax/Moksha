@@ -319,9 +319,12 @@ bool score_sequence(Scorer& sc, const int32_t* ids, uint32_t n, SequenceScore* o
 //
 // Returns false with a message rather than silently skipping: a reference that
 // could not be built must never look like a comparison that passed.
-bool build_q8_reference(const char* src_path, const char* dst_path, std::string* err) {
-    uint64_t n_tensors = 0, n_bytes = 0;
-    if (!moksha::write_q8_reference(src_path, dst_path, &n_tensors, &n_bytes, err)) return false;
+bool build_q8_reference(const char* src_path, const char* dst_path, std::string* err,
+                        uint64_t* out_requantised = nullptr) {
+    uint64_t n_tensors = 0, n_bytes = 0, n_requantised = 0;
+    if (!moksha::write_q8_reference(src_path, dst_path, &n_tensors, &n_bytes, err,
+                                    &n_requantised)) return false;
+    if (out_requantised) *out_requantised = n_requantised;
 
     // A reference that cannot be reopened is not a reference. Verify the file we
     // just wrote with the same reader that will consume it, and require the tensor
@@ -342,8 +345,20 @@ bool build_q8_reference(const char* src_path, const char* dst_path, std::string*
         }
         return false;
     }
-    std::printf("  reference written: %llu tensors, %.1f MiB of payload\n",
-                (unsigned long long)n_tensors, (double)n_bytes / (1024.0 * 1024.0));
+    std::printf("  reference written: %llu tensors, %.1f MiB of payload, %llu re-quantised\n",
+                (unsigned long long)n_tensors, (double)n_bytes / (1024.0 * 1024.0),
+                (unsigned long long)n_requantised);
+    // ZERO RE-QUANTISED MEANS THE REFERENCE IS A COPY, NOT A PRECISION CHANGE.
+    //
+    // Every re-quantisable tensor was already Q8_0, so the reference carries the
+    // same bytes as the candidate. Any difference the comparison then reports is
+    // noise in THIS tool, not a property of the model, and the reader has to be
+    // told before they read the numbers -- not after.
+    if (n_requantised == 0) {
+        std::printf("  note: no tensor changed type, so the reference is a byte copy of the\n"
+                    "        candidate. Any non-zero delta or disagreement below is the\n"
+                    "        measurement's own noise, not a precision effect.\n");
+    }
     return true;
 }
 
@@ -384,10 +399,17 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
 
     std::string err;
     std::string refpath;
+    // How many tensors the derived reference actually re-encoded. -1 means the
+    // caller supplied --ref, so this tool did not build the reference and cannot
+    // say anything about its precision relative to the candidate.
+    // -1 means "the caller supplied --ref, so this tool did not build it".
+    long long n_requantised = -1;
+    uint64_t  n_requantised_out = 0;
     const char* ref = ref_arg;
     if (!ref) {
         refpath = std::string(model) + ".q8ref.gguf";
-        const bool built = build_q8_reference(model, refpath.c_str(), &err);
+        const bool built = build_q8_reference(model, refpath.c_str(), &err, &n_requantised_out);
+        if (built) n_requantised = static_cast<long long>(n_requantised_out);
         check(built, "a Q8_0 reference is materialised from the candidate itself");
         if (!built) {
             std::printf("  reason: %s\n", err.c_str());
@@ -428,6 +450,10 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     std::vector<std::vector<int32_t>> pass_ids;
     std::vector<uint64_t> pass_content_bytes;
     uint32_t cand_sc_V = 0;
+    // Repetition-copyable positions across every scored prompt, weighted by how
+    // many positions each contributed.
+    double copyable_scored = 0.0;
+    double copyable_denom  = 0.0;
     const uint32_t n_prompts = (prompts < 5) ? prompts : 5;
 
     {
@@ -463,6 +489,13 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
                 continue;
             }
             pass_ids.push_back(std::vector<int32_t>(sc.ids, sc.ids + n_ids));
+            // How much of this prompt could be scored by repetition alone. Summed
+            // over prompts and reported, so a corpus that becomes predictable again
+            // is visible instead of showing up as a suspiciously good accuracy.
+            copyable_scored += static_cast<double>(moksha::eval_corpus_predictability(
+                                   sc.ids, static_cast<uint32_t>(n_ids))) *
+                               static_cast<double>(n_ids - 1);
+            copyable_denom += static_cast<double>(n_ids - 1);
             // Bytes of TEXT this prompt scores, for the bits-per-character axis.
             //
             // MEASURED FROM THE TOKENS, not estimated from the string. An earlier
@@ -592,7 +625,22 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
 
     if (content_bytes > 0) {
         const double bits = mean_nll / std::log(2.0);
-        std::printf("  bits per character: %.4f   (%llu bytes of text, %llu of %llu scored "
+        if (copyable_denom > 0.0) {
+        const double copyable = copyable_scored / copyable_denom;
+        std::printf("  corpus predictability: %.4f   (fraction of scored positions that a "
+                    "repeat-the-previous-follower rule would get right)\n", copyable);
+        // REPORTED, NOT FAILED. Gate AF12 asserts on this; the tool prints it. A
+        // yardstick that refuses to run on a predictable corpus would be a worse
+        // instrument than one that says so loudly, because a caller comparing
+        // against a published figure needs the run to complete.
+        if (copyable > 0.5) {
+            std::printf("  WARNING: over half of this sequence is predictable by repetition. "
+                        "Accuracy below is a copying score, not a language score, and is not\n"
+                        "           comparable to bits-per-character measured on prose.\n");
+        }
+    }
+
+    std::printf("  bits per character: %.4f   (%llu bytes of text, %llu of %llu scored "
                     "tokens are byte-level)\n",
                     bits * (double)n_scored / (double)content_bytes,
                     (unsigned long long)content_bytes,
@@ -632,9 +680,21 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     // without knowing what the reference was derived from. Print it and let the
     // reader see whether it is consistent with the delta above.
     if (n_agree != n_scored) {
-        std::printf("  note: %llu of %llu scored positions disagreed. On a bit-identical "
-                    "reference this should be zero.\n",
-                    (unsigned long long)(n_scored - n_agree), (unsigned long long)n_scored);
+        if (n_requantised == 0) {
+            std::printf("  note: %llu of %llu positions disagreed against a BYTE COPY of the "
+                        "candidate. That is this measurement's noise, not a precision effect "
+                        "-- and it is not zero, which is worth knowing.\n",
+                        (unsigned long long)(n_scored - n_agree), (unsigned long long)n_scored);
+        } else if (n_requantised > 0) {
+            std::printf("  note: %llu of %llu positions disagreed; the reference re-encoded "
+                        "%lld tensors, so disagreement is expected.\n",
+                        (unsigned long long)(n_scored - n_agree), (unsigned long long)n_scored,
+                        n_requantised);
+        } else {
+            std::printf("  note: %llu of %llu positions disagreed against an externally "
+                        "supplied --ref; this tool cannot say how far it differs.\n",
+                        (unsigned long long)(n_scored - n_agree), (unsigned long long)n_scored);
+        }
     }
 
     std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
