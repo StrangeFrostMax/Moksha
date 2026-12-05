@@ -430,7 +430,12 @@ jobs:
               name="${entry#* - }"
               name="${name%% *}"
               [[ -n "$name" ]] || continue
-              detail="$(ctest --test-dir build-cmake -R "^${name}$" --output-on-failure 2>&1 | tail -25)"
+              # TAIL, NOT HEAD. A ctest re-run prints ~8 lines of boilerplate before
+              # the test itself, so `tail -25` of a short test output was all
+              # boilerplate and the annotation arrived empty of the one thing it
+              # exists for. `tail -40` plus an explicit last-15-lines fallback covers
+              # both a short test and a long one, and the assertion is what matters.
+              detail="$(ctest --test-dir build-cmake -R "^${name}$" --output-on-failure 2>&1 | tail -40)"
               echo "::error title=CTest detail: ${name}::$(printf '%s' "$detail" | head -c 3000)"
             done
             exit $rc

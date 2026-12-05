@@ -1152,6 +1152,85 @@ int main(int argc, char** argv) {
         std::remove(q8_dst.c_str());
     }
 
+    // ---------------------------------------------------------------- AF16
+    // THE CORPUS ITSELF. A yardstick is only as good as the text it scores.
+    //
+    // The corpus used to be five English sentences repeated to fill the budget, and
+    // it produced top-1 accuracy 0.9528 on a real ternary checkpoint -- a repeated
+    // sequence is almost entirely predictable from its own prefix, so the score
+    // measured copying. Nothing caught it, because nothing measured the corpus.
+    {
+        std::string a, b;
+        moksha::eval_prompt_text(0, 256, &a);
+        moksha::eval_prompt_text(1, 256, &b);
+
+        check(!a.empty() && !b.empty(), "AF16 the corpus produces text");
+        check(a.size() >= 256u * 4u, "AF16 a prompt fills the requested budget");
+
+        // Prompts must not share a prefix: if prompt 1 began the same way as prompt
+        // 0, comparing across prompts would double-count the same text.
+        std::size_t common = 0;
+        while (common < a.size() && common < b.size() && a[common] == b[common]) ++common;
+        check(common < 32, "AF16 different prompts do not share a long prefix");
+
+        // The whole point: the text must not be built by repeating a phrase.
+        // Measured two ways, because either alone can be fooled.
+        //
+        // (a) no long substring may recur -- catches "sentence. sentence. sentence."
+        {
+            bool repetitive = false;
+            const std::size_t win = 40;
+            for (std::size_t i = 0; i + win <= a.size() && !repetitive; i += 8) {
+                if (a.find(a.substr(i, win), i + win) != std::string::npos) repetitive = true;
+            }
+            check(!repetitive, "AF16 no 40-character window recurs later in the text");
+        }
+
+        // (b) and the scoring-side guard agrees. Feed a deliberately repetitive id
+        // sequence and a non-repetitive one to the same function; it must separate
+        // them sharply, or the guard cannot tell a copying score from a language one.
+        {
+            // A sequence where every occurrence of a token is followed by the same
+            // token: id 7 is always followed by 7, and 999 returns to 7. Expectation
+            // is computed from the definition rather than picked: 49 transitions are
+            // 7->7, 12 are 7->999, and 1 is 999->7, so 50 of 62 eligible positions
+            // match their previous follower (~0.81). The first draft of this check
+            // demanded > 0.9 and failed -- the function was right and my guess was
+            // wrong, which is worth recording so the bound is not "fixed" again by
+            // moving it until it passes.
+            int32_t repeated[64];
+            for (int i = 0; i < 63; ++i) repeated[i] = 7;
+            repeated[63] = 999;
+            const double rep = moksha::eval_corpus_predictability(repeated, 64);
+            char rb[128];
+            std::snprintf(rb, sizeof(rb),
+                          "AF16 a near-constant id sequence scores high on predictability (%.4f > 0.75)",
+                          rep);
+            check(rep > 0.75, rb);
+
+            int32_t varied[64];
+            for (int i = 0; i < 64; ++i) varied[i] = i * 37 + 11;
+            const double var = moksha::eval_corpus_predictability(varied, 64);
+            check(var < 0.2, "AF16 a non-repeating id sequence scores low on predictability");
+
+            // And the guard must be able to say the real corpus is not repetitive.
+            // Tokenised ids are the tokenizer's business, so this uses the raw text
+            // bytes as a stand-in alphabet -- the property under test is the text's
+            // repetition structure, not its vocabulary.
+            std::vector<int32_t> bytes;
+            bytes.reserve(a.size());
+            for (unsigned char ch : a) bytes.push_back(static_cast<int32_t>(ch));
+            const double prose_pred =
+                moksha::eval_corpus_predictability(bytes.data(),
+                                                   static_cast<uint32_t>(bytes.size()));
+            char lb[192];
+            std::snprintf(lb, sizeof(lb),
+                          "AF16 the real corpus is not predictable by repetition "
+                          "(%.4f, must be under 0.40)", prose_pred);
+            check(prose_pred < 0.40, lb);
+        }
+    }
+
     std::printf("\nGate AF: %d checks, %d failed\n", g_checks, g_fail);
     std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;

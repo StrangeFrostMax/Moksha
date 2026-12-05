@@ -101,8 +101,16 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 // their original type: re-encoding a norm would change the model rather than its
 // precision, and a "reference" that differs in more than precision is not a
 // reference.
+//
+// `out_requantised`, when given, receives the number of tensors whose type
+// ACTUALLY changed. It is the honest answer to "is this reference a copy?", and
+// the yardstick needs it: when every re-quantisable tensor is already Q8_0 the
+// reference is byte-identical to the candidate, and only that count can say so.
+// Reporting a disagreement against a copy as though it were a precision difference
+// was a real reporting bug.
 bool write_q8_reference(const char* src_path, const char* dst_path,
-                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err);
+                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err,
+                        uint64_t* out_requantised = nullptr);
 
 // The general form of the same operation: rewrite every re-quantisable 2-D matrix
 // of `src_path` at `dst_type` and write the result to `dst_path`.

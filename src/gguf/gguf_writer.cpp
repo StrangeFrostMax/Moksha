@@ -455,9 +455,10 @@ bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_t
 
 // The yardstick's reference: this general rewriter, pointed at Q8_0.
 bool write_q8_reference(const char* src_path, const char* dst_path,
-                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err) {
+                        uint64_t* out_tensors, uint64_t* out_bytes, std::string* err,
+                        uint64_t* out_requantised) {
     return requantise_model(src_path, dst_path, GgmlType::Q8_0,
-                            out_tensors, out_bytes, nullptr, err);
+                            out_tensors, out_bytes, out_requantised, err);
 }
 
 } // namespace moksha
