@@ -1,0 +1,53 @@
+moksha-eval --compare
+  candidate : model.gguf
+  reference : (Q8_0 derived from the candidate)
+  protocol  : 3 prompts x 256 tokens
+
+  reference written: 320 tensors, 1908.4 MiB of payload, 187 re-quantised
+  [PASS] a Q8_0 reference is materialised from the candidate itself
+  pass 1/2: scoring candidate
+  [PASS] the candidate model opens
+  pass 2/2: scoring reference (candidate now closed)
+  [PASS] the Q8_0 reference opens
+  [PASS] both models share a vocabulary size
+  corpus predictability: 0.1192   (fraction of scored positions that a repeat-the-previous-follower rule would get right)
+  bits per character: 1.4266   (3096 bytes of text, 52 of 607 scored tokens are byte-level)
+
+  peak contexts open at once: 1
+  prompts scored : 3
+  tokens scored  : 607
+  perplexity     : 155.0446   (candidate, nats/token 5.0437)
+  top-1 agreement: 0.4876   (candidate argmax == reference argmax)
+  top-1 accuracy : 0.2273   (candidate argmax == the true next token)
+  mean log-prob delta vs reference: -1.074337 nats/token
+  [PASS] perplexity is a real measurement, not degenerate (155.0446 > 1)
+  [PASS] perplexity is finite and bounded
+  [PASS] top-1 accuracy is not 100% (0.2273) -- a degenerate loop
+  [FAIL] the candidate and reference agree to within 1 nat/token (Q8_0 is near-lossless here)
+  note: 311 of 607 positions disagreed; the reference re-encoded 187 tensors, so disagreement is expected.
+
+moksha-eval: 8 checks, 1 failed
+Command exited with non-zero status 1
+	Command being timed: "./build-real/bin/moksha-eval --compare model.gguf --tokens 256 --prompts 3"
+	User time (seconds): 332.66
+	System time (seconds): 1.83
+	Percent of CPU this job got: 183%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 3:02.13
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 2413732
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 545955
+	Voluntary context switches: 23516
+	Involuntary context switches: 1592
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 3929816
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 1

@@ -1,0 +1,30 @@
+moksha-eval --compare
+  candidate : model.gguf
+  reference : (Q8_0 derived from the candidate)
+  protocol  : 1 prompts x 8 tokens
+
+  reference written: 320 tensors, 1908.4 MiB of payload, 187 re-quantised
+  [PASS] a Q8_0 reference is materialised from the candidate itself
+  pass 1/2: scoring candidate
+  [PASS] the candidate model opens
+  pass 2/2: scoring reference (candidate now closed)
+  [PASS] the Q8_0 reference opens
+  [PASS] both models share a vocabulary size
+  corpus predictability: 0.0000   (fraction of scored positions that a repeat-the-previous-follower rule would get right)
+  bits per character: 2.5709   (49 bytes of text, 0 of 9 scored tokens are byte-level)
+
+  peak contexts open at once: 1
+  prompts scored : 1
+  tokens scored  : 9
+  perplexity     : 16354.4064   (candidate, nats/token 9.7023)
+  top-1 agreement: 0.6667   (candidate argmax == reference argmax)
+  top-1 accuracy : 0.0000   (candidate argmax == the true next token)
+  mean log-prob delta vs reference: -0.384729 nats/token
+  [PASS] perplexity is a real measurement, not degenerate (16354.4064 > 1)
+  [PASS] perplexity is finite and bounded
+  [PASS] top-1 accuracy is not 100% (0.0000) -- a degenerate loop
+  [PASS] the candidate and reference agree to within 1 nat/token (Q8_0 is near-lossless here)
+  note: 3 of 9 positions disagreed; the reference re-encoded 187 tensors, so disagreement is expected.
+
+moksha-eval: 8 checks, 0 failed
+exit status: 0
