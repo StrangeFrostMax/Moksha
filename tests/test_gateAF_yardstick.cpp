@@ -1032,14 +1032,15 @@ int main(int argc, char** argv) {
         check(wrote, "AF15 float fixture written");
 
         if (wrote) {
-            uint64_t t1 = 0, b1 = 0, r1 = 0;
+            uint64_t t1 = 0, b1 = 0;
+            moksha::RequantStats st1;
             std::string err;
             const bool made_q4 = moksha::requantise_model(f32_src.c_str(), q4_mid.c_str(),
                                                           moksha::GgmlType::Q4_K,
-                                                          &t1, &b1, &r1, &err);
+                                                          &t1, &b1, &st1, &err);
             check(made_q4, "AF15 a model is re-quantised to Q4_K (the intermediate)");
             if (!made_q4) std::printf("  reason: %s\n", err.c_str());
-            check(r1 > 0, "AF15 the Q4_K intermediate actually changed tensor types");
+            check(st1.n_requantised > 0, "AF15 the Q4_K intermediate actually changed tensor types");
 
             // The intermediate must really be Q4_K. If the writer had left tensors at
             // their source type, the next step would prove nothing about dequantising.
@@ -1060,16 +1061,19 @@ int main(int argc, char** argv) {
 
             // NOW the path under test: a QUANTISED source (Q4_K), which the old code
             // refused outright.
-            uint64_t t2 = 0, b2 = 0, r2 = 0;
+            uint64_t t2 = 0, b2 = 0;
+            moksha::RequantStats st2;
             err.clear();
             const bool made_q8 = moksha::requantise_model(q4_mid.c_str(), q8_dst.c_str(),
                                                           moksha::GgmlType::Q8_0,
-                                                          &t2, &b2, &r2, &err);
+                                                          &t2, &b2, &st2, &err);
             check(made_q8, "AF15 a Q4_K source is accepted and re-quantised to Q8_0");
             if (!made_q8) {
                 std::printf("  reason: %s\n", err.c_str());
             } else {
-                check(r2 > 0, "AF15 the Q4_K source was dequantised, not copied through");
+                check(st2.n_requantised > 0, "AF15 the Q4_K source was dequantised, not copied through");
+                check(st2.transcode_worst_rel < 0.25,
+                      "AF15 the transcoder's own error is small, so the block layout was read correctly");
                 moksha::GgufReader d;
                 check(d.open(q8_dst.c_str(), true, false), "AF15 the twice-rewritten model reopens");
 

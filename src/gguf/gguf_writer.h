@@ -94,6 +94,28 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
                       uint32_t rows, uint32_t k,
                       std::vector<uint8_t>* dst, std::string* err);
 
+// What a re-quantisation actually did.
+//
+// n_requantised distinguishes a real precision change from a byte copy: when every
+// re-quantisable tensor is already the destination type, the "reference" IS the
+// candidate, and only this count can say so.
+//
+// src_bpw_sum / src_bpw_elems is the mean bits-per-weight of the SOURCE tensors that
+// were replaced. It decides whether a nats/token delta is a precision effect the
+// caller should expect (a 1.75 bpw ternary model against a Q8_0 reference) or a
+// defect (a float model that should have matched to ~1e-9).
+//
+// transcode_worst_rel is the transcoder's OWN error: the worst relative RMS between
+// the re-encoded float values and the dequantised source. A block-layout misread
+// produces order-1 here, which is how a broken dequantiser is caught directly
+// instead of as a slightly worse perplexity three steps downstream.
+struct RequantStats {
+    uint64_t n_requantised = 0;
+    double   src_bpw_sum   = 0.0;    // bits/weight * elements, summed
+    uint64_t src_bpw_elems = 0;      // elements, summed
+    double   transcode_worst_rel = 0.0;
+};
+
 // Build a Q8_0 reference from `src_path` and write it to `dst_path`.
 //
 // Every 2-D matrix with an inner dimension of at least one block is re-encoded
@@ -110,7 +132,7 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 // was a real reporting bug.
 bool write_q8_reference(const char* src_path, const char* dst_path,
                         uint64_t* out_tensors, uint64_t* out_bytes, std::string* err,
-                        uint64_t* out_requantised = nullptr);
+                        RequantStats* out_stats = nullptr);
 
 // The general form of the same operation: rewrite every re-quantisable 2-D matrix
 // of `src_path` at `dst_type` and write the result to `dst_path`.
@@ -126,7 +148,7 @@ bool write_q8_reference(const char* src_path, const char* dst_path,
 // naming it, never silently re-encoded.
 bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_type,
                       uint64_t* out_tensors, uint64_t* out_bytes,
-                      uint64_t* out_requantised, std::string* err);
+                      RequantStats* out_stats, std::string* err);
 
 } // namespace moksha
 

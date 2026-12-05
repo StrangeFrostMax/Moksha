@@ -28,6 +28,8 @@
 #include "src/gguf/gguf_writer.h"
 #include "src/kernels/dispatch.h"
 
+#include <cmath>
+
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -371,7 +373,7 @@ bool quantise_payload(GgmlType src_type, GgmlType dst_type,
 // ---------------------------------------------------------------------------
 bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_type,
                       uint64_t* out_tensors, uint64_t* out_bytes,
-                      uint64_t* out_requantised, std::string* err) {
+                      RequantStats* out_stats, std::string* err) {
     GgufReader src;
     if (!src.open(src_path, /*enable_mmap=*/true, /*try_direct_io=*/false)) {
         if (err) *err = std::string("cannot open '") + src_path + "'";
@@ -406,7 +408,7 @@ bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_t
     const GgufTensorInfo* tis = src.tensors();
     const size_t dst_bs = ggml_blck_size(dst_type);
     uint64_t total = 0;
-    uint64_t n_requantised = 0;
+    RequantStats stats;
 
     for (uint32_t i = 0; i < src.n_tensors(); ++i) {
         const GgufTensorInfo& ti = tis[i];
@@ -437,7 +439,43 @@ bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_t
             }
             t.type = dst_type;
             total += q8.size();
-            if (ti.type != dst_type) ++n_requantised;
+            if (ti.type != dst_type) {
+                ++stats.n_requantised;
+                // Precision of the SOURCE this reference replaces, and how much
+                // error the transcoding itself introduced. The caller needs both:
+                // the first says whether a delta is expected, the second says
+                // whether this writer is correct.
+                const double elems = static_cast<double>(ti.ne[0]) * static_cast<double>(ti.ne[1]);
+                const double src_bits = static_cast<double>(ggml_row_bytes(ti.type, static_cast<size_t>(ti.ne[0])) * 8);
+                stats.src_bpw_sum   += (src_bits / static_cast<double>(ti.ne[0])) * elems;
+                stats.src_bpw_elems += static_cast<uint64_t>(elems);
+
+                // Relative RMS of (re-encoded - original dequantised), measured on
+                // the float values rather than the bytes. A transcoder that read a
+                // block layout wrongly shows up here as a large number, not as a
+                // slightly worse perplexity three steps later.
+                std::vector<float> orig_f32(static_cast<size_t>(elems));
+                std::vector<float> new_f32(static_cast<size_t>(elems));
+                const DequantRowFn dq = get_scalar_kernels().dequant_row;
+                const size_t src_rb_row = ggml_row_bytes(ti.type, static_cast<size_t>(ti.ne[0]));
+                const size_t dst_rb_row = ggml_row_bytes(dst_type, static_cast<size_t>(ti.ne[0]));
+                double se = 0.0, ss = 0.0;
+                for (uint64_t r = 0; r < ti.ne[1]; ++r) {
+                    float* o = orig_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(ti.ne[0]);
+                    float* n = new_f32.data()  + static_cast<size_t>(r) * static_cast<size_t>(ti.ne[0]);
+                    dq(ti.type, raw.data() + r * src_rb_row, o, static_cast<size_t>(ti.ne[0]));
+                    dq(dst_type, q8.data() + r * dst_rb_row,  n, static_cast<size_t>(ti.ne[0]));
+                    for (uint64_t j = 0; j < ti.ne[0]; ++j) {
+                        const double d = static_cast<double>(n[j]) - static_cast<double>(o[j]);
+                        se += d * d;
+                        ss += static_cast<double>(o[j]) * static_cast<double>(o[j]);
+                    }
+                }
+                if (ss > 0.0) {
+                    const double rel = std::sqrt(se / ss);
+                    if (rel > stats.transcode_worst_rel) stats.transcode_worst_rel = rel;
+                }
+            }
             w.add_tensor(t, std::move(q8));
         } else {
             total += raw.size();
@@ -447,18 +485,18 @@ bool requantise_model(const char* src_path, const char* dst_path, GgmlType dst_t
 
     if (!w.write(dst_path, err)) return false;
 
-    if (out_tensors)    *out_tensors    = src.n_tensors();
-    if (out_bytes)      *out_bytes      = total;
-    if (out_requantised) *out_requantised = n_requantised;
+    if (out_tensors) *out_tensors = src.n_tensors();
+    if (out_bytes)   *out_bytes   = total;
+    if (out_stats)   *out_stats   = stats;
     return true;
 }
 
 // The yardstick's reference: this general rewriter, pointed at Q8_0.
 bool write_q8_reference(const char* src_path, const char* dst_path,
                         uint64_t* out_tensors, uint64_t* out_bytes, std::string* err,
-                        uint64_t* out_requantised) {
+                        RequantStats* out_stats) {
     return requantise_model(src_path, dst_path, GgmlType::Q8_0,
-                            out_tensors, out_bytes, out_requantised, err);
+                            out_tensors, out_bytes, out_stats, err);
 }
 
 } // namespace moksha
