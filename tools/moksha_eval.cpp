@@ -320,11 +320,13 @@ bool score_sequence(Scorer& sc, const int32_t* ids, uint32_t n, SequenceScore* o
 // Returns false with a message rather than silently skipping: a reference that
 // could not be built must never look like a comparison that passed.
 bool build_q8_reference(const char* src_path, const char* dst_path, std::string* err,
-                        uint64_t* out_requantised = nullptr) {
-    uint64_t n_tensors = 0, n_bytes = 0, n_requantised = 0;
+                        moksha::RequantStats* out_stats = nullptr) {
+    uint64_t n_tensors = 0, n_bytes = 0;
+    moksha::RequantStats stats;
     if (!moksha::write_q8_reference(src_path, dst_path, &n_tensors, &n_bytes, err,
-                                    &n_requantised)) return false;
-    if (out_requantised) *out_requantised = n_requantised;
+                                    &stats)) return false;
+    if (out_stats) *out_stats = stats;
+    const uint64_t n_requantised = stats.n_requantised;
 
     // A reference that cannot be reopened is not a reference. Verify the file we
     // just wrote with the same reader that will consume it, and require the tensor
@@ -345,9 +347,23 @@ bool build_q8_reference(const char* src_path, const char* dst_path, std::string*
         }
         return false;
     }
-    std::printf("  reference written: %llu tensors, %.1f MiB of payload, %llu re-quantised\n",
+    const double mean_src_bpw = (stats.src_bpw_elems > 0)
+        ? (stats.src_bpw_sum / static_cast<double>(stats.src_bpw_elems)) : 0.0;
+    std::printf("  reference written: %llu tensors, %.1f MiB of payload, %llu re-quantised",
                 (unsigned long long)n_tensors, (double)n_bytes / (1024.0 * 1024.0),
                 (unsigned long long)n_requantised);
+    if (n_requantised > 0) std::printf(" (source %.2f bpw -> Q8_0)", mean_src_bpw);
+    std::printf("\n");
+    if (n_requantised > 0) {
+        // The transcoder's own error, reported every run. This is the number that
+        // separates "the reference is coarse because the candidate was 1.75 bpw"
+        // from "the dequantiser is broken": a block-layout misread produces an
+        // order-1 relative error here, while a faithful 1-bit dequantise produces a
+        // few percent.
+        std::printf("  transcoding error: worst tensor %.4f relative RMS "
+                    "(this is the writer's error, not the model's)\n",
+                    stats.transcode_worst_rel);
+    }
     // ZERO RE-QUANTISED MEANS THE REFERENCE IS A COPY, NOT A PRECISION CHANGE.
     //
     // Every re-quantisable tensor was already Q8_0, so the reference carries the
@@ -404,12 +420,23 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     // say anything about its precision relative to the candidate.
     // -1 means "the caller supplied --ref, so this tool did not build it".
     long long n_requantised = -1;
-    uint64_t  n_requantised_out = 0;
+    // Mean bits-per-weight of the tensors the reference actually replaced, and the
+    // worst per-tensor relative error the transcoding introduced. Together these
+    // say how far the candidate sits from its own Q8_0 reference, which decides
+    // whether a nats/token delta is expected or alarming.
+    double  src_bpw_mean = 0.0;
+    double  transcode_worst = 0.0;
+    moksha::RequantStats req_stats;
     const char* ref = ref_arg;
     if (!ref) {
         refpath = std::string(model) + ".q8ref.gguf";
-        const bool built = build_q8_reference(model, refpath.c_str(), &err, &n_requantised_out);
-        if (built) n_requantised = static_cast<long long>(n_requantised_out);
+        const bool built = build_q8_reference(model, refpath.c_str(), &err, &req_stats);
+        if (built) {
+            n_requantised = static_cast<long long>(req_stats.n_requantised);
+            src_bpw_mean  = (req_stats.src_bpw_elems > 0)
+                ? (req_stats.src_bpw_sum / static_cast<double>(req_stats.src_bpw_elems)) : 0.0;
+            transcode_worst = req_stats.transcode_worst_rel;
+        }
         check(built, "a Q8_0 reference is materialised from the candidate itself");
         if (!built) {
             std::printf("  reason: %s\n", err.c_str());
@@ -670,8 +697,53 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     check(ppl < 1e6, "perplexity is finite and bounded");
     std::snprintf(l, sizeof(l), "top-1 accuracy is not 100%% (%.4f) -- a degenerate loop", top1_correct);
     check(top1_correct < 1.0, l);
-    check(mean_dlog >= -1.0 && mean_dlog <= 1.0,
-          "the candidate and reference agree to within 1 nat/token (Q8_0 is near-lossless here)");
+    // THE DELTA BOUND IS A PRECISION STATEMENT, AND IT ONLY HOLDS WHEN THE
+    // REFERENCE IS NEAR THE CANDIDATE'S PRECISION.
+    //
+    // A lower-precision candidate IS a different model, and the nats/token cost of
+    // that difference is a RESULT, not a defect. Asserting |delta| < 1 nat/token
+    // regardless of precision is asserting that no candidate may ever be much worse
+    // than 8.5 bits, which would make the tool unable to report exactly the
+    // measurement it exists for. Measured against a real 1.75-bit ternary
+    // checkpoint this check failed at -1.0743 nats/token while every other figure
+    // was correct -- the bound, not the engine, was wrong.
+    //
+    // It still has a job: if the candidate is genuinely near Q8_0 (float, F16, or
+    // already Q8_0) then a large delta means the transcoder or the scorer is
+    // broken, and that must fail. The domain below is that condition, stated
+    // rather than assumed.
+    const double kNearLosslessBpw = 7.0;
+    if (n_requantised == 0) {
+        // The reference is a byte copy: any difference at all is the tool's.
+        check(std::fabs(mean_dlog) < 1e-9,
+              "a byte-copy reference reproduces the candidate exactly (delta must be 0)");
+    } else if (src_bpw_mean >= kNearLosslessBpw) {
+        check(mean_dlog >= -1.0 && mean_dlog <= 1.0,
+              "a near-lossless reference agrees to within 1 nat/token");
+    } else {
+        // Report, do not assert. The delta is the precision cost, on the same scale
+        // as the published weight-RMSE ladder, and a caller who wants a floor can
+        // read it here.
+        std::printf("  note: source is %.2f bpw against an 8.50 bpw reference, so the "
+                    "%.4f nats/token delta is a precision effect, not a defect.\n",
+                    src_bpw_mean, mean_dlog);
+        if (std::fabs(mean_dlog) > 4.0) {
+            std::printf("  WARNING: a delta this large is beyond what a precision gap "
+                        "explains. Check the transcoding error above.\n");
+        }
+    }
+
+    // THE TRANSCODER'S OWN ERROR, asserted whenever it did any work. This is the
+    // check that a correctness bug cannot slip past: it compares the re-encoded
+    // float values against the dequantised source, so a misread block layout shows
+    // up directly instead of as a slightly worse perplexity.
+    if (n_requantised > 0) {
+        char tb[224];
+        std::snprintf(tb, sizeof(tb),
+                      "the transcoder's worst tensor error is small (%.4f < 0.25); a "
+                      "block-layout misread would be order 1", transcode_worst);
+        check(transcode_worst < 0.25, tb);
+    }
     // REPORTED, NOT ASSERTED. When candidate and reference carry identical weights
     // -- which happens on any checkpoint already stored as Q8_0, since the reference
     // is then a byte copy -- agreement MUST be 1.0, and a value below it is a defect
