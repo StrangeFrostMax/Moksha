@@ -22,8 +22,24 @@
 #include <cstring>
 #include <cstdlib>
 
+// Gate AA needs two things the standard library does not offer portably: a way to read the
+// process's own peak RSS, and a way to run a case in a fresh process. The first version of this
+// file included <unistd.h> unconditionally, which broke the Windows CI leg outright
+// (C1083: cannot open include file 'unistd.h'). Both are behind _WIN32 here, matching the
+// convention already used by Gate B and Gate I.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <unistd.h>
 #include <sys/wait.h>
+#endif
 
 namespace {
 
@@ -38,12 +54,21 @@ void check(bool cond, const char* what) {
     }
 }
 
+// Peak RSS in KiB, or -1 where the platform has no equivalent.
 void reset_hwm() {
+#if !defined(_WIN32)
+    // VmHWM never falls, so a baseline taken after other work already includes that work's peak.
     FILE* f = std::fopen("/proc/self/clear_refs", "w");
     if (f) { std::fputs("5", f); std::fclose(f); }
+#endif
 }
 
 long hwm_kb() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return -1;
+    return static_cast<long>(pmc.PeakWorkingSetSize / 1024);
+#else
     FILE* f = std::fopen("/proc/self/status", "r");
     if (!f) return -1;
     char line[256];
@@ -53,6 +78,7 @@ long hwm_kb() {
     }
     std::fclose(f);
     return v;
+#endif
 }
 
 struct Row {
@@ -155,6 +181,12 @@ int main() {
         // of this gate printed the whole table six times for exactly that reason. The child
         // writes to stderr only and _exit()s without flushing.
         std::fflush(stdout);
+#if defined(_WIN32)
+        // No fork on Windows. The measurement is only reported here, never asserted, so not
+        // running it costs the platform nothing but a printed number.
+        std::fprintf(stderr, "    %10u  %13.1f  %12s\n", b, 0.0, "(no fork on Windows)");
+        continue;
+#else
         const pid_t pid = fork();
         if (pid == 0) {
             moksha_config_t cfg;
@@ -179,6 +211,7 @@ int main() {
         }
         int status = 0;
         waitpid(pid, &status, 0);
+#endif
     }
 
     if (g_failures == 0) {

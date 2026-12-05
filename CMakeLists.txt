@@ -195,5 +195,10 @@ foreach(t
     if(MSVC)
         target_compile_options(${t} PRIVATE /EHsc)
     endif()
+    # Gate AA reads its own peak working set via K32GetProcessMemoryInfo. On current SDKs that
+    # lives in kernel32, but psapi.lib is the documented home and is harmless to link either way.
+    if(WIN32 AND (t STREQUAL "test_gateAA_ram_budget"))
+        target_link_libraries(${t} PRIVATE psapi)
+    endif()
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
