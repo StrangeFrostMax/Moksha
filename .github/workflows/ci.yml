@@ -21,34 +21,28 @@ jobs:
         # raw job log. Capturing to a file (rather than piping) keeps make's own exit
         # status AND lets every diagnostic be re-emitted as an annotation.
         run: |
-          set -o pipefail
-          make clean
-          make -j"$(nproc)" > /tmp/build.log 2>&1 || {
-            rc=$?
-            # Two separate patterns on purpose. A COMPILER error says "error:", but
-            # make's own summary says "Error 1" / "Error 2" and contains the failing
-            # target -- which is the only line that identifies WHICH unit failed when
-            # the diagnostic itself scrolled out of the captured window.
-            grep -E 'error:|Error [0-9]|undefined reference|No rule to make' /tmp/build.log | head -25 | while IFS= read -r line; do
-              echo "::error title=build-diagnostic::$line"
-            done
-            grep -E '^make.*Error [0-9]' /tmp/build.log | head -10 | while IFS= read -r line; do
-              echo "::error title=build-target::$line"
-            done
-            # FALLBACK, and the reason this exists: on a run where nothing matched
-            # either pattern the job failed with one bare "exit code 1" annotation,
-            # and the diagnostic was unreadable from the checks API. A filter that
-            # can match nothing is not a diagnosis channel. If no specific line was
-            # found, the tail of the log is annotated verbatim -- noisy, but the
-            # alternative is a red X with no text.
-            if ! grep -qE 'error:|Error [0-9]|undefined reference|No rule to make' /tmp/build.log; then
-              grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -20 | while IFS= read -r line; do
-                echo "::error title=build-log-tail::$line"
-              done
-            fi
+          # Every step of this is written to survive being wrong. Four consecutive
+          # CI runs failed here and each one reported a single bare "exit code 1",
+          # because the failure matched none of the patterns the previous version
+          # grepped for -- and when a filter matches nothing it emits nothing, so the
+          # job goes red with no text at all. The summary line below is emitted
+          # unconditionally, BEFORE any filtering, and states rc and the log size: if
+          # the log is empty the problem is not in the build, and that is worth
+          # knowing from the checks API alone.
+          set +e
+          make clean > /tmp/clean.log 2>&1
+          clean_rc=$?
+          make -j"$(nproc)" > /tmp/build.log 2>&1
+          rc=$?
+          bytes=$(wc -c < /tmp/build.log 2>/dev/null || echo 0)
+          echo "::notice title=build-summary::clean_rc=${clean_rc} make_rc=${rc} bytes=${bytes} jobs=$(nproc)"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=build-summary::make failed rc=${rc} bytes=${bytes}"
+            grep -nE 'error:|Error [0-9]|undefined reference|No rule to make|collect2|ld:' /tmp/build.log \
+              | head -30 | while IFS= read -r line; do echo "::error title=build::$line"; done
             grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -40
-            exit $rc
-          }
+            exit "$rc"
+          fi
           grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -5
 
       - name: Verify Zero AVX-512 (zmm) & Zero AMX Instructions
