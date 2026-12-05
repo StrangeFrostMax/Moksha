@@ -61,13 +61,56 @@ void turbo_rotate(const float* x, float* out, uint32_t dim, uint64_t seed) noexc
 // Exact inverse orthogonal transform: out = R^-1 * y = S * (1/sqrt(c)) * H * y
 void turbo_unrotate(const float* y, float* out, uint32_t dim, uint64_t seed) noexcept;
 
+// ============================================================================
+// SealKV block-mean offset (arXiv:2612.02036)
+//
+// The cache is quantised once a block of tokens has arrived, so the block's per-channel
+// mean is known and fixed. Subtracting it before the codec is a gain the rotation cannot
+// give: for orthogonal R, ||mu R||_2 = ||mu||_2, so a rotation redistributes the offset
+// but cannot remove it. This project's own measurement of that is in
+// docs/SEALKV_BLOCK_MEAN.md -- the gain is real and DEPENDS ENTIRELY on how much of the
+// block's energy the mean carries, which is a property of the model, not the codec.
+//
+// Storage: one int8 per (block, channel) with one fp32 scale per block. The offset lives
+// in a side table, not in the per-token bytes, so a sealed token costs exactly what a
+// ROTO4 token costs.
+// ============================================================================
+static constexpr uint32_t kSealBlockTokens = 32;
+
+struct SealMeanTable {
+    int8_t*  mu_i8     = nullptr;   // [n_blocks][head_dim]
+    float*   mu_scale  = nullptr;   // [n_blocks]
+    uint32_t head_dim  = 0;
+    uint32_t n_blocks  = 0;
+};
+
+// Compute block `block`'s per-channel mean from `count` rotated rows (row stride head_dim)
+// and store it quantised. `count` may be < kSealBlockTokens for a short final block.
+void seal_build_block_mean(SealMeanTable& t, uint32_t block, const float* rotated_rows,
+                           uint32_t count) noexcept;
+
 // Compress an ALREADY-ROTATED head vector r_vec[head_dim] into dst
 void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_dim,
                        void* dst, bool is_key_for_qjl = false) noexcept;
 
+// SealKV encode: subtract the block's offset, then code the RESIDUAL with the ROTO4
+// layout. This is the half that makes the mode work -- coding the full vector and adding
+// the mean back at read time counts the offset twice, which is 12x worse than not using
+// the mode at all (measured; see docs/SEALKV_BLOCK_MEAN.md). With no offset, this is
+// exactly encode_rotated_kv(ROTO4, ...).
+void encode_rotated_kv_seal(const float* r_vec, uint32_t head_dim, void* dst,
+                            const int8_t* mu_i8, float mu_scale) noexcept;
+
 // Decompress a rotated head vector back into r_out[head_dim] (remain in rotated domain!)
 void decode_rotated_kv(moksha_kv_mode_t mode, const void* src, uint32_t head_dim,
                        float* r_out) noexcept;
+
+// SealKV variant: the same dot, with the block's offset added back analytically.
+// `mu_i8` is nullptr for a block that was never sealed, in which case this is exactly
+// dot_rotated_q_key -- an unsealed block stays correct, it just loses the gain.
+float dot_rotated_q_key_seal(const float* q_rot_f32, const block_q8_0* q_rot_q8,
+                             const void* k_compressed, uint32_t head_dim,
+                             const int8_t* mu_i8, float mu_scale) noexcept;
 
 // Fast SIMD dot product <q_rot, k_rot_compressed> directly on compressed bytes!
 float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,

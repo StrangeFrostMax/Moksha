@@ -275,6 +275,33 @@ MOKSHA_KV_AVX2 float avx2_dot_roto4(const block_q8_0* q_q8, const BlockRoto4* k_
     return total;
 }
 
+// SealKV: <q, k> where k is coded as (mu + residual), mu being a per-channel block mean
+// kept in int8 with one fp32 scale per block. <q, mu> is a short integer dot against a
+// head_dim-sized table -- no per-token work at all -- and <q, residual> is the ROTO4 kernel
+// unchanged. Costs 2 extra instructions per 32 dims at read time while removing most of the
+// quantisation error; see docs/SEALKV_BLOCK_MEAN.md.
+MOKSHA_KV_AVX2 float avx2_dot_seal4(const block_q8_0* q_q8, const int8_t* mu_i8, float mu_scale,
+                                    const BlockRoto4* k_r4, uint32_t nb) noexcept {
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float   dq = fp16_to_fp32(q_q8[b].d);
+        const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_q8[b].qs));
+        const __m256i ml = _mm256_cvtepi8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(mu_i8 + b * 32)));
+        const __m256i mh = _mm256_cvtepi8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(mu_i8 + b * 32 + 16)));
+        const __m256i ql = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q8));
+        const __m256i qh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q8, 1));
+        const __m256i p  = _mm256_add_epi32(_mm256_madd_epi16(ql, ml),
+                                            _mm256_madd_epi16(qh, mh));
+        __m128i z = _mm_add_epi32(_mm256_extracti128_si256(p, 1), _mm256_castsi256_si128(p));
+        z = _mm_hadd_epi32(z, z);
+        z = _mm_hadd_epi32(z, z);
+        total += dq * mu_scale * static_cast<float>(_mm_cvtsi128_si32(z));
+    }
+    return total + avx2_dot_roto4(q_q8, k_r4, nb);
+}
+
 MOKSHA_KV_AVX2 float avx2_dot_turbo4(const block_q8_0* q_q8, const uint8_t* k_t4, uint32_t nb) noexcept {
     uint16_t sig_h = 0;
     std::memcpy(&sig_h, k_t4, sizeof(uint16_t));
@@ -596,6 +623,7 @@ size_t kv_vec_bytes(moksha_kv_mode_t mode, uint32_t head_dim) noexcept {
     }
     switch (mode) {
         case MOKSHA_KV_ROTO4:  return (head_dim / 32) * sizeof(BlockRoto4);
+        case MOKSHA_KV_SEAL4:  return (head_dim / 32) * sizeof(BlockRoto4);  // same bytes
         case MOKSHA_KV_TURBO4: return sizeof(uint16_t) + (head_dim / 2);
         case MOKSHA_KV_ROTO3:  return (head_dim / 32) * sizeof(BlockRoto3);
         case MOKSHA_KV_TURBO3: return sizeof(float) + (head_dim * 3) / 8 + sizeof(uint16_t) + (head_dim / 8);
@@ -643,6 +671,86 @@ void turbo_unrotate(const float* y, float* out, uint32_t dim, uint64_t seed) noe
     apply_seeded_signs(out, dim, seed);
 }
 
+void encode_rotated_kv_seal(const float* r_vec, uint32_t head_dim, void* dst,
+                            const int8_t* mu_i8, float mu_scale) noexcept {
+    if (!mu_i8 || mu_scale == 0.0f) {
+        encode_rotated_kv(MOKSHA_KV_ROTO4, r_vec, head_dim, dst);
+        return;
+    }
+    float residual[512];
+    if (head_dim > 512) {   // unreachable for supported head dims; fall back rather than truncate
+        encode_rotated_kv(MOKSHA_KV_ROTO4, r_vec, head_dim, dst);
+        return;
+    }
+    for (uint32_t i = 0; i < head_dim; ++i) {
+        residual[i] = r_vec[i] - static_cast<float>(mu_i8[i]) * mu_scale;
+    }
+    encode_rotated_kv(MOKSHA_KV_ROTO4, residual, head_dim, dst);
+}
+
+void seal_build_block_mean(SealMeanTable& t, uint32_t block, const float* rotated_rows,
+                           uint32_t count) noexcept {
+    if (!t.mu_i8 || !t.mu_scale || block >= t.n_blocks || !rotated_rows || count == 0 ||
+        t.head_dim == 0) {
+        return;
+    }
+    const uint32_t d = t.head_dim;
+    float mean[512];
+    if (d > 512) return;   // head dims this engine supports are far below this
+    for (uint32_t i = 0; i < d; ++i) mean[i] = 0.0f;
+    for (uint32_t r = 0; r < count; ++r) {
+        const float* row = rotated_rows + static_cast<size_t>(r) * d;
+        for (uint32_t i = 0; i < d; ++i) mean[i] += row[i];
+    }
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < d; ++i) {
+        mean[i] /= static_cast<float>(count);
+        const float a = std::fabs(mean[i]);
+        if (a > amax) amax = a;
+    }
+    // One scale for the whole block: int8 holds the shape, the scale holds the magnitude.
+    // A block whose mean is entirely zero stores scale 0 and a zero table, which the dot
+    // then contributes nothing from -- correct, and exactly the no-op case.
+    const float scale = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+    const float inv   = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    int8_t* dst = t.mu_i8 + static_cast<size_t>(block) * d;
+    for (uint32_t i = 0; i < d; ++i) {
+        float q = mean[i] * inv;
+        q = (q > 127.0f) ? 127.0f : ((q < -127.0f) ? -127.0f : q);
+        dst[i] = static_cast<int8_t>(q + (q >= 0.0f ? 0.5f : -0.5f));
+    }
+    t.mu_scale[block] = scale;
+}
+
+float dot_rotated_q_key_seal(const float* q_rot_f32, const block_q8_0* q_rot_q8,
+                             const void* k_compressed, uint32_t head_dim,
+                             const int8_t* mu_i8, float mu_scale) noexcept {
+    // An unsealed block (or a zero-scale one) has no offset to add back: fall through to the
+    // plain kernel, so a partially-filled cache is always correct, merely less accurate for
+    // the blocks that have not sealed yet.
+    if (!mu_i8 || mu_scale == 0.0f || !q_rot_q8 || (head_dim % 32) != 0) {
+        return dot_rotated_q_key(MOKSHA_KV_ROTO4, q_rot_f32, q_rot_q8, k_compressed, head_dim);
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (detect_cpu_features().has_avx2) {
+        return avx2_dot_seal4(q_rot_q8, mu_i8, mu_scale,
+                              static_cast<const BlockRoto4*>(k_compressed), head_dim / 32);
+    }
+#endif
+    // Portable path: <q, mu> then <q, residual>.
+    float total = 0.0f;
+    for (uint32_t b = 0; b < head_dim / 32; ++b) {
+        const float dq = fp16_to_fp32(q_rot_q8[b].d);
+        int32_t isum = 0;
+        for (int i = 0; i < 32; ++i) {
+            isum += static_cast<int32_t>(mu_i8[b * 32 + i]) *
+                    static_cast<int32_t>(q_rot_q8[b].qs[i]);
+        }
+        total += dq * mu_scale * static_cast<float>(isum);
+    }
+    return total + dot_rotated_q_key(MOKSHA_KV_ROTO4, q_rot_f32, q_rot_q8, k_compressed, head_dim);
+}
+
 void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_dim,
                        void* dst, bool is_key_for_qjl) noexcept {
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
@@ -672,7 +780,7 @@ void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_
         return;
     }
 
-    if (mode == MOKSHA_KV_ROTO4) {
+    if (mode == MOKSHA_KV_ROTO4 || mode == MOKSHA_KV_SEAL4) {
         auto* out = static_cast<BlockRoto4*>(dst);
         const uint32_t nb = head_dim / 32;
         for (uint32_t b = 0; b < nb; ++b) {
