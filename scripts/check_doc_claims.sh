@@ -196,6 +196,40 @@ fi
 # Written that way the recipe still exits non-zero on the first gate's failure, so
 # the gate silently stops being run while still being visible to grep. (Measured:
 # a name-anywhere version of this check passed the exact bug it was written for.)
+# A GATE MUST BE THE COMMAND THAT RUNS, not merely a word that appears.
+#
+# The first version of this grepped `make -n check` for a name anywhere in a line
+# anchored at column 0. That is fooled by the one failure mode it exists for: a
+# recipe written with a trailing backslash,
+#
+#     $(BIN_DIR)/test_gateAF_yardstick \
+#     $(BIN_DIR)/test_gateAG_binder
+#
+# which make passes to the shell as a SINGLE command line, continuation tab
+# included, so the second gate becomes an ARGUMENT to the first and never runs.
+# The pattern matched the first name and never saw the second, the check passed,
+# and `make check` exited 0 while returning 1 for the gate that did not execute.
+# Measured on this branch before the fix.
+#
+# So: split every emitted line into whitespace-separated commands, and require the
+# gate to stand alone as one. A name that only ever appears as an argument does not
+# count as running.
+#
+# AND THE SECOND VERSION WAS STILL WRONG, which is worth recording: splitting every
+# emitted line on whitespace made the continuation's second gate look standalone,
+# because the tab before it is whitespace too. It passed the faulted Makefile. The
+# fault is a line ENDING in a backslash, and that is what has to be detected -- not
+# guessed at from where the name sits.
+#
+# A backslash-continued recipe line is ALWAYS a bug here. Every gate is one
+# command; nothing needs to span lines. So the check is direct: if `make -n check`
+# emits a line that ends in a backslash inside the gate list, two gates are being
+# fused and the build must stop.
+CONTINUED=$(make -n check 2>/dev/null | grep -cE 'test_gate[0-9A-Za-z_]+[[:space:]]*\\$' || true)
+if [[ "${CONTINUED:-0}" -gt 0 ]]; then
+    err "a gate command is backslash-continued: 'make check' will pass the next gate as an ARGUMENT to it, so that gate never runs. Put each gate on its own recipe line."
+fi
+
 mapfile -t RUN_GATES < <(make -n check 2>/dev/null \
     | grep -oE '^[^ ]*test_(gate[0-9A-Za-z_]+|kv_mrr)' \
     | grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' | sort -u)

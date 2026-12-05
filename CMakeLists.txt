@@ -35,6 +35,7 @@ set(MOKSHA_SRCS
     src/gguf/gguf_reader.cpp
     src/gguf/gguf_writer.cpp
     src/gguf/tokenizer_retarget.cpp
+    src/config/binder.cpp
     src/gguf/arch_registry.cpp
     src/gguf/bitplane_pack.cpp
     src/tokenizer/tokenizer.cpp
@@ -207,9 +208,15 @@ foreach(t
     test_gateAD_loader_strictness
     test_gateAE_bench_honesty
     test_gateAF_yardstick
+    test_gateAG_binder
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
+    # Gate AG compares the Binder manifest against tools/*.cpp and include/moksha.h.
+    # ctest already sets WORKING_DIRECTORY to the source root, but defining the root
+    # absolutely means the gate works however it is invoked -- from a bare relative
+    # path, from another directory, or under a build layout it has never seen.
+    target_compile_definitions(${t} PRIVATE MOKSHA_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
     if(MSVC)
         target_compile_options(${t} PRIVATE /EHsc)
     endif()

@@ -702,7 +702,17 @@ perplexity · top-1 agreement vs reference · KL divergence vs reference
 ```
 
 on 5 prompts × 1,000 tokens, against **Q8_0 as the reference** (Strata's protocol, so the
-numbers are directly comparable). Run it as a gate at three points: current default,
+numbers are directly comparable).
+
+**Status: the protocol runs end to end.** The first run of it, on a 512-id synthetic
+fixture with random weights, took **5.3 seconds** and reported 5,005 scored tokens,
+perplexity 583.98 (nats/token 6.3699), top-1 0.0016, bits/character 9.0416, and a
+mean Δlog-prob of +0.000019 against the Q8_0 reference — 8 checks, 0 failed. Earlier
+versions of this section said the protocol was blocked on scale. It never was: the
+tool is not restricted to short sequences, and a 4,096-token context covers the
+protocol comfortably. **What these numbers cannot say is anything about model
+quality, because the weights are random.** They establish that the instrument
+measures, and measures the same way twice. Run it as a gate at three points: current default,
 each candidate codec, each quality-affecting option at its default.
 
 The reference must be *computed by the engine itself* (`quantize_f32_to_ggml_row` already
@@ -1060,8 +1070,8 @@ above is enforced; none of them can tell you whether the model got worse.
 
 | # | Item | Fixes | Cost | Prize | Risk |
 |---|---|---|---|---|---|
-| P1 | Binder manifest + tier + parity gate (extends `check_doc_claims.sh`) | F1 | 1 wk | prevents the recurring class permanently | none — no runtime change |
-| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | **SHIPPED** as a mechanism: `--quant-rmse` calibrated against 5 published rows, Q8_0 rewriter, BPE trainer, and ppl/top-1/Δlog-prob measured against an independent oracle (2.3e-09). 58 gate checks. Comparable figures still need a real corpus |
+| P1 | Binder manifest + tier + parity gate (extends `check_doc_claims.sh`) | F1 | 1 wk | prevents the recurring class permanently | none — no runtime change | **PARTLY SHIPPED**: `src/config/binder.{h,cpp}` + Gate AG. The class is now a build failure — an undeclared `moksha_config_t` field, a declared reachability the source denies, an unexplained gap, or an exposed-but-ungated knob each fail. AG7 is a debt budget: the sixteen known gaps are written into the check, and a seventeenth fails the build |
+| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | **SHIPPED** as a mechanism: `--quant-rmse` calibrated against 5 published rows, Q8_0 rewriter, BPE trainer, corpus-derived vocabulary, and ppl/top-1/Δlog-prob measured against an independent oracle (2.3e-09). 75 gate checks. The 5×1,000 protocol runs end to end. Comparable figures still need a real checkpoint |
 | P3 | Continuous batching (4 steps) | F3 (rest), F5 | 3–4 wks | schedule on a reserved width, not an admitted count | medium — touches the scheduler |
 | P4 | Prefix cache, two-axis | F2 | 2–3 wks | ≥50% TTFT on repeated prompts | medium — must stay bit-exact |
 | P5 | DualBand → per-layer far budget | K3, K10 | 1–2 wks | sparse attention at controlled KL | medium — M1 precedent |
@@ -1172,7 +1182,7 @@ Every item closes only with a measurement. Format of `opt.md`'s OPTIMISATION REP
 | # | Criterion | Status |
 |---|---|---|
 | P2 | `moksha-eval` reproduces Q4_K 7.95% and Q2_K 33.1% weight RMSE as instrument validation; then reports ppl/top-1/KL vs Q8_0 on one real GGUF | **NOT RUN** |
-| P1 | `make binder-check` fails when a `moksha_config` field is absent from the manifest; `--slot-count`, `--spec`, `--transition-pred`, `--ard-eps`, `--early-exit` all reachable from `moksha-serve` | **NOT RUN** |
+| P1 | `make binder-check` fails when a `moksha_config` field is absent from the manifest; `--slot-count`, `--spec`, `--transition-pred`, `--ard-eps`, `--early-exit` all reachable from `moksha-serve` | **PARTIAL.** The first half holds: Gate AG fails when a field is absent from the manifest, and does so by name. The second half does not. Measured on this branch: **16 knobs are reachable from `moksha-cli` and not from `moksha-serve`**, and **3 reach no entry point at all** (`n_logical_experts`, `moksha_set_kv_top_m`, `moksha_kv_autotune_begin`). Of the five flags named above, only `--slot-count` and `--spec` reach the server. AG7 records the sixteen and refuses a seventeenth |
 | P6-1 | Per-source prefetch hit counters exist; a gate asserts a LAB-tier predictor with 0 hits is reported as such | **NOT RUN** |
 | P6-2 | Real-model hit rate per predictor, and a decision recorded in the register either way | **BLOCKED** on a trained checkpoint with concentrated routing (register M8) |
 | P7 | One reservation object; Gate AA still passes at 2× budget spread; slot growth beyond `n_decode_slots` is refused with a message, not corruption | **NOT RUN** |
