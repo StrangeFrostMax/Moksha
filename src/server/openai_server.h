@@ -60,6 +60,22 @@ struct ServerOptions {
     uint32_t    spec_draft_k = 0;       // 0 = leave the engine's --draft-k untouched
 
     // ------------------------------------------------------------------------
+    // Early exit (dynamic depth), applied by the host AFTER moksha_open().
+    //
+    // These live here rather than in moksha_config_t because early exit is not a
+    // config field: it is an entire second struct with its own setter. That is the
+    // structural reason it stayed unreachable from the server for so long -- the
+    // audit's F1 finding called it out precisely because no field-parity test could
+    // ever report it missing. The server only carries the operator's intent; the
+    // opener (tools/moksha_serve.cpp) calls moksha_set_early_exit and fails startup
+    // if the engine refuses, because a server that ignored this flag would answer
+    // every request at full depth while its operator believed otherwise.
+    bool        early_exit_set        = false;
+    uint32_t    early_exit_min_layers = 0;      // 0 = keep the engine default
+    uint32_t    early_exit_patience   = 0;      // 0 = keep the engine default
+    float       early_exit_threshold  = 0.0f;   // 0 = keep the engine default
+
+    // ------------------------------------------------------------------------
     // Multi-request decode batching (--slot-count).
     //
     // The engine has had bit-exact multi-sequence decode since Gate G9: B sequences

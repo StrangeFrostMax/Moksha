@@ -9,6 +9,7 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
                          moksha_io_regime_t regime, float slot_fraction, uint32_t io_threads,
                          StaticArena& arena, float bitplane_tail_threshold,
                          const ExpertPolicyConfig* policy) noexcept {
+    arena_ = &arena;
     shutdown();
     if (!hp.is_moe()) return true;
 
@@ -176,7 +177,7 @@ void PhysicalStore::shutdown() noexcept {
     // reallocated buffer. Nulling pred_tick_ makes the next enable_forward_victim() allocate at
     // the new size.
     if (pred_tick_) {
-        std::free(pred_tick_);
+        // Arena-backed: drop the pointer, do not free it.
         pred_tick_ = nullptr;
     }
     pred_horizon_ = 0;
@@ -348,9 +349,18 @@ void PhysicalStore::enable_forward_victim(uint32_t horizon_ticks) noexcept {
         // table par time. LeakSanitizer in the ASan leg of CI caught it (512 bytes, gate T) --
         // a gate the Makefile had been silently skipping until this branch, which is why it had
         // never been seen. shutdown() now frees it.
-        pred_tick_ = static_cast<uint32_t*>(std::calloc(
-            static_cast<size_t>(n_layers_) * n_experts_, sizeof(uint32_t)));
+        // Arena-backed, like every other table in this store. It used to be calloc'd
+        // here -- inside init(), which is itself inside moksha_open(), so it was
+        // technically before the first token and the "no allocation after open"
+        // promise survived. But it was the last raw allocation in the engine, and a
+        // rule with one exception is not a rule: the doc-claims gate could not assert
+        // "engine code contains zero malloc" while this line existed, and moving the
+        // next table to calloc would have looked exactly like this line did. The
+        // StaticArena owns it now; shutdown() drops the pointer and frees nothing.
+        pred_tick_ = arena_->alloc_array<uint32_t>(
+            static_cast<size_t>(n_layers_) * n_experts_);
         if (pred_tick_ == nullptr) return;
+        std::memset(pred_tick_, 0, sizeof(uint32_t) * static_cast<size_t>(n_layers_) * n_experts_);
     }
     pred_horizon_ = horizon_ticks;
 }

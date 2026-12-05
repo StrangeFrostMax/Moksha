@@ -73,6 +73,17 @@ void print_usage(const char* prog) {
         "  --loop-renorm          Renorm at loop boundaries\n"
         "  --loop-mid <tensor>    GGUF [d_model] F32 non-final loop scale\n"
         "  --loop-last <tensor>   GGUF [d_model] F32 final loop scale\n"
+        "  --ard-eps <float>      ARD omission tolerance (default: 0.015)\n"
+        // These three were parsed by the CLI for several versions and entirely absent
+        // from the server: 16 of 45 knobs carried serve=false in the binder manifest.
+        // Declaring a gap is not closing it, so they are here now, with the handler
+        // and the startup-time application that makes them real.
+        "  --transition-pred <N>  MoE transition predictor lookahead (0 = off)\n"
+        "  --transition-topk <N>  Transition predictor per-node top-k\n"
+        "  --early-exit <float>   Dynamic depth: exit when the hidden state stops\n"
+        "                         moving (relative threshold; applied after open)\n"
+        "  --early-exit-min <N>   Never exit before N layers have run\n"
+        "  --early-exit-patience <N> Consecutive converged layers required\n"
         "\n"
         "Server limits\n"
         "  --max-tokens-cap <N>   Hard ceiling for one request (default: 16384)\n"
@@ -206,6 +217,31 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(v, "gate"))  cfg.ard_mode = MOKSHA_ARD_STATELESS_GATE;
             else if (!std::strcmp(v, "ucb"))   cfg.ard_mode = MOKSHA_ARD_STATEFUL_UCB;
             else                               cfg.ard_mode = MOKSHA_ARD_EXACT_ZERO;
+        } else if (!std::strcmp(a, "--transition-pred")) {
+            if (!next(&v)) return 1;
+            cfg.expert_transition_pred = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (!std::strcmp(a, "--transition-topk")) {
+            if (!next(&v)) return 1;
+            cfg.expert_transition_topk = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (!std::strcmp(a, "--ard-eps")) {
+            if (!next(&v)) return 1;
+            cfg.ard_budget_eps = std::strtof(v, nullptr);
+        } else if (!std::strcmp(a, "--early-exit")) {
+            // Early exit is not a config field: it is a second struct applied by a
+            // setter AFTER open. That is precisely why no field-parity test could
+            // ever have reported it missing from the server, and why it sat in the
+            // binder manifest as an unreachable knob for this long.
+            if (!next(&v)) return 1;
+            opts.early_exit_threshold = std::strtof(v, nullptr);
+            opts.early_exit_set       = true;
+        } else if (!std::strcmp(a, "--early-exit-min")) {
+            if (!next(&v)) return 1;
+            opts.early_exit_min_layers = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            opts.early_exit_set        = true;
+        } else if (!std::strcmp(a, "--early-exit-patience")) {
+            if (!next(&v)) return 1;
+            opts.early_exit_patience = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            opts.early_exit_set      = true;
         } else if (!std::strcmp(a, "--spec")) {
             if (!next(&v)) return 1;
             if (!std::strcmp(v, "auto"))      opts.spec_mode = moksha::server::ServerOptions::SpecMode::Auto;
@@ -276,6 +312,28 @@ int main(int argc, char** argv) {
                  model_path, moksha_vocab_size(ctx), moksha_max_context(ctx),
                  static_cast<double>(moksha_kv_bytes(ctx)) / (1024.0 * 1024.0),
                  moksha_effective_layers(ctx));
+
+    // Apply early exit after open, because that is the only way the API allows it.
+    // A refusal must be a startup failure: a server that silently ignored the flag
+    // would answer every request at full depth while its operator believed otherwise.
+    if (opts.early_exit_set) {
+        moksha_early_exit_config_t ee;
+        moksha_early_exit_default(&ee);
+        if (opts.early_exit_min_layers) ee.min_layers = opts.early_exit_min_layers;
+        if (opts.early_exit_patience)   ee.patience   = opts.early_exit_patience;
+        if (opts.early_exit_threshold > 0.0f) ee.threshold = opts.early_exit_threshold;
+        ee.mode = 1;  // 1 = measured: exit when the hidden state stops moving
+        const moksha_status_t est = moksha_set_early_exit(ctx, &ee);
+        if (est != MOKSHA_OK) {
+            std::fprintf(stderr, "[moksha-serve] --early-exit rejected: %s (%s)\n",
+                         moksha_status_string(est),
+                         moksha_last_error(ctx) ? moksha_last_error(ctx) : "no detail");
+            moksha_close(ctx);
+            return 1;
+        }
+        std::fprintf(stderr, "[moksha-serve] early-exit on: min_layers=%u patience=%u threshold=%.4f\n",
+                     ee.min_layers, ee.patience, static_cast<double>(ee.threshold));
+    }
 
     moksha::server::OpenAIServer server;
     g_server = &server;

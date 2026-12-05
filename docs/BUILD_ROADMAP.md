@@ -188,7 +188,7 @@ Moksha/
 ## 3. Gate Index
 
 The roadmap above uses "Gate" names as phase markers; the authoritative list of executable suites is
-the CI matrix. Current state: **35/35 suites passing** across 5 CI targets.
+the CI matrix. Current state: **35/35 suites passing**. They are **executed** on four targets (Linux x86-64 AVX2, Linux x86-64 CMake/Ninja AVX-VNNI, Linux ARM64 native, Windows x64 MSVC). The fifth, **Android arm64-v8a**, is a **cross-compile only** -- the NDK job builds the static engine and asserts `file` reports `ARM aarch64`; it runs no test, because no arm64 emulator is in the matrix. Counting it as verified would be the same mistake as calling a build a passing suite.
 
 | Gate | Suite | Covers |
 | :--- | :--- | :--- |

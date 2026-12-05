@@ -109,8 +109,10 @@ static const Knob kKnobs[] = {
     // them; until then the gate's value is that the list cannot quietly grow.
     K("routing_beta",      CONFIG, EXPERIMENT, "--routing-beta", true, false, false,
       "F1 GAP: cache-bias bonus is Gate B-exact in CLI, unexposed in the server"),
-    K("ard_budget_eps",    CONFIG, EXPERIMENT, "--ard-eps",    true, false, false,
-      "F1 GAP: lossy ARD changes quality; needs the yardstick to judge it server-side"),
+    K("ard_budget_eps",    CONFIG, EXPERIMENT, "--ard-eps",    true, true, true,
+      "CLOSED: the server parses --ard-eps and drives cfg.ard_budget_eps. The caveat "
+      "stands and is not a gap in wiring -- lossy ARD changes quality, so a server "
+      "operator should judge it with the yardstick before trusting it"),
     K("drafter_log_dir",   CONFIG, LAB,    "--drafter-log-dir", true, false, false,
       "F1 GAP: segment capture is a development affordance, not a serve feature"),
     K("session_no_log",    CONFIG, CORE,   "--no-session-log", true, false, false,
@@ -127,10 +129,12 @@ static const Knob kKnobs[] = {
       "F1 GAP: LOOM input re-injection"),
     K("loop_reinject_alpha", CONFIG, EXPERIMENT, "--loop-reinject-alpha", true, false, false,
       "F1 GAP: LOOM re-injection weight"),
-    K("expert_transition_pred", CONFIG, LAB, "--transition-pred", true, false, false,
-      "F1 GAP: hit rate is unmeasurable without a trained checkpoint; declared LAB"),
-    K("expert_transition_topk", CONFIG, LAB, "--transition-topk", true, false, false,
-      "F1 GAP: same LAB rationale as the predictor it configures"),
+    K("expert_transition_pred", CONFIG, LAB, "--transition-pred", true, true, true,
+      "CLOSED: the server now parses --transition-pred and drives cfg.expert_transition_pred. "
+      "The LAB tier and the unmeasurable hit rate are unchanged -- that is a property of the "
+      "checkpoint, not of the flag"),
+    K("expert_transition_topk", CONFIG, LAB, "--transition-topk", true, true, true,
+      "CLOSED: same wiring as the predictor it configures"),
 
     // Reachable from NEITHER entry point. The strongest form of the finding:
     // the engine has a knob, and no user has any way to reach it.
@@ -143,23 +147,22 @@ static const Knob kKnobs[] = {
     // These are the channel a field-parity test cannot see. Early exit is an
     // entire second config struct applied by a setter after open, and today it is
     // CLI-only -- which is exactly the gap the doc named.
-    K("moksha_set_early_exit", MUTATOR, EXPERIMENT, "--early-exit", true, false, false,
-      "F1 GAP: dynamic depth. Applied post-open through moksha_early_exit_config_t, "
-      "a second config struct with its own setter, so no field parity test would "
-      "ever report it missing from the server"),
+    K("moksha_set_early_exit", MUTATOR, EXPERIMENT, "--early-exit", true, true, true,
+      "CLOSED: the server carries the operator's intent in ServerOptions and the opener "
+      "calls moksha_set_early_exit after moksha_open, failing startup if the engine "
+      "refuses. Verified end to end: the served completion changes when it is on"),
     // The fields of that second struct. A gate that only counts API functions
     // would report "early exit is declared" while the server still cannot set
     // min_layers, so each field is listed and checked for an API that carries it.
     K("moksha_early_exit_config_t.min_layers", MUTATOR, EXPERIMENT, "--early-exit-min",
-      true, false, false,
-      "F1 GAP: field of moksha_early_exit_config_t; reachable only through "
-      "moksha_set_early_exit, which the server does not call"),
+      true, true, true,
+      "CLOSED: the server has its own --early-exit-min and sets ee.min_layers"),
     K("moksha_early_exit_config_t.patience", MUTATOR, EXPERIMENT, "--early-exit-patience",
-      true, false, false,
-      "F1 GAP: field of moksha_early_exit_config_t; same setter, same gap"),
+      true, true, true,
+      "CLOSED: --early-exit-patience sets ee.patience"),
     K("moksha_early_exit_config_t.threshold", MUTATOR, EXPERIMENT, "--early-exit",
-      true, false, false,
-      "F1 GAP: field of moksha_early_exit_config_t; same setter, same gap"),
+      true, true, true,
+      "CLOSED: --early-exit sets ee.threshold and mode=1 (measured)"),
     K("moksha_set_kv_top_m",   MUTATOR, CORE,   nullptr,      false, false, false,
       "post-open recall budget; the config field kv_sparse_top_m covers the same knob "
       "at open time, so a flag is not needed. Listed so the gate can prove the "
