@@ -34,6 +34,7 @@ set(MOKSHA_SRCS
     src/core/route_digest.cpp
     src/gguf/gguf_reader.cpp
     src/gguf/gguf_writer.cpp
+    src/gguf/tokenizer_retarget.cpp
     src/gguf/arch_registry.cpp
     src/gguf/bitplane_pack.cpp
     src/tokenizer/tokenizer.cpp

@@ -49,6 +49,7 @@
 #include "src/gguf/gguf_writer.h"
 #include "src/tokenizer/bpe_train.h"
 #include "src/tokenizer/eval_corpus.h"
+#include "src/gguf/tokenizer_retarget.h"
 #include "include/moksha.h"
 
 #include <cmath>
@@ -336,7 +337,29 @@ bool build_q8_reference(const char* src_path, const char* dst_path, std::string*
     return true;
 }
 
-int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_t prompts) {
+// Forward declaration: the corpus mode lives with the rest of the tool below.
+static int run_vocab_score(const char* model, const char* ref_arg, const char* corpus_path,
+                           uint32_t tokens, uint32_t prompts);
+
+// What one comparison measured. Filled in by run_compare so a caller can compute
+// something from the figures instead of scraping its own stdout -- which is how
+// the corpus mode gets the bits-per-byte axis without a second scoring loop.
+struct CompareSummary {
+    double   ppl       = 0.0;
+    double   mean_nll  = 0.0;
+    double   top1      = 0.0;
+    double   mean_dlog = 0.0;
+    uint64_t n_scored  = 0;
+    uint32_t n_prompts = 0;
+    // UTF-8 bytes in the scored text, and how many of the scored tokens are
+    // byte-level ids (id < 256). Together these give bits per character, which is
+    // the only axis on which two different tokenizations are comparable.
+    uint64_t content_bytes = 0;
+    uint64_t byte_tokens   = 0;
+};
+
+int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_t prompts,
+                CompareSummary* summary = nullptr) {
     std::printf("moksha-eval --compare\n");
     std::printf("  candidate : %s\n", model);
     std::printf("  reference : %s\n", ref_arg ? ref_arg : "(Q8_0 derived from the candidate)");
@@ -385,6 +408,7 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     struct PassResult { double nll_sum = 0; uint64_t n_scored = 0; uint64_t n_top1 = 0; uint32_t n = 0; };
     std::vector<PassResult> cand_pass, ref_pass;
     std::vector<std::vector<int32_t>> pass_ids;
+    std::vector<uint64_t> pass_content_bytes;
     uint32_t cand_sc_V = 0;
     const uint32_t n_prompts = (prompts < 5) ? prompts : 5;
 
@@ -421,6 +445,29 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
                 continue;
             }
             pass_ids.push_back(std::vector<int32_t>(sc.ids, sc.ids + n_ids));
+            // Bytes of TEXT this prompt scores, for the bits-per-character axis.
+            //
+            // MEASURED FROM THE TOKENS, not estimated from the string. An earlier
+            // version scaled text.size() by (n_ids-1)/n_ids, and since n_ids is
+            // already capped by the --tokens budget the resulting tokens-per-
+            // character ratio came out identical for two completely different
+            // tokenizers -- a division by a number derived from the numerator.
+            //
+            // Under GPT-2 byte-level encoding each source byte becomes exactly one
+            // codepoint, so a token's source-byte count is the codepoint count of
+            // its detokenized form. Summing that over the scored ids gives the
+            // bytes of text those ids actually cover.
+            uint64_t covered = 0;
+            for (int32_t k = 1; k < n_ids; ++k) {
+                char tb[256];
+                const int32_t tl = moksha_detokenize_one(sc.ctx, sc.ids[k], tb, sizeof(tb));
+                if (tl <= 0) continue;
+                for (int32_t b = 0; b < tl; ++b) {
+                    const unsigned char u = static_cast<unsigned char>(tb[b]);
+                    if ((u & 0xC0) != 0x80) ++covered;   // count codepoints, not bytes
+                }
+            }
+            pass_content_bytes.push_back(covered);
             cand_pass.push_back(PassResult{cs.nll_sum, cs.n_scored, cs.n_top1, (uint32_t)n_ids});
         }
     }   // candidate closed here -- the reference never coexists with it
@@ -490,6 +537,34 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     const double top1      = (double)n_top1 / (double)n_scored;
     const double mean_dlog = kl_sum / (double)n_kl;
 
+    uint64_t content_bytes = 0, byte_tokens = 0;
+    for (std::size_t i = 0; i < pass_ids.size(); ++i) {
+        content_bytes += pass_content_bytes[i];
+        for (std::size_t k = 1; k < pass_ids[i].size(); ++k) {
+            if (pass_ids[i][k] < 256) ++byte_tokens;
+        }
+    }
+    if (summary) {
+        summary->ppl = std::exp(nll_sum / (double)(n_scored ? n_scored : 1));
+        summary->mean_nll = nll_sum / (double)(n_scored ? n_scored : 1);
+        summary->top1 = (double)n_top1 / (double)(n_scored ? n_scored : 1);
+        summary->mean_dlog = (n_kl ? kl_sum / (double)n_kl : 0.0);
+        summary->n_scored = n_scored;
+        summary->n_prompts = used;
+        summary->content_bytes = content_bytes;
+        summary->byte_tokens = byte_tokens;
+    }
+
+    if (content_bytes > 0) {
+        const double bits = mean_nll / std::log(2.0);
+        std::printf("  bits per character: %.4f   (%llu bytes of text, %llu of %llu scored "
+                    "tokens are byte-level)\n",
+                    bits * (double)n_scored / (double)content_bytes,
+                    (unsigned long long)content_bytes,
+                    (unsigned long long)byte_tokens,
+                    (unsigned long long)n_scored);
+    }
+
     std::printf("\n  peak contexts open at once: %u\n", peak_live);
     std::printf("  prompts scored : %u\n", used);
     std::printf("  tokens scored  : %llu\n", (unsigned long long)n_scored);
@@ -514,8 +589,6 @@ int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_
     return g_fail == 0 ? 0 : 1;
 }
 
-// -------------------------------------------------------------------- bpe
-
 // Read a text file into memory. Returns false rather than throwing: this tool has
 // no exceptions, and a missing corpus must be a message, not a crash.
 bool read_text_file(const char* path, std::string* out) {
@@ -527,6 +600,209 @@ bool read_text_file(const char* path, std::string* out) {
     std::fclose(f);
     return true;
 }
+
+// ------------------------------------------------------- corpus vocabulary
+//
+// Score a model against text tokenised with a vocabulary LEARNED FROM A CORPUS,
+// rather than the vocabulary the checkpoint happens to carry.
+//
+// WHY THIS IS THE INTERESTING MODE
+//
+// Every perplexity this tool reported before now used the fixture's own
+// tokenizer, and a synthetic fixture's tokenizer is a placeholder: tests/
+// synthetic_gguf.h emits 256 byte tokens plus eleven hand-written merges, so the
+// "vocabulary" is really a byte codec with a handful of pet words in it. A
+// perplexity measured through it says something about the model's output head
+// over 512 near-arbitrary ids. It does not say anything about a model reading
+// natural text, because there is no natural-text vocabulary involved.
+//
+// Training on a corpus and scoring with THAT vocabulary makes the figure a
+// genuine measurement of the model against the distribution the corpus defines.
+// The limitation does not disappear, it just becomes honest and specific: the
+// number is comparable to other numbers computed with this same corpus and this
+// same procedure, and to nothing else.
+//
+// The vocabulary must be trained at the model's own vocabulary size. That is not
+// a convenience -- it is what lets the embedding and output tensors be reused
+// unchanged, so the file differs from the source only in its tokenizer metadata.
+// Train smaller and the extra rows are ids no merge can produce; train larger and
+// ids past the table are unreachable. retarget_tokenizer refuses both.
+int run_vocab_score(const char* model, const char* ref_arg, const char* corpus_path,
+                    uint32_t tokens, uint32_t prompts) {
+    std::printf("moksha-eval --corpus (corpus-derived vocabulary)\n");
+    std::printf("  candidate : %s\n", model);
+    std::printf("  corpus    : %s\n", corpus_path);
+    std::printf("  protocol  : %u prompts x %u tokens\n\n", prompts, tokens);
+
+    std::string err;
+
+    // --- the corpus --------------------------------------------------------
+    std::string text;
+    if (!read_text_file(corpus_path, &text)) {
+        std::fprintf(stderr, "cannot read corpus '%s'\n", corpus_path);
+        return 2;
+    }
+    check(text.size() >= 1024, "the corpus is large enough to train on");
+
+    // --- the model's vocabulary size ---------------------------------------
+    // From the file, not from a flag: the vocabulary that gets replaced must match
+    // the table that is already there.
+    uint32_t want_vocab = 0;
+    {
+        moksha::GgufReader probe;
+        if (!probe.open(model, /*enable_mmap=*/false, /*try_direct_io=*/false)) {
+            std::fprintf(stderr, "cannot open '%s'\n", model);
+            return 1;
+        }
+        if (const moksha::GgufKvEntry* tk = probe.find_kv("tokenizer.ggml.tokens")) {
+            want_vocab = static_cast<uint32_t>(tk->arr_count);
+        }
+        check(want_vocab > 256, "the model's vocabulary has room for learned merges");
+        if (want_vocab <= 256) {
+            std::printf("  reason: vocabulary is %u ids; byte-level BPE needs > 256\n", want_vocab);
+            return 1;
+        }
+    }
+
+    // --- train -------------------------------------------------------------
+    moksha::bpetrain::BpeModel vocab;
+    const bool trained = moksha::bpetrain::train({text}, want_vocab, &vocab, &err);
+    check(trained, "a vocabulary is trained on the corpus");
+    if (!trained) {
+        std::printf("  reason: %s\n", err.c_str());
+        return 1;
+    }
+    // A vocabulary that stopped short of the requested size cannot be written to
+    // this model, and the honest response is to say which size was reached rather
+    // than pad the table. See the header of this function.
+    uint32_t longest = 0;
+    for (const std::string& t : vocab.tokens) {
+        if (t.size() > longest) longest = static_cast<uint32_t>(t.size());
+    }
+    {
+        char l[220];
+        std::snprintf(l, sizeof(l),
+                      "the trained vocabulary filled the model's %u ids (short of it: %u)",
+                      want_vocab, static_cast<uint32_t>(vocab.tokens.size()));
+        check(vocab.tokens.size() == want_vocab, l);
+        if (vocab.tokens.size() != want_vocab) {
+            std::printf("  reason: corpus exhausted after %u merges; supply more text\n",
+                        static_cast<uint32_t>(vocab.merges.size()));
+            return 1;
+        }
+    }
+    {
+        char l[200];
+        std::snprintf(l, sizeof(l), "the longest learned token is a real unit (%u bytes)", longest);
+        check(longest >= 4, l);
+    }
+
+    // --- retarget ----------------------------------------------------------
+    const std::string vm_path = std::string(model) + ".corpusvocab.gguf";
+    moksha::RetargetReport rep;
+    const bool wrote = moksha::retarget_tokenizer(model, vm_path.c_str(), vocab, &rep, &err);
+    check(wrote, "the model is rewritten with the corpus vocabulary");
+    if (!wrote) {
+        std::printf("  reason: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("  vocabulary: %u tokens (%u byte, %u merges), longest %u B\n",
+                rep.n_tokens, rep.n_byte, rep.n_merges, rep.longest);
+    std::printf("  model     : %s -> %s\n\n", model, vm_path.c_str());
+
+    // --- measure -----------------------------------------------------------
+    // Everything below is the ordinary comparison, run against the rewritten
+    // model. Reusing run_compare rather than duplicating the arithmetic is the
+    // point: there is one scoring loop, and the corpus mode only changes what the
+    // tokens mean.
+    CompareSummary corpus_sum;
+    const int rc = run_compare(vm_path.c_str(), ref_arg, tokens, prompts, &corpus_sum);
+    std::remove(vm_path.c_str());
+    if (rc != 0) return rc;
+
+    // --- the comparison that this mode exists for --------------------------
+    //
+    // The two perplexities are NOT comparable and reporting them side by side
+    // without saying so would be the exact kind of number-mongering the docs
+    // exist to prevent. Perplexity is exp(nats/token), and a token is whatever
+    // the tokenizer says it is: a 512-id vocabulary trained on English packs more
+    // characters into a token than the fixture's byte-level table does, so the
+    // same text is fewer tokens and every per-token figure shifts.
+    //
+    // Bits per character is the axis on which they ARE comparable, because it
+    // divides by the text rather than by the tokenization. Both figures below come
+    // from scoring the SAME text through the same loop; only the token tables
+    // differ. If the corpus vocabulary is doing what a trained vocabulary should,
+    // it will not be materially worse per character, and if it is much worse then
+    // the model cannot use the vocabulary -- which is a real finding about the
+    // model, not a formatting detail.
+    CompareSummary base_sum;
+    std::printf("\n--- the vocabulary's contribution ---\n");
+    if (run_compare(model, ref_arg, tokens, prompts, &base_sum) != 0) {
+        check(false, "the baseline (unmodified tokenizer) comparison runs");
+        return 1;
+    }
+
+    const double bits = 1.0 / std::log(2.0);
+    const double bpc_base = (base_sum.content_bytes && base_sum.n_scored)
+        ? base_sum.mean_nll * bits * (double)base_sum.n_scored / (double)base_sum.content_bytes
+        : 0.0;
+
+    std::printf("\n  tokenizer        tokens/char   nats/token   bits/char\n");
+    std::printf("  ----------------------------  -----------   ----------\n");
+    std::printf("  the file's own   %11.4f   %11.4f   %9.4f\n",
+                base_sum.content_bytes ? (double)base_sum.n_scored / (double)base_sum.content_bytes : 0.0,
+                base_sum.mean_nll, bpc_base);
+    std::printf("  corpus-trained   %11.4f   %11.4f   %9.4f\n",
+                corpus_sum.content_bytes ? (double)corpus_sum.n_scored / (double)corpus_sum.content_bytes : 0.0,
+                corpus_sum.mean_nll,
+                corpus_sum.content_bytes
+                    ? corpus_sum.mean_nll * bits * (double)corpus_sum.n_scored / (double)corpus_sum.content_bytes
+                    : 0.0);
+
+    char l[240];
+    std::snprintf(l, sizeof(l),
+                  "the corpus vocabulary is not worse per character than the file's own "
+                  "(%.4f vs %.4f bits/char)", 
+                  corpus_sum.content_bytes
+                      ? corpus_sum.mean_nll * bits * (double)corpus_sum.n_scored / (double)corpus_sum.content_bytes
+                      : 1e9,
+                  bpc_base);
+    // A fixture's own tokenizer is a byte codec: one token per byte. A trained
+    // vocabulary must therefore cover the same text in FEWER tokens or it has
+    // learned nothing.
+    //
+    // The temptation is to compare n_scored directly, and it is wrong: both runs
+    // are truncated to the same --tokens budget, so n_scored is equal by
+    // construction and the check would fail on a working vocabulary. The
+    // meaningful quantity is tokens per character, which divides out the budget.
+    const double tpc_base = base_sum.content_bytes
+        ? (double)base_sum.n_scored / (double)base_sum.content_bytes : 0.0;
+    const double tpc_corpus = corpus_sum.content_bytes
+        ? (double)corpus_sum.n_scored / (double)corpus_sum.content_bytes : 1e9;
+    char lt[240];
+    std::snprintf(lt, sizeof(lt),
+                  "the corpus vocabulary covers text in fewer tokens than the byte codec "
+                  "(%.4f vs %.4f tokens/char)", tpc_corpus, tpc_base);
+    check(tpc_corpus < tpc_base, lt);
+
+    const double bpc_corpus = corpus_sum.content_bytes
+        ? corpus_sum.mean_nll * bits * (double)corpus_sum.n_scored / (double)corpus_sum.content_bytes
+        : 1e9;
+    // Tolerance is generous on purpose. These weights are random, so the model's
+    // preferences are noise: what this rejects is a vocabulary that is
+    // catastrophically wrong, not one that is a few percent off.
+    check(bpc_corpus <= bpc_base * 1.25 + 0.5, l);
+
+    std::printf("\n  NOTE: the two perplexities (%.2f vs %.2f) are NOT comparable -- a token\n"
+                "  means something different under each tokenizer. Bits per character is\n"
+                "  the axis they share, and it is the one to read.\n",
+                base_sum.ppl, corpus_sum.ppl);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// -------------------------------------------------------------------- bpe
+
 
 int run_bpe(int argc, char** argv, int first) {
     uint32_t target = 2000;
@@ -631,10 +907,15 @@ void usage() {
         "      Learn a byte-level BPE vocabulary from text. The repo has no corpus, so\n"
         "      pass it source and docs explicitly; the vocabulary is only meaningful for\n"
         "      the distribution it was trained on, and the output says so.\n\n"
-        "  moksha-eval --compare MODEL.gguf [--ref REF.gguf] [--tokens N] [--prompts N]\n"
+        "  moksha-eval --compare MODEL.gguf [--corpus TEXT] [--ref REF.gguf] [--tokens N] [--prompts N]\n"
         "      Perplexity, top-1 agreement and KL divergence of MODEL against a Q8_0\n"
         "      reference, following Strata's protocol. Without --ref the reference is\n"
-        "      built from MODEL itself, so nothing is downloaded.\n");
+        "      built from MODEL itself, so nothing is downloaded.\n\n"
+        "      With --corpus TEXT the model's tokenizer is replaced by a BPE vocabulary\n"
+        "      LEARNED FROM TEXT, at the model's own vocabulary size, and the scoring runs\n"
+        "      over that vocabulary. The figure is then comparable only to others measured\n"
+        "      with the same corpus -- which is the point: it is a measurement against a\n"
+        "      distribution rather than against a placeholder token table.\n");
 }
 
 } // namespace
@@ -654,6 +935,7 @@ int main(int argc, char** argv) {
     uint64_t seed = 1234567ULL;
     const char* model = nullptr;
     const char* ref = nullptr;
+    const char* corpus = nullptr;
     uint32_t tokens = 1000, prompts = 5;
 
     for (int i = 2; i < argc; ++i) {
@@ -662,6 +944,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--ref") && i + 1 < argc)      ref = argv[++i];
         else if (!std::strcmp(a, "--tokens") && i + 1 < argc)   tokens = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(a, "--prompts") && i + 1 < argc)  prompts = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(a, "--corpus") && i + 1 < argc)   corpus = argv[++i];
         else if (a[0] != '-')                                   model = a;
         else { std::fprintf(stderr, "unknown option: %s\n", a); usage(); return 2; }
     }
@@ -669,6 +952,9 @@ int main(int argc, char** argv) {
     if (!std::strcmp(mode, "--quant-rmse")) return run_quant_rmse(seed);
     if (!std::strcmp(mode, "--compare")) {
         if (!model) { std::fprintf(stderr, "--compare needs a model path\n"); return 2; }
+        // --corpus switches the comparison onto a vocabulary learned from that
+        // text. Same scoring loop; the tokens mean something corpus-specific.
+        if (corpus) return run_vocab_score(model, ref, corpus, tokens, prompts);
         return run_compare(model, ref, tokens, prompts);
     }
     usage();

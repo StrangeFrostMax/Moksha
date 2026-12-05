@@ -788,6 +788,42 @@ on the Windows runner while the in-process checks passed. The tool now reports i
 peak open-context count and the gate asserts it is 1 — measured through
 `moksha_live_contexts()`, not inferred from log ordering.
 
+### The corpus vocabulary
+
+`--corpus TEXT` trains a BPE vocabulary on `TEXT` at the model's own vocabulary
+size, rewrites the model's tokenizer metadata to it, and scores with that. Every
+tensor payload is byte-identical to the source, which Gate AF asserts — otherwise
+a perplexity difference could no longer be attributed to the vocabulary.
+
+Training at the model's own size is what makes this honest rather than clever: the
+embedding and output tensors already have the right number of rows, so nothing is
+resized and no weight is invented. The file differs from its source only in what
+each id's *surface form* is. A vocabulary of a different size is refused, not
+padded or truncated.
+
+On a 512-id synthetic fixture (random weights), 2 prompts x 32 tokens, with a
+256 KiB generated corpus trained to fill all 512 ids:
+
+| tokenizer | tokens/char | nats/token | bits/char |
+|---|---|---|---|
+| the file's own (byte codec) | 0.9851 | 6.4349 | **9.1450** |
+| corpus-trained (256 merges, longest 14 B) | 0.6346 | 6.1760 | **5.6545** |
+
+The trained vocabulary covers the same text in **36% fewer tokens**, and the
+model becomes *less* surprised per character, not more — bits/char falls from
+9.1450 to 5.6545. Both are what a working vocabulary should do: fewer, more
+meaningful units, and a model that has less to be surprised by. Note what this
+does NOT show. The weights are random, so the absolute figures mean nothing about
+quality; what the table demonstrates is that the pipeline moves in the right
+direction and that the axis is measurable.
+
+**The two perplexities are not comparable and the tool says so.** Perplexity is
+`exp(nats/token)` and a token is whatever the tokenizer says it is, so replacing
+the vocabulary moves every per-token figure for reasons that have nothing to do
+with the model. Bits per character is the axis they share: it divides by the text
+rather than the tokenization. That is the number to read, and the tool prints both
+so the difference is visible rather than implied away.
+
 **The corpus caveat is unchanged and still matters.** This repository has no
 training data, so a vocabulary trained on its own C++ and Markdown is a genuine
 vocabulary *for that distribution* and nothing else. A perplexity computed with it
