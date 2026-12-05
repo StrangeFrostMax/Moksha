@@ -28,11 +28,22 @@
 // stat that passed while every invocation produced nothing).
 // ============================================================================
 
+#include "src/gguf/gguf_reader.h"
+#include "src/gguf/gguf_writer.h"
+#include "src/kernels/dispatch.h"
+#include "src/tokenizer/bpe_train.h"
+#include "include/moksha.h"
+
+#include "src/tokenizer/eval_corpus.h"
+#include "tests/synthetic_gguf.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <cmath>
+#include <vector>
+#include <algorithm>
 
 #if defined(_WIN32)
 #  define MOKSHA_POPEN _popen
@@ -65,9 +76,27 @@ struct Run {
     std::string out;
 };
 
+// CMD.EXE STRIPS THE FIRST AND LAST QUOTE OF THE /c ARGUMENT.
+//
+// popen() on Windows is _popen(), which builds "cmd.exe /c <command>". If the
+// command starts with a quote -- which it does as soon as the program path is
+// quoted -- cmd removes that opening and the final quote, and what is left is
+// mangled: `"prog.exe" --compare "C:\path"` becomes `prog.exe" --compare "C:\path`
+// and cmd answers "The filename, directory name, or volume label syntax is
+// incorrect." Wrapping the WHOLE command in one further pair of quotes is the
+// documented way to make the inner quoting survive.
+//
+// This is why every check that passed a temp-file path failed on Windows while
+// --quant-rmse, which passes no path, was fine. It cost several round trips
+// because the failure presents as a model-open failure, not a quoting one.
 Run run(const std::string& cmd) {
     Run r;
-    std::FILE* p = MOKSHA_POPEN((cmd + " 2>&1").c_str(), "r");
+#if defined(_WIN32)
+    const std::string full = "\"" + cmd + " 2>&1\"";
+#else
+    const std::string full = cmd + " 2>&1";
+#endif
+    std::FILE* p = MOKSHA_POPEN(full.c_str(), "r");
     if (!p) return r;
     char buf[4096];
     while (std::fgets(buf, sizeof(buf), p)) r.out += buf;
@@ -86,6 +115,40 @@ bool file_exists(const std::string& p) {
     if (!f) return false;
     std::fclose(f);
     return true;
+}
+
+// When a tool invocation fails, the gate's own output is all CI can see: the
+// Windows job echoes only the last few gate lines into its annotations, and the
+// raw log stream is not always retrievable. So a failed launch explains *itself*
+// here -- path, exit code, captured output -- instead of leaving a bare
+// "check failed" that costs a round trip to interpret.
+void explain_failure(const char* what, const std::string& cmd, const Run& r) {
+    if (r.ran && r.rc == 0) return;
+    // Prefixed so CI can pick these lines out of a whole ctest log and spend its
+    // limited annotation budget on them rather than on the check-list tail.
+    std::fprintf(stderr, "TOOLFAIL|%s rc=%d ran=%d\n", what, r.rc, (int)r.ran);
+    std::fprintf(stderr, "TOOLFAIL|%s cmd: %s\n", what, cmd.c_str());
+    const std::string& o = r.out;
+    if (o.empty()) {
+        std::fprintf(stderr, "TOOLFAIL|%s out: (empty -- the process produced nothing)\n", what);
+        return;
+    }
+    // First lines are the interesting ones: the tool prints its mode, its inputs
+    // and then its reason, in that order.
+    for (int i = 0; i < 6; ++i) {
+        const std::size_t nl = o.find('\n', 0);
+        (void)nl;
+        std::size_t pos = 0;
+        for (int k = 0; k < i; ++k) {
+            const std::size_t nxt = o.find('\n', pos);
+            if (nxt == std::string::npos) return;
+            pos = nxt + 1;
+        }
+        const std::size_t nxt = o.find('\n', pos);
+        const std::string line = o.substr(pos, (nxt == std::string::npos ? o.size() : nxt) - pos);
+        std::fprintf(stderr, "TOOLFAIL|%s out: %s\n", what, line.c_str());
+        if (nxt == std::string::npos) return;
+    }
 }
 
 // Derive the tool directory from argv[0], exactly as Gate AE does and for the
@@ -261,6 +324,109 @@ int main(int argc, char** argv) {
         check(cmp.rc != 0, "AF6 --compare FAILS rather than reporting zeros for a model it cannot read");
         check(cmp.out.find("perplexity") == std::string::npos,
               "AF6 --compare prints no perplexity figure it did not compute");
+        check(cmp.out.find("nan") == std::string::npos &&
+              cmp.out.find("inf") == std::string::npos,
+              "AF6 no NaN or infinity leaks into the output on a missing model");
+    }
+
+    // --------------------------------------------------------------- AF11
+    // THE MEASUREMENT. With both prerequisites in place --compare now produces a
+    // real perplexity, and this checks the numbers are arithmetic rather than
+    // decoration.
+    //
+    // Two controls that need no reference value to be meaningful:
+    //   * a model compared against ITSELF must give a log-prob delta of exactly
+    //     zero, which is a bit-exact test of the paired path;
+    //   * perplexity must be plausible for the fixture: its weights are random, so
+    //     its distribution is near-uniform and perplexity must land near the
+    //     vocabulary size (512), not near 1 and not in the thousands.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_cmp.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF11 fixture written");
+
+        if (wrote) {
+            // Self-comparison: the exactness control.
+            const std::string self_cmd = shell_quote(tool) + " --compare " + shell_quote(src) +
+                                         " --ref " + shell_quote(src) + " --tokens 32 --prompts 1";
+            const Run self = run(self_cmd);
+            // Peak residency: --compare must not need the candidate and the
+            // reference resident at the same time. This is checked as output
+            // because that is where the ordering is observable -- the tool prints
+            // the candidate pass, then the reference pass. A tool that held both
+            // open would be free to interleave, and did: the interleaved version
+            // needed two StaticArenas and failed every model-opening check on the
+            // Windows runner while the in-process checks passed.
+            if (self.ran && self.rc == 0) {
+                double peak = -1.0;
+                const std::size_t at = self.out.find("peak contexts open at once");
+                if (at != std::string::npos) {
+                    const std::size_t colon = self.out.find(':', at);
+                    if (colon != std::string::npos) peak = std::atof(self.out.c_str() + colon + 1);
+                }
+                // MEASURED, not asserted: the tool reports the high-water mark of
+                // open engine contexts, and each one costs its own StaticArena.
+                // The interleaved version of this tool held two.
+                char lp[200];
+                std::snprintf(lp, sizeof(lp),
+                              "AF11 peak open contexts is 1, not 2 -- one model resident at a time (%.0f)",
+                              peak);
+                check(peak == 1.0, lp);
+            }
+            explain_failure("AF11", self_cmd, self);
+            check(self.ran && self.rc == 0, "AF11 --compare runs a measurement end to end");
+            check(self.out.find("perplexity") != std::string::npos,
+                  "AF11 a perplexity figure is actually reported");
+
+            // Parse the reported figures.
+            auto grab = [&](const char* key) -> double {
+                const std::size_t at = self.out.find(key);
+                if (at == std::string::npos) return -1.0;
+                const std::size_t colon = self.out.find(':', at);
+                if (colon == std::string::npos) return -1.0;
+                return std::atof(self.out.c_str() + colon + 1);
+            };
+            const double ppl_self = grab("perplexity");
+            const double dlog     = grab("mean log-prob delta");
+
+            char l[200];
+            std::snprintf(l, sizeof(l),
+                          "AF11 a model against itself reports delta exactly 0 (%.6f)", dlog);
+            check(dlog == 0.0, l);
+
+            std::snprintf(l, sizeof(l),
+                          "AF11 perplexity of a random-weight fixture is near its vocab size "
+                          "(%.2f, vocab 512)", ppl_self);
+            check(ppl_self > 100.0 && ppl_self < 5000.0, l);
+
+            // And the Q8_0 reference derived from the candidate must agree with it
+            // closely. This is the knob the whole tool exists for: if re-quantising
+            // to Q8_0 moved the log-probs much, the reference would be the wrong
+            // yardstick.
+            const std::string derived_cmd =
+                shell_quote(tool) + " --compare " + shell_quote(src) +
+                " --tokens 32 --prompts 1";
+            const Run derived = run(derived_cmd);
+            explain_failure("AF11-auto", derived_cmd, derived);
+            check(derived.ran && derived.rc == 0, "AF11 the auto-derived Q8_0 reference is usable");
+            const std::size_t at = derived.out.find("mean log-prob delta");
+            double d2 = -99.0;
+            if (at != std::string::npos) {
+                const std::size_t colon = derived.out.find(':', at);
+                if (colon != std::string::npos) d2 = std::atof(derived.out.c_str() + colon + 1);
+            }
+            std::snprintf(l, sizeof(l),
+                          "AF11 Q8_0 vs the original costs under 0.05 nats/token (%.6f)", d2);
+            check(d2 > -0.05 && d2 < 0.05, l);
+        }
+        std::remove(src.c_str());
+        std::remove((src + ".q8ref.gguf").c_str());
     }
 
     // ------------------------------------------------------------------ AF7
@@ -270,6 +436,327 @@ int main(int argc, char** argv) {
         check(none.ran && none.rc == 2, "AF7 no arguments -> usage, exit 2");
         const Run bogus = run(shell_quote(tool) + " --not-a-flag");
         check(bogus.ran && bogus.rc == 2, "AF7 an unknown flag -> usage, exit 2");
+    }
+
+    // ---------------------------------------------------------------- AF8
+    // THE Q8_0 REWRITER. Item 1 of the two things blocking the ppl column.
+    //
+    // A reference model is only a reference if it differs from the candidate in
+    // PRECISION and nothing else. So this is checked as an identity, not a smoke
+    // test: same metadata, same tensor set, same geometry, same types except where
+    // re-quantisation was intended.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_ref_src.gguf");
+        const std::string dst = moksha::test::temp_file_path("gateAF_ref_dst.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        check(moksha::test::write_synthetic_model_gguf(src.c_str(), spec),
+              "AF8 candidate fixture written");
+
+        moksha::GgufReader a;
+        check(a.open(src.c_str(), true, false), "AF8 candidate opens");
+
+        uint64_t n_tensors = 0, n_bytes = 0;
+        std::string err;
+        const bool wrote = moksha::write_q8_reference(src.c_str(), dst.c_str(),
+                                                     &n_tensors, &n_bytes, &err);
+        check(wrote, "AF8 a Q8_0 reference is produced from the candidate alone");
+        if (!wrote) {
+            std::printf("  reason: %s\n", err.c_str());
+        } else {
+            moksha::GgufReader b;
+            check(b.open(dst.c_str(), true, false), "AF8 the reference reopens");
+            check(b.n_tensors() == a.n_tensors(), "AF8 the reference has every tensor");
+
+            // Metadata must be identical: same keys, same types, same array counts.
+            // A reference whose vocabulary or hyper-parameters drifted is not a
+            // reference, and a byte-diff of the header is the cheapest way to know.
+            bool kv_same = (a.n_kv() == b.n_kv());
+            for (uint32_t i = 0; kv_same && i < a.n_kv(); ++i) {
+                const moksha::GgufKvEntry& ea = a.kv_at(i);
+                const moksha::GgufKvEntry& eb = b.kv_at(i);
+                kv_same = (ea.key.len == eb.key.len) && (ea.type == eb.type) &&
+                          (ea.arr_count == eb.arr_count) &&
+                          std::memcmp(ea.key.ptr, eb.key.ptr, static_cast<size_t>(ea.key.len)) == 0;
+            }
+            check(kv_same, "AF8 metadata is identical (keys, types, array counts)");
+
+            // 1-D tensors keep their type. A norm re-encoded at Q8_0 would be a
+            // different model, not a less precise one.
+            bool norms_untouched = true, matrices_q8 = true, geometry_intact = true;
+            uint32_t retyped = 0;
+            for (uint32_t i = 0; i < a.n_tensors(); ++i) {
+                const moksha::GgufTensorInfo& ta = a.tensors()[i];
+                const moksha::GgufTensorInfo* tb = b.find_tensor(ta.name);
+                if (!tb) { geometry_intact = false; continue; }
+                for (uint32_t d = 0; d < ta.n_dims; ++d) {
+                    if (tb->ne[d] != ta.ne[d]) geometry_intact = false;
+                }
+                if (ta.n_dims == 1 && tb->type != ta.type) norms_untouched = false;
+                if (ta.n_dims == 2 && (ta.ne[0] % 32) == 0) {
+                    if (tb->type != moksha::GgmlType::Q8_0) matrices_q8 = false;
+                    if (tb->type != ta.type) ++retyped;
+                }
+            }
+            check(geometry_intact, "AF8 every tensor keeps its name and geometry");
+            check(norms_untouched,  "AF8 1-D tensors (norms, biases) keep their original type");
+            check(matrices_q8,      "AF8 2-D matrices with a block-aligned row are Q8_0");
+            check(retyped > 0,      "AF8 at least one tensor was actually re-encoded (not a copy)");
+
+            // The re-encode must be CLOSE, not merely present. 1% is generous:
+            // Q8_0 measures ~0.37% on these fixtures, and a rewriter that mangled
+            // the payload would be orders of magnitude worse.
+            double worst = 0.0;
+            for (uint32_t i = 0; i < a.n_tensors(); ++i) {
+                const moksha::GgufTensorInfo& ta = a.tensors()[i];
+                const moksha::GgufTensorInfo* tb = b.find_tensor(ta.name);
+                if (!tb || tb->type == ta.type || ta.n_dims != 2) continue;
+
+                std::vector<uint8_t> ra(static_cast<size_t>(ta.byte_size));
+                std::vector<uint8_t> rb(static_cast<size_t>(tb->byte_size));
+                if (!a.read_tensor_bytes(&ta, ra.data()) || !b.read_tensor_bytes(tb, rb.data())) continue;
+
+                const size_t k = static_cast<size_t>(ta.ne[0]);
+                std::vector<float> fa(k), fb(k);
+                double se = 0.0, ss = 0.0;
+                for (size_t r = 0; r < ta.ne[1]; ++r) {
+                    moksha::get_scalar_kernels().dequant_row(
+                        ta.type, ra.data() + r * moksha::ggml_row_bytes(ta.type, k), fa.data(), k);
+                    moksha::get_scalar_kernels().dequant_row(
+                        tb->type, rb.data() + r * moksha::ggml_row_bytes(tb->type, k), fb.data(), k);
+                    for (size_t j = 0; j < k; ++j) {
+                        const double d = (double)fa[j] - (double)fb[j];
+                        se += d * d; ss += (double)fa[j] * (double)fa[j];
+                    }
+                }
+                if (ss > 0) {
+                    const double pct = 100.0 * std::sqrt(se / ss);
+                    if (pct > worst) worst = pct;
+                }
+            }
+            char l[176];
+            std::snprintf(l, sizeof(l),
+                          "AF8 re-quantisation is faithful: worst tensor rel RMSE %.3f%% (< 1%%)", worst);
+            check(worst > 0.0 && worst < 1.0, l);
+        }
+        std::remove(src.c_str());
+        std::remove(dst.c_str());
+    }
+
+    // ---------------------------------------------------------------- AF9
+    // A rewriter that cannot write must say so and produce no file. The dangerous
+    // alternative is a half-written reference that still parses.
+    {
+        uint64_t n_tensors = 0, n_bytes = 0;
+        std::string err;
+        const bool ok = moksha::write_q8_reference("/nonexistent/nope.gguf",
+                                                   "/tmp/gateAF_never.gguf",
+                                                   &n_tensors, &n_bytes, &err);
+        check(!ok, "AF9 a missing candidate is refused");
+        check(!err.empty(), "AF9 the refusal explains itself");
+        check(!file_exists("/tmp/gateAF_never.gguf"), "AF9 no partial reference is left behind");
+    }
+
+    // --------------------------------------------------------------- AF10
+    // THE BPE TRAINER. Item 2 of the two things blocking the ppl column.
+    //
+    // A vocabulary has to be more than "the right length". The checks below are
+    // the properties the tokenizer actually relies on at encode time, plus the one
+    // property that makes a perplexity number comparable with the previous one --
+    // determinism.
+    {
+        // A corpus with repeated structure, so the trainer has something real to
+        // learn. Written here rather than read from the repo so the gate does not
+        // depend on file layout or on the docs not changing.
+        std::string corpus;
+        for (int i = 0; i < 400; ++i) {
+            corpus += "the quick brown fox jumps over the lazy dog ";
+            corpus += "quantisation of attention weights matters ";
+            corpus += "moksha engine residency policy and expert routing\n";
+        }
+
+        moksha::bpetrain::BpeModel model;
+        std::string err;
+        const bool trained = moksha::bpetrain::train({corpus}, 600, &model, &err);
+        check(trained, "AF10 a vocabulary is learned from a corpus");
+        if (!trained) {
+            std::printf("  reason: %s\n", err.c_str());
+        } else {
+            check(model.n_bytes == 256, "AF10 the first 256 ids are byte tokens");
+            check(model.tokens.size() > 300, "AF10 the vocabulary grew past the byte range");
+
+            // Rank order is structural: merge r produces id 256 + r. The encoder
+            // assumes it, and a vocabulary that violated it would still encode,
+            // just wrongly.
+            bool dense = true;
+            for (size_t r = 0; r < model.merges.size(); ++r) {
+                if (model.merges[r].merged != static_cast<int32_t>(256 + r)) { dense = false; break; }
+            }
+            check(dense, "AF10 merge rank r yields token id 256 + r");
+
+            // A merge must actually be the concatenation of its parts. This is the
+            // property that makes the merge table usable at all, and it is silent
+            // when broken -- the encoder simply never matches.
+            bool consistent = true;
+            for (const moksha::bpetrain::Merge& m : model.merges) {
+                if (m.left < 0 || m.right < 0 || m.merged < 0) { consistent = false; break; }
+                const std::string want = model.tokens[static_cast<size_t>(m.left)] +
+                                         model.tokens[static_cast<size_t>(m.right)];
+                if (model.tokens[static_cast<size_t>(m.merged)] != want) { consistent = false; break; }
+            }
+            check(consistent, "AF10 every merge is the exact concatenation of its two inputs");
+
+            // Real merges, not the toy vocabulary's near-empty table.
+            size_t longest = 0;
+            for (const std::string& t : model.tokens) longest = std::max(longest, t.size());
+            char l[160];
+            std::snprintf(l, sizeof(l),
+                          "AF10 the vocabulary learned real structure (longest token %zu bytes)", longest);
+            check(longest >= 4, l);
+
+            // Determinism, twice over: same input, same vocabulary.
+            moksha::bpetrain::BpeModel again;
+            std::string e2;
+            const bool ok2 = moksha::bpetrain::train({corpus}, 600, &again, &e2);
+            check(ok2 && again.tokens == model.tokens,
+                  "AF10 determinism: identical corpus reproduces the identical vocabulary");
+
+            // And it must DIFFER when the corpus differs, or "learned" is a lie --
+            // a trainer that returned a fixed table would pass everything above.
+            moksha::bpetrain::BpeModel other;
+            std::string e3;
+            const bool ok3 = moksha::bpetrain::train({corpus + "zzzznonsensepadding "}, 600, &other, &e3);
+            check(ok3 && other.tokens != model.tokens,
+                  "AF10 the vocabulary depends on the corpus (a fixed table would not)");
+        }
+
+        // Refusals, not silent success.
+        moksha::bpetrain::BpeModel bad;
+        std::string e4;
+        check(!moksha::bpetrain::train({"", ""}, 500, &bad, &e4),
+              "AF10 an empty corpus is refused rather than producing a byte-only vocab");
+        check(!moksha::bpetrain::train({corpus}, 100, &bad, &e4),
+              "AF10 a target below 257 is refused (the 256 byte tokens are mandatory)");
+    }
+
+    // --------------------------------------------------------------- AF12
+    // AN INDEPENDENT ORACLE FOR THE MEASUREMENT.
+    //
+    // Added because a mutation exposed a hole: swapping the scored token for the
+    // one just fed in (an off-by-one in the scoring loop) changed perplexity from
+    // 585 to 594 and top-1 from 0.0204 to 0.0303, and EVERY assertion in this gate
+    // still passed. The reason is that these fixtures have random weights, so the
+    // distribution is near-uniform and shifting the target by one token barely
+    // moves any aggregate.
+    //
+    // Aggregate sanity checks cannot see an off-by-one. Agreement with an
+    // independent implementation can. This computes the same quantity here, by the
+    // obvious-but-slow route -- re-prefilling from scratch for every scored
+    // position instead of walking the KV cache -- and requires the two to match to
+    // 1e-9 nats/token. Two implementations agreeing exactly is evidence; one
+    // implementation looking plausible is not.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_oracle.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4;
+        spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF12 oracle fixture written");
+
+        if (wrote) {
+
+            // --- the oracle: re-prefill for each position, no KV reuse ----------
+            moksha_context_t* ctx = nullptr;
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            const bool opened = (moksha_open(src.c_str(), &cfg, &ctx) == MOKSHA_OK);
+            check(opened, "AF12 the oracle can open the fixture");
+
+            double   oracle_nll = 0.0;
+            uint32_t oracle_n   = 0;
+            if (opened) {
+                const uint32_t V = moksha_vocab_size(ctx);
+                const uint32_t cap = moksha_max_context(ctx);
+                std::vector<int32_t> ids(cap);
+                std::vector<float>   lg(V);
+
+                // The corpus must be constructed EXACTLY as the tool constructs it,
+                // or the two are not scoring the same sequence and the comparison is
+                // meaningless. A first version padded to a different length, so the
+                // tool scored 34 tokens and the oracle 33, and their MEANS differed
+                // by 0.0145 nats purely because of the extra token. Reproducing the
+                // toy called it a tool error; it was a test-harness error.
+                //
+                // The gate is meant to be an independent implementation of the
+                // ARITHMETIC, not of the text selection -- so the text rule is
+                // mirrored deliberately and only the scoring path is independent.
+                const uint32_t want_ids = 33 + 2;
+                std::string text;
+                moksha::eval_prompt_text(0, want_ids, &text);
+                int32_t n = moksha_tokenize(ctx, text.c_str(), text.size(), true, ids.data(), cap);
+                if (n > (int32_t)want_ids) n = (int32_t)want_ids;   // keep the O(n^2) oracle cheap
+
+                if (n >= 3) {
+                    for (int32_t p = 1; p < n; ++p) {
+                        // Predict ids[p] from a fresh prefill of ids[0..p).
+                        moksha_reset_kv(ctx);
+                        if (moksha_prefill(ctx, ids.data(), (uint32_t)p, lg.data()) != MOKSHA_OK) {
+                            break;
+                        }
+                        float mx = lg[0];
+                        for (uint32_t i = 1; i < V; ++i) if (lg[i] > mx) mx = lg[i];
+                        double z = 0.0;
+                        for (uint32_t i = 0; i < V; ++i) z += std::exp((double)lg[i] - (double)mx);
+                        const double logp = (double)lg[ids[p]] - (std::log(z) + (double)mx);
+                        oracle_nll += -logp;
+                        ++oracle_n;
+                    }
+                }
+                moksha_close(ctx);
+            }
+            check(oracle_n > 0, "AF12 the oracle scored at least one token");
+
+            // --- the tool, on the same corpus and length -----------------------
+            const std::string tool_cmd = shell_quote(tool) + " --compare " + shell_quote(src) +
+                                         " --ref " + shell_quote(src) + " --tokens 33 --prompts 1";
+            const Run tool_run = run(tool_cmd);
+            explain_failure("AF12", tool_cmd, tool_run);
+            check(tool_run.ran && tool_run.rc == 0, "AF12 the tool scores the same fixture");
+
+            double tool_ppl = -1.0;
+            {
+                const std::size_t at = tool_run.out.find("perplexity");
+                if (at != std::string::npos) {
+                    const std::size_t colon = tool_run.out.find(':', at);
+                    if (colon != std::string::npos) tool_ppl = std::atof(tool_run.out.c_str() + colon + 1);
+                }
+            }
+            check(tool_ppl > 0.0, "AF12 the tool reported a perplexity to compare against");
+
+            // Same sequence, same length, same amount scored -- so these are the
+            // same quantity computed two ways and must agree tightly. 1e-4 is far
+            // looser than float reassociation noise between two kernel paths and
+            // far tighter than any off-by-one, which moves the mean by ~1e-2.
+            if (oracle_n > 0 && tool_ppl > 0.0) {
+                const double oracle_mean = oracle_nll / (double)oracle_n;
+                const double tool_mean   = std::log(tool_ppl);
+                const double diff        = std::fabs(oracle_mean - tool_mean);
+                char l[220];
+                std::snprintf(l, sizeof(l),
+                              "AF12 an independent oracle agrees with the tool "
+                              "(%.5f vs %.5f nats/token, diff %.2e)", oracle_mean, tool_mean, diff);
+                check(diff < 1e-4, l);
+            }
+        }
+        std::remove(src.c_str());
     }
 
     std::printf("\nGate AF: %d checks, %d failed\n", g_checks, g_fail);

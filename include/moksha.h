@@ -522,6 +522,10 @@ uint64_t         moksha_trim_memory(moksha_context_t* ctx, uint64_t target_free_
 void             moksha_get_stats(const moksha_context_t* ctx, moksha_stats_t* out_stats);
 const char*      moksha_status_string(moksha_status_t st);
 const char*      moksha_last_error(const moksha_context_t* ctx);
+
+// Number of contexts currently open in this process. Zero after every close().
+// Diagnostic only -- no engine behaviour depends on it.
+uint32_t         moksha_live_contexts(void);
 // Non-fatal load diagnostics for a context that opened successfully.
 //
 // Returns a newline-separated list of declared-but-absent tensors that the engine

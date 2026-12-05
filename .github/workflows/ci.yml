@@ -504,10 +504,19 @@ jobs:
           }
           Write-Output "::notice title=ctest-summary::rc=$rc lines=$($lines.Count) failed=$(@($failed).Count)"
           if ($rc -ne 0) {
+            # GitHub keeps at most 10 annotations per step and silently drops the
+            # rest, so priority matters. When a check failed because a SUBPROCESS
+            # failed, the gate writes TOOLFAIL lines naming the command, the exit
+            # code and the tool's own output -- far more useful than the check-list
+            # tail, which only names the assertion. Emit those first.
+            $toolfail = $lines | Where-Object { $_ -match 'TOOLFAIL\|' } |
+                        Select-Object -Unique | Select-Object -First 8
+            foreach ($l in $toolfail) {
+              Write-Output "::error title=toolfail::$l"
+            }
             $shown = 0
             foreach ($l in $failed) {
-              if ($shown -ge 6) { break }
-              if ($lines -contains $l) { }
+              if ($shown -ge 2) { break }
               Write-Output "::error title=ctest::$l"
               $shown++
             }
