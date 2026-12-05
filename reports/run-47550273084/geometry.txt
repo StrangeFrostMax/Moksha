@@ -1,0 +1,13 @@
+--- Moksha Memory Plan (model.gguf) ---
+  Context          : 4096 tokens
+  Loop unroll      : 24 layer passes per token
+  Regime           : RESIDENT (zero-copy mapped)
+  Weights (GGUF)   :   409.30 MiB
+  KV cache         :   187.82 MiB  (includes 0.38 MiB recall index)
+  Resident weights :   457.30 MiB
+  Streamed weights :     0.00 MiB
+  StaticArena      :   650.12 MiB  (what will actually be mapped)
+  Estimated need   :   602.12 MiB  (planner estimate, fudge factors included)
+  Budget           : 14715.60 MiB (14.37 GiB)
+  Verdict          : LIKELY FITS  (conservative estimate is within budget)
+exit status: 0
