@@ -91,6 +91,19 @@ jobs:
           echo "ref:    ${GIT_REF:-<dispatched branch>}"
           df -h /
 
+      # CHECKOUT FIRST. actions/checkout cleans the workspace by default, so when it
+      # ran AFTER the download it deleted the 400 MB checkpoint that the previous
+      # step had just fetched and verified. The trace then reported
+      #   cannot open 'model.gguf': open failed
+      # and the sha256 of the file that no longer existed sat next to it in the
+      # report. Two steps both "succeeded"; the object between them was gone.
+      #
+      # Order is the fix. The download must happen into a workspace that is already
+      # checked out and will not be cleaned again.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref || github.event.client_payload.git_ref || github.ref }}
+
       - name: Download the checkpoint
         run: |
           set -euo pipefail
@@ -108,10 +121,8 @@ jobs:
           magic=$(head -c 4 model.gguf)
           [ "$magic" = "GGUF" ] || { echo "::error title=not-a-gguf::bad magic"; exit 1; }
           sha256sum model.gguf | tee checksum.txt
-
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.git_ref || github.event.client_payload.git_ref || github.ref }}
+          # Confirm the file survives to the next step rather than trusting that it does.
+          ls -l model.gguf
 
       - name: Build the tracer and the model generator
         run: |
