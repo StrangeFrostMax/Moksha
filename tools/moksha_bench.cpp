@@ -706,7 +706,16 @@ static Provenance collect_provenance() noexcept {
             char* colon = std::strchr(line, ':');
             const char* v = colon ? colon + 1 : line;
             while (*v == ' ' || *v == '\t') ++v;
-            std::snprintf(p.cpu, sizeof(p.cpu), "%s (procfs)", v);
+            // Bound the source explicitly. At -O1 the compiler can see that `v`
+            // points into a 192-byte buffer and that "%s (procfs)" could therefore
+            // need 201 bytes, so it refuses under -Werror=format-truncation; at -O3
+            // it cannot see that far and the warning does not fire. The build must
+            // not depend on which optimisation level is chosen.
+            // Precision, not a second buffer: "%s" with an explicit maximum field
+            // width tells the compiler exactly how many bytes can be written, so the
+            // warning stops because the truncation is now deliberate and bounded
+            // rather than because a smaller buffer happened to satisfy it.
+            std::snprintf(p.cpu, sizeof(p.cpu), "%.150s (procfs)", v);
         } else {
             std::snprintf(p.cpu, sizeof(p.cpu), "unknown");
         }
