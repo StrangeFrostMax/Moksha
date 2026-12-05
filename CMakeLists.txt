@@ -38,6 +38,7 @@ set(MOKSHA_SRCS
     src/gguf/bitplane_pack.cpp
     src/tokenizer/tokenizer.cpp
     src/tokenizer/bpe_train.cpp
+    src/tokenizer/eval_corpus.cpp
     src/tokenizer/sampler.cpp
     src/kernels/quant_act.cpp
     src/kernels/ref_scalar.cpp

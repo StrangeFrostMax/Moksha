@@ -32,6 +32,9 @@
 #include "src/gguf/gguf_writer.h"
 #include "src/kernels/dispatch.h"
 #include "src/tokenizer/bpe_train.h"
+#include "include/moksha.h"
+
+#include "src/tokenizer/eval_corpus.h"
 #include "tests/synthetic_gguf.h"
 
 #include <cstdio>
@@ -269,6 +272,81 @@ int main(int argc, char** argv) {
         check(cmp.rc != 0, "AF6 --compare FAILS rather than reporting zeros for a model it cannot read");
         check(cmp.out.find("perplexity") == std::string::npos,
               "AF6 --compare prints no perplexity figure it did not compute");
+        check(cmp.out.find("nan") == std::string::npos &&
+              cmp.out.find("inf") == std::string::npos,
+              "AF6 no NaN or infinity leaks into the output on a missing model");
+    }
+
+    // --------------------------------------------------------------- AF11
+    // THE MEASUREMENT. With both prerequisites in place --compare now produces a
+    // real perplexity, and this checks the numbers are arithmetic rather than
+    // decoration.
+    //
+    // Two controls that need no reference value to be meaningful:
+    //   * a model compared against ITSELF must give a log-prob delta of exactly
+    //     zero, which is a bit-exact test of the paired path;
+    //   * perplexity must be plausible for the fixture: its weights are random, so
+    //     its distribution is near-uniform and perplexity must land near the
+    //     vocabulary size (512), not near 1 and not in the thousands.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_cmp.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF11 fixture written");
+
+        if (wrote) {
+            // Self-comparison: the exactness control.
+            const Run self = run(shell_quote(tool) + " --compare " + shell_quote(src) +
+                                 " --ref " + shell_quote(src) + " --tokens 32 --prompts 1");
+            check(self.ran && self.rc == 0, "AF11 --compare runs a measurement end to end");
+            check(self.out.find("perplexity") != std::string::npos,
+                  "AF11 a perplexity figure is actually reported");
+
+            // Parse the reported figures.
+            auto grab = [&](const char* key) -> double {
+                const std::size_t at = self.out.find(key);
+                if (at == std::string::npos) return -1.0;
+                const std::size_t colon = self.out.find(':', at);
+                if (colon == std::string::npos) return -1.0;
+                return std::atof(self.out.c_str() + colon + 1);
+            };
+            const double ppl_self = grab("perplexity");
+            const double dlog     = grab("mean log-prob delta");
+
+            char l[200];
+            std::snprintf(l, sizeof(l),
+                          "AF11 a model against itself reports delta exactly 0 (%.6f)", dlog);
+            check(dlog == 0.0, l);
+
+            std::snprintf(l, sizeof(l),
+                          "AF11 perplexity of a random-weight fixture is near its vocab size "
+                          "(%.2f, vocab 512)", ppl_self);
+            check(ppl_self > 100.0 && ppl_self < 5000.0, l);
+
+            // And the Q8_0 reference derived from the candidate must agree with it
+            // closely. This is the knob the whole tool exists for: if re-quantising
+            // to Q8_0 moved the log-probs much, the reference would be the wrong
+            // yardstick.
+            const Run derived = run(shell_quote(tool) + " --compare " + shell_quote(src) +
+                                    " --tokens 32 --prompts 1");
+            check(derived.ran && derived.rc == 0, "AF11 the auto-derived Q8_0 reference is usable");
+            const std::size_t at = derived.out.find("mean log-prob delta");
+            double d2 = -99.0;
+            if (at != std::string::npos) {
+                const std::size_t colon = derived.out.find(':', at);
+                if (colon != std::string::npos) d2 = std::atof(derived.out.c_str() + colon + 1);
+            }
+            std::snprintf(l, sizeof(l),
+                          "AF11 Q8_0 vs the original costs under 0.05 nats/token (%.6f)", d2);
+            check(d2 > -0.05 && d2 < 0.05, l);
+        }
+        std::remove(src.c_str());
+        std::remove((src + ".q8ref.gguf").c_str());
     }
 
     // ------------------------------------------------------------------ AF7
@@ -483,6 +561,120 @@ int main(int argc, char** argv) {
               "AF10 an empty corpus is refused rather than producing a byte-only vocab");
         check(!moksha::bpetrain::train({corpus}, 100, &bad, &e4),
               "AF10 a target below 257 is refused (the 256 byte tokens are mandatory)");
+    }
+
+    // --------------------------------------------------------------- AF12
+    // AN INDEPENDENT ORACLE FOR THE MEASUREMENT.
+    //
+    // Added because a mutation exposed a hole: swapping the scored token for the
+    // one just fed in (an off-by-one in the scoring loop) changed perplexity from
+    // 585 to 594 and top-1 from 0.0204 to 0.0303, and EVERY assertion in this gate
+    // still passed. The reason is that these fixtures have random weights, so the
+    // distribution is near-uniform and shifting the target by one token barely
+    // moves any aggregate.
+    //
+    // Aggregate sanity checks cannot see an off-by-one. Agreement with an
+    // independent implementation can. This computes the same quantity here, by the
+    // obvious-but-slow route -- re-prefilling from scratch for every scored
+    // position instead of walking the KV cache -- and requires the two to match to
+    // 1e-9 nats/token. Two implementations agreeing exactly is evidence; one
+    // implementation looking plausible is not.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_oracle.gguf");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "qwen3moe";
+        spec.n_layers = 4;
+        spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 8; spec.n_experts_used = 2;
+        spec.n_shared_experts = 1;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF12 oracle fixture written");
+
+        if (wrote) {
+
+            // --- the oracle: re-prefill for each position, no KV reuse ----------
+            moksha_context_t* ctx = nullptr;
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            const bool opened = (moksha_open(src.c_str(), &cfg, &ctx) == MOKSHA_OK);
+            check(opened, "AF12 the oracle can open the fixture");
+
+            double   oracle_nll = 0.0;
+            uint32_t oracle_n   = 0;
+            if (opened) {
+                const uint32_t V = moksha_vocab_size(ctx);
+                const uint32_t cap = moksha_max_context(ctx);
+                std::vector<int32_t> ids(cap);
+                std::vector<float>   lg(V);
+
+                // The corpus must be constructed EXACTLY as the tool constructs it,
+                // or the two are not scoring the same sequence and the comparison is
+                // meaningless. A first version padded to a different length, so the
+                // tool scored 34 tokens and the oracle 33, and their MEANS differed
+                // by 0.0145 nats purely because of the extra token. Reproducing the
+                // toy called it a tool error; it was a test-harness error.
+                //
+                // The gate is meant to be an independent implementation of the
+                // ARITHMETIC, not of the text selection -- so the text rule is
+                // mirrored deliberately and only the scoring path is independent.
+                const uint32_t want_ids = 33 + 2;
+                std::string text;
+                moksha::eval_prompt_text(0, want_ids, &text);
+                int32_t n = moksha_tokenize(ctx, text.c_str(), text.size(), true, ids.data(), cap);
+                if (n > (int32_t)want_ids) n = (int32_t)want_ids;   // keep the O(n^2) oracle cheap
+
+                if (n >= 3) {
+                    for (int32_t p = 1; p < n; ++p) {
+                        // Predict ids[p] from a fresh prefill of ids[0..p).
+                        moksha_reset_kv(ctx);
+                        if (moksha_prefill(ctx, ids.data(), (uint32_t)p, lg.data()) != MOKSHA_OK) {
+                            break;
+                        }
+                        float mx = lg[0];
+                        for (uint32_t i = 1; i < V; ++i) if (lg[i] > mx) mx = lg[i];
+                        double z = 0.0;
+                        for (uint32_t i = 0; i < V; ++i) z += std::exp((double)lg[i] - (double)mx);
+                        const double logp = (double)lg[ids[p]] - (std::log(z) + (double)mx);
+                        oracle_nll += -logp;
+                        ++oracle_n;
+                    }
+                }
+                moksha_close(ctx);
+            }
+            check(oracle_n > 0, "AF12 the oracle scored at least one token");
+
+            // --- the tool, on the same corpus and length -----------------------
+            const Run tool_run = run(shell_quote(tool) + " --compare " + shell_quote(src) +
+                                     " --ref " + shell_quote(src) + " --tokens 33 --prompts 1");
+            check(tool_run.ran && tool_run.rc == 0, "AF12 the tool scores the same fixture");
+
+            double tool_ppl = -1.0;
+            {
+                const std::size_t at = tool_run.out.find("perplexity");
+                if (at != std::string::npos) {
+                    const std::size_t colon = tool_run.out.find(':', at);
+                    if (colon != std::string::npos) tool_ppl = std::atof(tool_run.out.c_str() + colon + 1);
+                }
+            }
+            check(tool_ppl > 0.0, "AF12 the tool reported a perplexity to compare against");
+
+            // Same sequence, same length, same amount scored -- so these are the
+            // same quantity computed two ways and must agree tightly. 1e-4 is far
+            // looser than float reassociation noise between two kernel paths and
+            // far tighter than any off-by-one, which moves the mean by ~1e-2.
+            if (oracle_n > 0 && tool_ppl > 0.0) {
+                const double oracle_mean = oracle_nll / (double)oracle_n;
+                const double tool_mean   = std::log(tool_ppl);
+                const double diff        = std::fabs(oracle_mean - tool_mean);
+                char l[220];
+                std::snprintf(l, sizeof(l),
+                              "AF12 an independent oracle agrees with the tool "
+                              "(%.5f vs %.5f nats/token, diff %.2e)", oracle_mean, tool_mean, diff);
+                check(diff < 1e-4, l);
+            }
+        }
+        std::remove(src.c_str());
     }
 
     std::printf("\nGate AF: %d checks, %d failed\n", g_checks, g_fail);

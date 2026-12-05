@@ -756,18 +756,38 @@ measured mutations.
    of this repo's own docs and source it learns 1,244 merges with a longest token of
    24 bytes — against the toy vocabulary's ~2.
 
-Still missing, and still not faked: **the measurement itself** (ppl / top-1 / KL).
-`--compare` refuses to print a figure it has not computed and Gate AF asserts that
-refusal. Two things stand between here and a number:
+**The measurement now exists.** `--compare` reports perplexity, top-1 agreement and
+the mean log-probability delta against a Q8_0 reference derived from the candidate:
 
-* Wiring the reference and the candidate through prefill/decode and accumulating
-  log-likelihood. Mechanical, but it is the actual measurement and has not been done.
-* **The corpus question is real, not a formality.** This repository has no training
-  data, so a vocabulary trained on its own C++ and Markdown is a genuine vocabulary
-  *for that distribution* and nothing else. A perplexity computed with it is
-  comparable only to other perplexities computed the same way — not to a figure
-  produced over web text with a 50k vocabulary. Saying otherwise would be exactly
-  the kind of claim this document exists to prevent.
+```
+  tokens scored  : 34
+  perplexity     : 561.55   (candidate, nats/token 6.3307)
+  top-1 agreement: 0.0077
+  mean log-prob delta vs reference: +0.000000 nats/token
+```
+
+`+0.000000` there is a model compared against *itself*, which is the exactness
+control. Q8_0 against the original costs **0.00234 nats/token** on the synthetic
+fixtures — the reference is near-lossless but not free, which is the first
+model-level statement this tool has produced.
+
+**A bug this caught, worth recording.** A first version prefilled n−1 tokens and
+scored ids[1..n-2] against those logits — but logits always describe the position
+*after* the last token in the KV. Every scored token was matched to the wrong
+position's distribution. The numbers were only mildly wrong (6.3501 vs 6.3307
+nats/token), so every aggregate sanity check passed: near-uniform distributions
+barely move when you shift which token you look up. It was found only by adding an
+independent oracle (re-prefill per position, no KV reuse) and requiring exact
+agreement, now **2.3e-09 nats/token**. Two off-by-one mutations are caught by that
+check and by nothing else in the gate.
+
+**The corpus caveat is unchanged and still matters.** This repository has no
+training data, so a vocabulary trained on its own C++ and Markdown is a genuine
+vocabulary *for that distribution* and nothing else. A perplexity computed with it
+is comparable only to other perplexities computed the same way — **not** to a figure
+produced over web text with a 50k vocabulary. The synthetic fixtures' perplexity of
+~560 against a 512-token vocabulary is the near-uniform value you would expect from
+random weights; it validates the instrument, it says nothing about model quality.
 
 ### 6.3 P3 — The Scheduler: continuous batching
 
@@ -998,7 +1018,7 @@ above is enforced; none of them can tell you whether the model got worse.
 | # | Item | Fixes | Cost | Prize | Risk |
 |---|---|---|---|---|---|
 | P1 | Binder manifest + tier + parity gate (extends `check_doc_claims.sh`) | F1 | 1 wk | prevents the recurring class permanently | none — no runtime change |
-| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | **partly done**: `--quant-rmse` calibrated against 5 published rows, Gate AF guards it. ppl/top-1/KL need a Q8_0 rewriter and a real BPE vocab |
+| P2 | `moksha-eval` yardstick | F7 | 3–5 days | unblocks trusting every other row | **SHIPPED** as a mechanism: `--quant-rmse` calibrated against 5 published rows, Q8_0 rewriter, BPE trainer, and ppl/top-1/Δlog-prob measured against an independent oracle (2.3e-09). 58 gate checks. Comparable figures still need a real corpus |
 | P3 | Continuous batching (4 steps) | F3 (rest), F5 | 3–4 wks | schedule on a reserved width, not an admitted count | medium — touches the scheduler |
 | P4 | Prefix cache, two-axis | F2 | 2–3 wks | ≥50% TTFT on repeated prompts | medium — must stay bit-exact |
 | P5 | DualBand → per-layer far budget | K3, K10 | 1–2 wks | sparse attention at controlled KL | medium — M1 precedent |

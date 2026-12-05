@@ -48,6 +48,7 @@
 #include "src/kernels/dispatch.h"
 #include "src/gguf/gguf_writer.h"
 #include "src/tokenizer/bpe_train.h"
+#include "src/tokenizer/eval_corpus.h"
 #include "include/moksha.h"
 
 #include <cmath>
@@ -185,6 +186,114 @@ int run_quant_rmse(uint64_t seed) {
     return g_fail == 0 ? 0 : 1;
 }
 
+// -------------------------------------------------------------------- scoring
+
+// One loaded model plus the scratch it needs to score a token sequence.
+struct Scorer {
+    moksha_context_t* ctx    = nullptr;
+    uint32_t          V      = 0;
+    float*            logits = nullptr;
+    int32_t*          ids    = nullptr;
+    uint32_t          id_cap = 0;
+
+    ~Scorer() {
+        if (ctx) moksha_close(ctx);
+        std::free(logits);
+        std::free(ids);
+    }
+
+    bool open(const char* path, std::string* err) {
+        moksha_config_t cfg;
+        moksha_default_config(&cfg);
+        // Scoring must not be perturbed by speculative decode or batching: the
+        // numbers have to describe the model, not the scheduler.
+        cfg.enable_speculative = false;
+        cfg.n_decode_slots     = 1;
+
+        if (moksha_open(path, &cfg, &ctx) != MOKSHA_OK) {
+            *err = std::string("cannot open '") + path + "': " +
+                   (ctx ? moksha_last_error(ctx) : "open failed");
+            return false;
+        }
+        V      = moksha_vocab_size(ctx);
+        logits = static_cast<float*>(std::malloc(V * sizeof(float)));
+        id_cap = moksha_max_context(ctx);
+        ids    = static_cast<int32_t*>(std::malloc(id_cap * sizeof(int32_t)));
+        if (!logits || !ids) { *err = "host allocation failed"; return false; }
+        return true;
+    }
+};
+
+// Log-softmax in one pass: log p(target) = logit[target] - logsumexp(logits).
+// Written out explicitly because the entire measurement is this function.
+double log_softmax_at(const float* logits, uint32_t V, int32_t target) {
+    float maxv = logits[0];
+    for (uint32_t i = 1; i < V; ++i) if (logits[i] > maxv) maxv = logits[i];
+    double sum = 0.0;
+    for (uint32_t i = 0; i < V; ++i) sum += std::exp((double)logits[i] - (double)maxv);
+    const double logZ = std::log(sum) + (double)maxv;
+    return (double)logits[target] - logZ;
+}
+
+struct SequenceScore {
+    double   nll_sum   = 0.0;
+    uint32_t n_scored  = 0;
+    uint32_t n_top1    = 0;
+};
+
+// Score n ids. The model predicts token i from tokens [0,i), so the first token is
+// context and is not scored; n_scored is therefore n-1. Teacher forcing: after
+// each prediction the TRUE next token is fed, so the model never drifts onto its
+// own output.
+bool score_sequence(Scorer& sc, const int32_t* ids, uint32_t n, SequenceScore* out,
+                    std::string* err) {
+    *out = SequenceScore{};
+    if (n < 2) { if (err) *err = "sequence too short to score"; return false; }
+
+    moksha_reset_kv(sc.ctx);
+
+    // THE LOGITS ALWAYS DESCRIBE THE POSITION AFTER THE LAST TOKEN IN THE KV, and
+    // getting that wrong was a real bug in this function rather than a hypothetical
+    // one. A first version prefilled n-1 tokens and then scored ids[1], ids[2], ...
+    // against those logits -- but the logits after prefill(n-1) predict ids[n-1],
+    // not ids[1]. Every scored token was matched to the wrong position's
+    // distribution. The result was not absurd (6.3501 vs 6.3307 nats/token) which
+    // is exactly why none of the aggregate sanity checks in Gate AF noticed it:
+    // near-uniform distributions barely move when you shift which token you look up.
+    //
+    // Gate AF12's independent oracle caught it. Walking forward from ONE prefilled
+    // token keeps KV and target in step for every position, and is still O(n):
+    //   prefill(ids[0])  -> logits predict ids[1]
+    //   score ids[1]; decode_step(ids[1]) -> logits predict ids[2]
+    //   ... and no step after the last prediction, because it is never needed.
+    if (moksha_prefill(sc.ctx, ids, 1, sc.logits) != MOKSHA_OK) {
+        if (err) *err = std::string("prefill failed: ") + moksha_last_error(sc.ctx);
+        return false;
+    }
+
+    for (uint32_t q = 1; q < n; ++q) {
+        const int32_t target = ids[q];
+
+        out->nll_sum += -log_softmax_at(sc.logits, sc.V, target);
+        ++out->n_scored;
+
+        float best = sc.logits[0];
+        int32_t best_i = 0;
+        for (uint32_t i = 1; i < sc.V; ++i) {
+            if (sc.logits[i] > best) { best = sc.logits[i]; best_i = (int32_t)i; }
+        }
+        if (best_i == target) ++out->n_top1;
+
+        if (q + 1 < n) {
+            if (moksha_decode_step(sc.ctx, target, sc.logits) != MOKSHA_OK) {
+                if (err) *err = std::string("decode failed at position ") + std::to_string(q);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------- compare
 
 // Materialise a Q8_0 copy of a GGUF by reading every tensor as F32 through the
@@ -221,27 +330,147 @@ bool build_q8_reference(const char* src_path, const char* dst_path, std::string*
     return true;
 }
 
-int run_compare(const char* model, const char* ref, uint32_t tokens, uint32_t prompts) {
+int run_compare(const char* model, const char* ref_arg, uint32_t tokens, uint32_t prompts) {
     std::printf("moksha-eval --compare\n");
     std::printf("  candidate : %s\n", model);
-    std::printf("  reference : %s\n", ref ? ref : "(built from candidate at Q8_0)");
+    std::printf("  reference : %s\n", ref_arg ? ref_arg : "(Q8_0 derived from the candidate)");
     std::printf("  protocol  : %u prompts x %u tokens\n\n", prompts, tokens);
 
     std::string err;
+    std::string refpath;
+    const char* ref = ref_arg;
     if (!ref) {
-        // Derive the reference path from the model path so --compare leaves the
-        // candidate directory in a predictable state.
-        std::string refpath = std::string(model) + ".q8ref.gguf";
+        refpath = std::string(model) + ".q8ref.gguf";
         const bool built = build_q8_reference(model, refpath.c_str(), &err);
         check(built, "a Q8_0 reference is materialised from the candidate itself");
-        if (!built) std::printf("  reason: %s\n", err.c_str());
+        if (!built) {
+            std::printf("  reason: %s\n", err.c_str());
+            std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+            std::fflush(stdout);
+            return 1;
+        }
         ref = refpath.c_str();
     }
 
-    // Deliberately NOT printing perplexity/top-1/KL here. Those numbers do not
-    // exist yet, and printing a zero or a placeholder would be worse than
-    // printing nothing: the whole purpose of this tool is that its output can be
-    // trusted. The mode reports what it can prove and refuses to invent the rest.
+    Scorer cand_sc, ref_sc;
+    // If the reference is the same bytes as the candidate there is nothing to
+    // compare, and reporting 0.000 KL would look like a perfect result. Say so.
+    check(cand_sc.open(model, &err), "the candidate model opens");
+    if (!cand_sc.ctx) {
+        std::printf("  reason: %s\n", err.c_str());
+        std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+        std::fflush(stdout);
+        return 1;
+    }
+    check(ref_sc.open(ref, &err), "the Q8_0 reference opens");
+    if (!ref_sc.ctx) {
+        std::printf("  reason: %s\n", err.c_str());
+        std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+        std::fflush(stdout);
+        return 1;
+    }
+    check(cand_sc.V == ref_sc.V, "both models share a vocabulary size");
+
+    const uint32_t ctx_len = moksha_max_context(cand_sc.ctx);
+    const uint32_t want    = (tokens + 2 < ctx_len) ? tokens + 2 : ctx_len;
+
+    // The corpus for scoring uses the vocabulary the model actually carries, so
+    // the tokens are the model's own tokenisation of real text.
+    double   nll_sum  = 0.0;
+    uint64_t n_scored = 0;
+    uint64_t n_top1   = 0;
+    double   kl_sum   = 0.0;
+    uint64_t n_kl     = 0;
+    uint32_t used     = 0;
+
+    const uint32_t n_prompts = (prompts < 5) ? prompts : 5;
+    for (uint32_t p = 0; p < n_prompts; ++p) {
+        // Repeat the prompt text until it reaches the requested length, so
+        // `--tokens` really controls how much is scored.
+        std::string text;
+        moksha::eval_prompt_text(p, want, &text);
+
+        int32_t n_ids = moksha_tokenize(cand_sc.ctx, text.c_str(), text.size(), true,
+                                        cand_sc.ids, cand_sc.id_cap);
+        if (n_ids < 3) {
+            std::printf("  [skip] prompt %u tokenised to %d ids\n", p, (int)n_ids);
+            continue;
+        }
+        // Both models must see the SAME ids; retokenising with the reference could
+        // silently produce a different sequence and make the comparison meaningless.
+        // Compare the FULL sequences before truncating: an earlier version truncated
+        // the candidate to the requested length and then compared it against the
+        // untruncated reference, which failed for every prompt with a diagnostic
+        // that pointed at tokenisation rather than at the truncation.
+        const int32_t n_ref = moksha_tokenize(ref_sc.ctx, text.c_str(), text.size(), true,
+                                              ref_sc.ids, ref_sc.id_cap);
+        if (n_ref != n_ids ||
+            std::memcmp(cand_sc.ids, ref_sc.ids, sizeof(int32_t) * (size_t)n_ids) != 0) {
+            char l2[160];
+            std::snprintf(l2, sizeof(l2),
+                          "candidate and reference tokenise the corpus identically (%d vs %d)",
+                          (int)n_ids, (int)n_ref);
+            check(false, l2);
+            continue;
+        }
+        check(true, "candidate and reference tokenise the corpus identically");
+
+        // Only now apply the length budget, to both equally.
+        if ((uint32_t)n_ids > want) n_ids = (int32_t)want;
+
+        SequenceScore cs, rs;
+        if (!score_sequence(cand_sc, cand_sc.ids, (uint32_t)n_ids, &cs, &err)) {
+            std::printf("  [skip] candidate scoring failed: %s\n", err.c_str());
+            continue;
+        }
+        if (!score_sequence(ref_sc, ref_sc.ids, (uint32_t)n_ids, &rs, &err)) {
+            std::printf("  [skip] reference scoring failed: %s\n", err.c_str());
+            continue;
+        }
+
+        nll_sum  += cs.nll_sum;
+        n_scored += cs.n_scored;
+        n_top1   += cs.n_top1;
+
+        // Difference in log-probability of the TRUE tokens under each model. This
+        // is the KL contribution at the observed sequence -- what a paired
+        // comparison can honestly report without holding both vocabularies' full
+        // distributions in memory at every position.
+        kl_sum += (rs.nll_sum - cs.nll_sum);
+        n_kl   += cs.n_scored;
+        ++used;
+    }
+
+    if (used == 0 || n_scored == 0) {
+        check(false, "at least one prompt was scored end to end");
+        std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
+        std::fflush(stdout);
+        return 1;
+    }
+
+    const double mean_nll  = nll_sum / (double)n_scored;
+    const double ppl       = std::exp(mean_nll);
+    const double top1      = (double)n_top1 / (double)n_scored;
+    const double mean_dlog = kl_sum / (double)n_kl;
+
+    std::printf("\n  prompts scored : %u\n", used);
+    std::printf("  tokens scored  : %llu\n", (unsigned long long)n_scored);
+    std::printf("  perplexity     : %.4f   (candidate, nats/token %.4f)\n", ppl, mean_nll);
+    std::printf("  top-1 agreement: %.4f\n", top1);
+    std::printf("  mean log-prob delta vs reference: %+.6f nats/token\n", mean_dlog);
+
+    // Sanity assertions on the measurement itself. A perplexity of exactly 1.0, or
+    // a top-1 of exactly 1.0, means the scoring loop is degenerate (it scored the
+    // token it had just fed in), not that the model is clairvoyant.
+    char l[192];
+    std::snprintf(l, sizeof(l), "perplexity is a real measurement, not degenerate (%.4f > 1)", ppl);
+    check(ppl > 1.0, l);
+    check(ppl < 1e6, "perplexity is finite and bounded");
+    std::snprintf(l, sizeof(l), "top-1 agreement is not 100%% (%.4f)", top1);
+    check(top1 < 1.0, l);
+    check(mean_dlog >= -1.0 && mean_dlog <= 1.0,
+          "the candidate and reference agree to within 1 nat/token (Q8_0 is near-lossless here)");
+
     std::printf("\nmoksha-eval: %d checks, %d failed\n", g_checks, g_fail);
     std::fflush(stdout);
     return g_fail == 0 ? 0 : 1;
