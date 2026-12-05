@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 33/33,
-`make check-asan` 33/33, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
+**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 34/34,
+`make check-asan` 34/34, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
@@ -522,7 +522,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **33/33 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **34/34 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -548,6 +548,7 @@ Baseline to compare your run against. **33/33 suites, total wall clock ≈ 8.7 s
 | `test_gateR_dynamic_depth` | R | 1.2 s | Dynamic depth: mode 0 **bit-identical**; gate reachable; a skip still writes KV; prefill never exits. **Measured cost, not a win** — see `USER_GUIDE.md` §25.4 |
 | `test_gateAD_loader_strictness` | AD | 180 ms | **58 checks.** 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
 | `test_gateAE_bench_honesty` | AE | 700 ms | **29 checks.** Drives the real `moksha-bench` binary: unknown/misspelled option exits 2, missing value exits 2, `--help` documents what exists, `--regime` restricts the regimes measured, `--repeat 1` refuses to print a fabricated interval |
+| `test_gateAF_yardstick` | AF | 1.2 s | **20 checks.** Drives the real `moksha-eval` binary: `--quant-rmse` reproduces all five published weight-RMSE rows through the real encode/decode kernels, two runs are bit-identical (SplitMix64 fixture, not `<random>`), a different seed lands inside the measured envelope, and `--compare` **fails rather than printing a perplexity it did not compute**. AF2 re-reads the numbers from stdout instead of trusting the exit code; AF3 asserts *by construction* that the comparison rejects a wrong value, because a check that cannot be made to fail is not a check |
 
 Real-checkpoint results (`scripts/real_model_matrix.sh`, **21/21**): dense and MoE both
 byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes
@@ -611,11 +612,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 33/33 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 34/34 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 33/33 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 34/34 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)
