@@ -290,18 +290,22 @@ unreliable (~40-50% noise), so only correctness/parity is reported from this env
 compares output **byte-for-byte** between configurations, so "works" means
 identical text or an identical route digest -- not a zero exit code.
 
-> **The `21/21` total is withdrawn.** The script was found to report `PASS` on checkpoints it never
-> opened: a failed capture entered the comparison as if it had decoded, and two identical error
-> messages compared equal. Five passes were reproduced against a single file of random bytes. The
-> script is fixed, but the total has not been re-measured on the real checkpoints.
-> See `TEST_PLAN_AND_STATUS.md` §1.H2 for the reproduction and §5 for what is verified instead.
+Result, re-measured on four real checkpoints (`main` @ `d09d9ff`): **19 passed, 0 failed,
+0 skipped, 0 missing, 7 unverified**, exit 0. The earlier `21/21` was withdrawn because the harness
+reported `PASS` on checkpoints it never opened (five passes against a single file of random bytes);
+it is replaced by a run whose inputs are pinned by size and SHA-256 in
+`TEST_PLAN_AND_STATUS.md` §5.
+
+The seven `unverified` are checks that ran but could not be exercised — chiefly the dense sidecar,
+which never crossed the cold tail at any threshold on any of the three dense checkpoints
+(`TEST_PLAN_AND_STATUS.md` §1.H3). They are not passes.
 
 Dense (Q4_K_M, Q6_K, Q3_K_M TinyLlama):
 
 | Check | Result |
 | :--- | :--- |
-| `RESIDENT` == `PAGED_ASYNC` | byte-identical text |
-| raw-copy `.moksha.bp` sidecar attached | byte-identical text |
+| `RESIDENT` == `PAGED_ASYNC` | byte-identical text, all 3 |
+| raw-copy `.moksha.bp` sidecar attached | byte-identical text — but `Plane-0 reads 0` at thresholds 0.25/0.5/0.9, so the streaming path is **never exercised**. Reported `unverified`, not a pass (§1.H3) |
 
 MoE (`Tiny-Moe`, 12 layers x 2 experts):
 
@@ -309,10 +313,11 @@ MoE (`Tiny-Moe`, 12 layers x 2 experts):
 | :--- | :--- |
 | `RESIDENT` == `PAGED_ASYNC` | byte-identical text |
 | `--kv fp16/roto4/roto3/turbo4/turbo3` | route digest unchanged in all 5 |
-| `--ard off/cert/gate/ucb` | route digest unchanged in all 4 |
+| `--ard off/exact/cert/gate/ucb` | route digest unchanged in all 5 |
 | `--kv turbo3 --kv-top-m 16` | route digest unchanged |
-| `--expert-policy lease,victims,admission` | route digest unchanged; cold I/O **1080.2 -> 793.3 MiB**, misses **398 -> 295** |
-| `.moksha.bp` sidecar attached | byte-identical text; cold I/O 1080.2 -> 1060.7 MiB |
+| `--expert-policy lease,victims,admission` | route digest unchanged; cold I/O **1077.68 -> 793.34 MiB**, misses **401 -> 296** |
+| `.moksha.bp`, exact mode | byte-identical text, `Plane-0 reads 0` |
+| `.moksha.bp`, cold tail | exercised: 32/200/387 plane reads at thresh 0.25/0.5/0.9; output **differs**, which is the documented lossy behaviour (Gate Q) |
 
 That last row is the first confirmation of Gate J's adaptive-residency claim on
 **real** weights rather than a synthetic fixture: a ~27% cold-read reduction with

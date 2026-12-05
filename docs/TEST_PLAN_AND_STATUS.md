@@ -3,12 +3,13 @@
 **Last verified:** `main` @ `56d8c58`, CI 5/5, `make check` 35/35,
 `make check-asan` 35/35, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
-> **Real-model matrix, corrected.** The `21/21` figure that used to appear here is **withdrawn**.
-> `scripts/real_model_matrix.sh` was found to report `PASS` for checkpoints that do not exist, and
-> for files of random bytes — five passes were reproduced against a single garbage file. The script
-> is fixed (§1.H2) but the checkpoints that produced `21/21` cannot be re-run from the audit
-> environment, so the number is not re-asserted. Re-run the corrected script on the real checkpoints
-> before citing any matrix total.
+> **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
+> downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
+> 0 missing, 7 unverified`, exit 0. The `21/21` that previously stood here came from a harness that
+> passed on checkpoints it never opened (§1.H2); it is replaced by a run whose inputs are named.
+> The seven `unverified` are checks that **ran but could not be exercised** — principally the dense
+> sidecar, which never crossed the cold tail on any checkpoint at any threshold. Read §1.H3 before
+> treating the sidecar as covered.
 
 This is the operational document: **what is broken, what is unfinished, and exactly how to
 reproduce or verify every claim on your own machine.** It deliberately separates three things that
@@ -28,8 +29,10 @@ Nothing in this file is a performance claim. See §7 for why.
 ## 1. Open failures
 
 **Currently open: F6** (ARD docs), **F7** (the low-RAM ceiling, plus `--plan`'s FITS verdict
-being tautological), and **F8** (KV mode changes MoE routing). **H2** is a fixed harness defect
-kept in this section because its reproducer is worth keeping. **F5 is fixed and gated.** **F1 is closed as "does not
+being tautological), and **H3** (the dense sidecar's streaming path is never exercised).
+**F8 is withdrawn** — the KV-routing difference was a random-weight-fixture artefact and does not
+reproduce on real checkpoints; §1.F8 explains why. **H2** is a fixed harness defect kept here
+because its reproducer is worth keeping. **F5 is fixed and gated.** **F1 is closed as "does not
 reproduce"** with its root cause explicitly unknown — read §1.F1 before treating the engine as
 proven safe on that path. F2, F3, F4, F5 are fixed and gated.
 
@@ -478,48 +481,39 @@ helps at all in a non-default mode that the docs do not point at.
 
 ---
 
-### F8 — OPEN: `--kv` changes MoE routing, and text parity cannot see it
+### F8 — WITHDRAWN as a bug: the KV-routing difference does not reproduce on real checkpoints
 
 | | |
 | :--- | :--- |
-| **Severity** | Correctness-relevant, non-deterministic across modes; **not** yet scoped as a bug |
-| **Verified** | Partly. Measured on synthetic `moe-tiny` fixtures only (see caveat) |
-| **Feature** | `--kv <fp16\|roto4\|roto3\|turbo4\|turbo3>` |
+| **Status** | **Not a defect.** Re-measured on real checkpoints; the earlier finding was an artefact |
+| **Verified** | Yes — real `Tiny-Moe.Q4_K_M`, `sha256 c70f8bce32ee5fba…` |
 
-The route digest is supposed to be a property of the *model and the prompt*, not of how densely
-the KV cache is stored. Measured, `moe-tiny` fixture, 20 greedy tokens, one physical core:
+An earlier revision of this section reported that `--kv` changed the MoE route digest, and that
+`--kv fp16` did so while leaving the decoded text byte-identical. That was **measured on synthetic
+`moksha-genmodel` fixtures with random weights**, where expert logits sit close enough to the top-k
+boundary that any small perturbation reorders them.
 
-| `--kv` | decoded text vs default | route digest vs default |
+On the real checkpoint, all five KV modes leave the routing digest unchanged:
+
+| `--kv` | route digest vs default | text vs default |
 | :--- | :--- | :--- |
-| `fp16` | **identical** | **different** (`b9fe7e47…`) |
+| `fp16` | identical | identical |
 | `roto4` | identical | identical (this is the default) |
-| `roto3` | different | different (`b34ed975…`) |
+| `roto3` | identical | identical |
 | `turbo4` | identical | identical |
-| `turbo3` | different | different (`e948f9d0…`) |
-| `turbo3 --kv-top-m 16` | — | different |
+| `turbo3` | identical | identical |
+| `turbo3 --kv-top-m 16` | identical | identical |
 
-Repeat runs are stable: the default digest is byte-identical across runs, so this is
-mode-dependence, not sampling noise.
+The same holds for `--ard off|exact|cert|gate|ucb`, all identical to the default — which also
+retracts the "`gate` and `ucb` change the routing" claim in §1.F6 as far as *routing* is concerned.
+F6's finding stands for the **output**, where it was originally measured; what does not survive is
+the inference that a changed digest accompanies it.
 
-**(a) The important row is `fp16`.** Its *text* is byte-identical to the default while its routing
-differs. Any check that compares only decoded text — which is what this repository's own matrix
-script did — passes that cell. That is the same defect class as F2: the output looked right, the
-thing underneath was not. The digest is the only detector here.
-
-**(b) Whether this is a bug or a fixture artefact is NOT settled, and this document does not claim
-it is.** The measurements above are on `moksha-genmodel` fixtures with random weights, where expert
-logits sit close enough to the top-k boundary that a small KV perturbation reorders them. The
-original matrix was run on real SmolLM2/TinyLlama/Tiny-MoE checkpoints and reported "route digest
-unchanged across 5 KV modes", so on real weights the effect may be below the boundary. Settling it
-requires the real checkpoints; Hugging Face was unreachable from the audit environment
-(`curl` rc=35), so **that experiment has not been run.**
-
-**(c) What is established regardless.** The claim "KV compression is a cache detail and must not
-change routing" is **not** currently backed by a gate that could fail — the old script compared
-digests only after its capture had already discarded the failure status, and it compared text where
-a digest was needed. The corrected script compares the digest on every mode and names the mode that
-moved. Whether the assertion itself should hold on synthetic fixtures is a question for the owner;
-until it is answered, treat `--kv` as routing-affecting when reasoning about MoE determinism.
+**The lesson is about fixture choice, not about the harness.** Synthetic fixtures with random weights
+are excellent for shape, loader and determinism checks, and misleading for anything that depends on
+the top-k boundary — which is most of what a MoE does. A finding measured only on a random-weight
+fixture is a hypothesis, and this section said so at the time; that caveat turned out to be the whole
+story.
 
 ### H2 — FIXED: the real-model matrix passed on inputs that were not there
 
@@ -565,6 +559,52 @@ After the fix, the same input gives `0 passed, 1 failed, 1 skipped, 6 missing`.
 **(b) What was decisive, and is a keeper.** Switching the MoE sidecar check from text to digest
 found a real difference that text parity had hidden (F8). A comparison of the wrong quantity passes
 the wrong things for a long time without complaining.
+
+---
+
+### H3 — OPEN: the sidecar's streaming path is unexercised on dense checkpoints
+
+| | |
+| :--- | :--- |
+| **Severity** | Verification gap, not a defect. Nothing observed is wrong |
+| **Verified** | Yes — three dense checkpoints, thresholds 0.25 / 0.5 / 0.9 |
+
+The `.moksha.bp` sidecar has two modes that must be graded by different claims:
+
+* **exact** (no `--bp-tail-thresh`): every plane is read, and the output must be **byte-identical**.
+* **cold tail** (`--bp-tail-thresh t`): only Plane-0 is streamed — documented as **lossy**
+  (Gate Q: max |Δlogit| 1.474). Byte-identity must *not* be demanded here.
+
+The old matrix demanded byte-identity of the lossy mode and called the result a failure. Both claims
+are now checked separately, and identity is only accepted as evidence when `Plane-0 reads > 0`.
+
+**Measured on real checkpoints** (`Tiny-LLM.Q4_K_M`, `Tiny-LLM.Q6_K`,
+`Copy of tinyllama-15M-stories-Q3_K_M`):
+
+| Mode | Threshold | `Plane-0 reads` | Text |
+| :--- | :--- | ---: | :--- |
+| exact | — | **0** | identical (proves nothing) |
+| cold tail | 0.25 | **0** | identical (not exercised) |
+| cold tail | 0.5 | **0** | identical (not exercised) |
+| cold tail | 0.9 | **0** | identical (not exercised) |
+
+On all three dense checkpoints the streaming path **never triggers at any tested threshold**, so the
+`byte-identical` result the old matrix reported was measuring nothing at all. This is why the run
+reports `unverified` rather than `pass` for dense sidecars.
+
+On the routed-expert checkpoint the path *is* exercised, and behaves exactly as documented:
+
+| Threshold | `Plane-0 reads` | Text |
+| :--- | ---: | :--- |
+| exact | 0 | identical |
+| 0.25 | 32 | **differs** — lossy, expected |
+| 0.5 | 200 | **differs** — lossy, expected |
+| 0.9 | 387 | **differs** — lossy, expected |
+
+**What is still missing:** a dense checkpoint large enough that the cold tail actually crosses, so
+the exact-mode identity claim can be tested where it matters. Until then the dense sidecar is
+verified only as "attaches, changes nothing, and is never read" — which is a statement about the
+threshold, not about correctness.
 
 ---
 
@@ -648,22 +688,38 @@ Baseline to compare your run against. **35/35 suites, total wall clock ≈ 8.7 s
 | `test_gateAF_yardstick` | AF | 1.6 s | **94 checks.** Drives the real `moksha-eval` binary: `--quant-rmse` reproduces all five published weight-RMSE rows through the real encode/decode kernels, two runs are bit-identical (SplitMix64 fixture, not `<random>`), a different seed lands inside the measured envelope, and `--compare` **fails rather than printing a perplexity it did not compute**. AF2 re-reads the numbers from stdout instead of trusting the exit code; AF3 asserts *by construction* that the comparison rejects a wrong value, because a check that cannot be made to fail is not a check. **AF8/AF9** verify the Q8_0 rewriter as an identity (identical metadata, every tensor present, geometry intact, 1-D norms untouched, worst-tensor round-trip 0.374% < 1%) and that a failed rewrite leaves no partial file. **AF10** verifies the BPE trainer: 256 byte tokens, merge rank *r* = id 256+*r*, every merge the exact concatenation of its inputs, real structure learned, deterministic, corpus-dependent, and both refusals. **AF11** checks the measurement end to end: a model against itself must report a delta of exactly 0, perplexity must be plausible for a random-weight fixture (~vocab size), and Q8_0 must cost under 0.05 nats/token. **AF12** is an independent oracle -- re-prefill per position with no KV reuse and require agreement to 1e-4 nats/token. It caught a real off-by-one in the scoring loop that every aggregate check had passed. One more check asserts peak open engine contexts is 1: --compare scores the candidate, closes it, then scores the reference, and the gate measures the high-water mark rather than trusting the ordering. **AF13** covers `--corpus`: the retargeted file must carry byte-identical tensor payloads, all-normal token types, the trained table and merges, and no inherited special ids. Two mutations survived the first version of this gate -- perturbing every tensor payload, and re-emitting the source's own token_type array -- which is why those are now checked on the file rather than inferred. **AF14** requires a size-mismatched vocabulary to be refused. **AF15** covers dequantise-then-requantise: a float fixture is converted to Q4_K, then that *quantised* file is used as the source for a Q8_0 rewrite, which the old code refused outright. The final payload is compared against the original float values and required to sit **inside a band** (relative RMSE between 1e-4 and 0.25) rather than merely below a ceiling -- zero error would mean the values passed through untouched and the test compared a file with itself, which is what the first draft of it did. Observed: 0.0608 over 2 matrices, and the same call reports the transcoder's own worst relative RMS error (0.0004 on a 1.75 bpw source), which is the number that catches a misread block layout directly. **AF16** covers the corpus the yardstick scores: prompts must not share a long prefix, no 40-character window may recur, and `eval_corpus_predictability` must separate a near-constant id sequence (0.98) from a non-repeating one (<0.2) while scoring the real prose under 0.40. It exists because the corpus used to be five sentences repeated to fill the budget, which made top-1 accuracy 0.9528 on a real checkpoint -- the score was measuring copying, and nothing measured the corpus |
 | `test_gateAG_binder` | Executable | **14 checks.** The Binder manifest must name every `moksha_config_t` field, every post-open mutator, and explain every knob that is not reachable from both entry points. AG3 reads the struct out of `include/moksha.h` and fails on a field that ships without declaring itself; AG5 reads `tools/moksha-cli.cpp` and `tools/moksha-serve.cpp` and fails on a declared reachability the source does not have. AG7 is a DEBT BUDGET, not an aspiration: sixteen knobs are reachable from the CLI and not the server, that list is written into the check, and a seventeenth fails the build. It was a plain failure first; a permanently-red gate gets turned off within a week, and the finding recurred three times precisely because nothing ever said "no more" Mutation-tested: adding an undeclared field, claiming server reach for a CLI-only knob, and dropping a rationale are each caught by the intended check |
 
-**Real-checkpoint results — total withdrawn.** The matrix previously reported `21/21`, and part of
-that total came from a harness that passed on checkpoints it never opened (§1.H2). The corrected
-script must be re-run on the real checkpoints before any matrix total is quoted, and that run has
-not been done — Hugging Face was unreachable from the audit environment.
+**Real-checkpoint results — re-measured.** `main` @ `d09d9ff`, this environment
+(2 logical / 1 physical core, §7.1 applies to every timing below and none is a finding).
 
-What the old run reported, kept only as a record of what to re-check, **not** as a result: dense and
-MoE byte-identical between `RESIDENT` and `PAGED_ASYNC`; route digest unchanged across 5 KV modes
-and `--kv-top-m` (**contradicted on synthetic fixtures — see §1.F8**); **not** across all ARD modes,
-where `gate` and `ucb` change it (§1.F6); expert policy `1080.2 → 793.3 MiB` cold I/O with an
-identical digest.
+Checkpoints, downloaded from Google Drive and pinned by size and SHA-256 prefix:
 
-**What is verified on synthetic fixtures** (`moksha-genmodel`, this environment, 2 logical / 1
-physical core): dense and MoE `RESIDENT == PAGED_ASYNC` on byte-identical text with rc 0; dense
-sidecar attaches with `Plane-0 reads=0`, which demonstrates *nothing* about the sidecar (§1.H2a);
-`--kv roto4`/`turbo4` leave the digest unchanged and `fp16`/`roto3`/`turbo3` do not (§1.F8).
-No throughput number from this environment is a finding (§7.1).
+| Checkpoint | Bytes | SHA-256 (16) | Role |
+| :--- | ---: | :--- | :--- |
+| `Tiny-LLM.Q4_K_M.gguf` | 11 994 368 | `9db93f52244f962b` | dense, Q4_K_M |
+| `Tiny-LLM.Q6_K.gguf` | 14 480 384 | `a9a437111792c5ee` | dense, Q6_K (raw-copy sidecar path) |
+| `Copy of tinyllama-15M-stories-Q3_K_M.gguf` | 14 028 384 | `58e4a0c44851897f` | dense, Q3_K_M |
+| `Tiny-Moe.Q4_K_M.gguf` | 90 008 224 | `c70f8bce32ee5fba` | routed expert, `qwen3moe` |
+
+`MOKSHA_MATRIX_MOE=Tiny-Moe.Q4_K_M ./scripts/real_model_matrix.sh`
+→ **19 passed, 0 failed, 0 skipped, 0 missing, 7 unverified**, exit 0.
+
+Verified on real weights:
+
+| Claim | Result |
+| :--- | :--- |
+| `RESIDENT` == `PAGED_ASYNC`, all 4 checkpoints | byte-identical text, rc 0 |
+| route digest unchanged across 5 KV modes | **holds** (`--kv` was a false alarm, §1.F8) |
+| route digest unchanged across `--ard off\|exact\|cert\|gate\|ucb` | holds |
+| `--kv turbo3 --kv-top-m 16` leaves routing unchanged | holds |
+| expert policy reduces cold I/O, routing unchanged | **1077.68 → 793.34 MiB**, 401 → 296 misses, digest identical |
+| sidecar exact mode, MoE | attaches, output byte-identical, `Plane-0 reads 0` |
+| sidecar cold tail, MoE | exercised at 32 / 200 / 387 plane reads; output differs, as documented |
+
+Unverified, and not counted as passes (§1.H3): the dense sidecar streaming path, which never
+triggers on any of the three dense checkpoints at thresholds 0.25–0.9.
+
+No throughput number from this environment is a finding. The single physical core makes wall-clock
+comparisons between configurations meaningless, so only direction and byte-identity are reported.
 
 ---
 
