@@ -1,0 +1,9 @@
+moksha-eval --compare
+  candidate : model.gguf
+  reference : (Q8_0 derived from the candidate)
+  protocol  : 1 prompts x 8 tokens
+
+  [FAIL] a Q8_0 reference is materialised from the candidate itself
+  reason: tensor 'token_embd.weight': only F32/F16/BF16 sources can be transcoded to another type
+
+moksha-eval: 1 checks, 1 failed

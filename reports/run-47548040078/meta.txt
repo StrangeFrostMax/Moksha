@@ -1,0 +1,4 @@
+run: 47548040078
+sha: 9c42cd9e7bc79c8731f70bb7d27a8a0ddcba3c5a
+target: github.com/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+trigger: repository_dispatch
