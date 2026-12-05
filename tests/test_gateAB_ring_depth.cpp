@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // Portability: the fork/pipe isolation below is POSIX-only. Windows CI builds every gate, and
@@ -118,7 +119,8 @@ int main() {
     using namespace moksha::test;
 
     g_verbose = (std::getenv("GATE_AB_VERBOSE") != nullptr);
-    const char* path = "/tmp/gateAB_ring_depth.gguf";
+    const std::string path_s = temp_file_path("gateAB_ring_depth.gguf");
+    const char* path = path_s.c_str();
     if (!write_synthetic_model_gguf(path, dense_spec())) {
         std::printf("[FAIL] could not build the fixture\n");
         return 1;

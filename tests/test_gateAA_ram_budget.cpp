@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 
 // Gate AA needs two things the standard library does not offer portably: a way to read the
 // process's own peak RSS, and a way to run a case in a fresh process. The first version of this
@@ -121,7 +122,11 @@ int main() {
     s.n_experts_used = 4;
     s.n_vocab        = 320;
 
-    const char* path = "/tmp/gateAA_ram_budget.gguf";
+    // temp_file_path, not a literal "/tmp/..." -- Windows has no /tmp, which is exactly how the
+    // first version of this gate failed the MSVC leg at runtime ("could not build the fixture")
+    // immediately after being fixed to compile there.
+    const std::string path_s = temp_file_path("gateAA_ram_budget.gguf");
+    const char* path = path_s.c_str();
     if (!write_synthetic_model_gguf(path, s)) {
         std::printf("[FAIL] could not build the fixture\n");
         return 1;

@@ -170,6 +170,18 @@ bool PhysicalStore::init(const GgufReader& gguf, const ModelHParams& hp, const E
 }
 
 void PhysicalStore::shutdown() noexcept {
+    // Release the prediction table and forget the dimensions it was sized for. Both halves
+    // matter: freeing alone would leave n_layers_/n_experts_ pointing at a model that no longer
+    // owns this table, so a reopen against a SMALLER model would index past the end of a
+    // reallocated buffer. Nulling pred_tick_ makes the next enable_forward_victim() allocate at
+    // the new size.
+    if (pred_tick_) {
+        std::free(pred_tick_);
+        pred_tick_ = nullptr;
+    }
+    pred_horizon_ = 0;
+    n_layers_     = 0;
+    n_experts_    = 0;
     if (io_q_) {
         while (pal::io_queue_in_flight(io_q_) > 0) {
             drain_completed_io(true);
@@ -327,9 +339,15 @@ void PhysicalStore::drain_completed_io(bool wait_at_least_one) noexcept {
 void PhysicalStore::enable_forward_victim(uint32_t horizon_ticks) noexcept {
     if (n_layers_ == 0 || n_experts_ == 0) return;
     if (pred_tick_ == nullptr) {
-        // One flat table, allocated once and never freed: PhysicalStore lives for the
-        // context's lifetime, and this is 4 bytes per (layer, expert) -- 3 KiB for a
-        // 24x32 model, which is nothing against an expert slot.
+        // One flat table, 4 bytes per (layer, expert) -- 3 KiB for a 24x32 model, nothing next
+        // to an expert slot.
+        //
+        // The comment here used to say "allocated once and never freed: PhysicalStore lives for
+        // the context's lifetime". The first half was true and the second was not: shutdown()
+        // did not release it, and a context that was opened, closed and opened again leaked one
+        // table par time. LeakSanitizer in the ASan leg of CI caught it (512 bytes, gate T) --
+        // a gate the Makefile had been silently skipping until this branch, which is why it had
+        // never been seen. shutdown() now frees it.
         pred_tick_ = static_cast<uint32_t*>(std::calloc(
             static_cast<size_t>(n_layers_) * n_experts_, sizeof(uint32_t)));
         if (pred_tick_ == nullptr) return;
