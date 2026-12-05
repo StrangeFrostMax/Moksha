@@ -522,6 +522,18 @@ uint64_t         moksha_trim_memory(moksha_context_t* ctx, uint64_t target_free_
 void             moksha_get_stats(const moksha_context_t* ctx, moksha_stats_t* out_stats);
 const char*      moksha_status_string(moksha_status_t st);
 const char*      moksha_last_error(const moksha_context_t* ctx);
+// Non-fatal load diagnostics for a context that opened successfully.
+//
+// Returns a newline-separated list of declared-but-absent tensors that the engine
+// tolerated, or "" when the file is fully specified. These are NOT errors: each one
+// names a documented fallback the forward pass will take instead of the computation
+// the architecture file describes. They exist because that state used to be
+// observably identical to a completely healthy load -- same exit code, same output
+// shape, no output on any stream -- so a user could not tell a checkpoint missing
+// its GDN decay projections from one that legitimately omits them.
+//
+// The returned pointer is owned by the context and valid until moksha_close().
+const char*      moksha_open_warnings(const moksha_context_t* ctx);
 const char*      moksha_version_string(void);
 
 #ifdef __cplusplus

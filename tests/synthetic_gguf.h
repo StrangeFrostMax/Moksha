@@ -153,6 +153,61 @@ public:
         tensors_.push_back(std::move(t));
     }
 
+    // ---- deliberate corruption, for the bad-input gate ------------------------
+    // A validator can only be trusted if it has been shown to reject something. All
+    // 31 pre-existing gates fed the engine a file produced by the code above, which
+    // is exactly why nothing ever tested the refusal paths: there was no way to
+    // produce a file the engine should refuse. These three methods are that way.
+    //
+    // They mutate the BUILDER, not the written bytes, so a corrupted fixture is as
+    // well-formed a GGUF as the healthy one -- every offset, every length and the
+    // alignment padding remain consistent. A file that is broken at the container
+    // level proves nothing about a loader's semantic checks, because the container
+    // reader rejects it first.
+
+    // Remove a tensor entirely. The remaining tensors keep their offsets, so the
+    // file is sparse but legal: this is what "a checkpoint missing one tensor"
+    // actually looks like, not a truncated download.
+    bool drop_tensor(const char* name) {
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            if (tensors_[i].name == name) {
+                tensors_.erase(tensors_.begin() + static_cast<long>(i));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Rename a tensor, keeping its bytes. Same length as the original is NOT
+    // required -- the name field is written from the string, and the reader indexes
+    // by content. Used to model a checkpoint that spells a tensor differently, which
+    // is indistinguishable to the loader from one that omits it.
+    bool rename_tensor(const char* from, const char* to) {
+        for (auto& t : tensors_) {
+            if (t.name == from) {
+                t.name = to;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Declare a different row count than the payload holds. The header advertises
+    // `rows` and the reader derives byte_size from it, so a shrunk declaration leaves
+    // trailing bytes unread -- a legal file whose geometry contradicts its
+    // architecture block. This is the shape-confusion case: nothing is missing, every
+    // tensor is present, and the extents disagree.
+    bool set_tensor_rows(const char* name, uint64_t rows) {
+        for (auto& t : tensors_) {
+            if (t.name == name) {
+                if (t.n_dims < 2) return false;
+                t.ne[1] = rows;
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool write_to_file(const char* path, uint64_t alignment = 4096) const {
         std::vector<uint8_t> hdr;
         hdr.reserve(65536);
@@ -268,7 +323,18 @@ private:
 };
 
 // Populate a realistic synthetic BPE vocabulary (256 byte tokens + common merges)
-inline void add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
+// Writes a byte-level BPE vocabulary. Returns the number of token ids ACTUALLY
+// emitted, which is what the model's embedding table must have rows for.
+//
+// It is not always the requested count, and that was a real defect rather than a
+// theoretical one. The table must cover every byte the tokenizer can produce, so it
+// carries 3 specials + all 256 bytes and only THEN pads to the requested size:
+// requesting 256 yields 259 ids. Callers asked for 256, then sized a 256-row
+// embedding for a 259-id vocabulary, and until a shape check existed nothing
+// compared the two -- a production token id of 256..258 indexed past the end of
+// the table. The number is returned rather than silently clamped because clamping
+// would hide the same class of mistake the next time.
+inline uint32_t add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
     // Build GPT-2 byte->unicode table identically so every byte 0..255 is representable!
     uint16_t byte_to_cp[256];
     bool direct[256] = {};
@@ -353,6 +419,7 @@ inline void add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
     b.add_kv_str_array("tokenizer.ggml.merges", merges);
     b.add_kv_u32("tokenizer.ggml.bos_token_id", 1);
     b.add_kv_u32("tokenizer.ggml.eos_token_id", 2);
+    return static_cast<uint32_t>(tokens.size());
 }
 
 inline void fill_deterministic_weights(std::vector<float>& buf, size_t n, uint64_t seed,
@@ -420,6 +487,18 @@ struct SynthModelSpec {
 
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
+
+    // Test-only corruption, applied to the builder immediately before the file is
+    // written. Empty for every pre-existing gate, so their fixtures are unchanged --
+    // this is additive and cannot perturb a passing test.
+    struct Fault {
+        enum class Kind : uint8_t { DROP, RENAME, SHRINK_ROWS };
+        Kind        kind     = Kind::DROP;
+        const char* name     = nullptr;
+        const char* new_name = nullptr;   // RENAME only
+        uint64_t    rows     = 0;         // SHRINK_ROWS only
+    };
+    std::vector<Fault> faults;
     GgmlType    weight_type        = GgmlType::Q4_K;
     GgmlType    expert_type        = GgmlType::Q4_0;
     uint64_t    file_alignment     = 4096;
@@ -428,7 +507,9 @@ struct SynthModelSpec {
 inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s) {
     GgufBuilder b;
     b.add_kv_str("general.architecture", s.arch);
-    add_standard_bpe_vocab(b, s.n_vocab);
+    // The vocabulary is authoritative for the embedding extent: see the comment on
+    // add_standard_bpe_vocab. Everything downstream uses this number, not s.n_vocab.
+    const uint32_t n_vocab = add_standard_bpe_vocab(b, s.n_vocab);
 
     char key[128];
     auto k = [&](const char* suffix) -> const char* {
@@ -482,11 +563,11 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     std::vector<float> hd_ones(hd, 1.0f);
     std::vector<float> vd_ones(vd, 1.0f);
 
-    fill_deterministic_weights(w, static_cast<size_t>(s.n_vocab) * s.d_model, 0x1001ULL, 0.12f);
-    b.add_tensor_2d("token_embd.weight", s.d_model, s.n_vocab, GgmlType::Q8_0, w.data());
+    fill_deterministic_weights(w, static_cast<size_t>(n_vocab) * s.d_model, 0x1001ULL, 0.12f);
+    b.add_tensor_2d("token_embd.weight", s.d_model, n_vocab, GgmlType::Q8_0, w.data());
     b.add_tensor_1d_f32("output_norm.weight", s.d_model, ones.data());
-    fill_deterministic_weights(w, static_cast<size_t>(s.n_vocab) * s.d_model, 0x1002ULL, 0.10f);
-    b.add_tensor_2d("output.weight", s.d_model, s.n_vocab, s.weight_type, w.data());
+    fill_deterministic_weights(w, static_cast<size_t>(n_vocab) * s.d_model, 0x1002ULL, 0.10f);
+    b.add_tensor_2d("output.weight", s.d_model, n_vocab, s.weight_type, w.data());
 
     if (s.include_mtp) {
         fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.d_model, 0x1003ULL, 0.09f);
@@ -681,6 +762,19 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.n_ff, 0x9100ULL + l, 0.08f);
             b.add_tensor_2d(tname, s.n_ff, s.d_model, s.weight_type, w.data());
         }
+    }
+
+    using FaultKind = SynthModelSpec::Fault::Kind;
+    for (const auto& f : s.faults) {
+        bool ok = false;
+        switch (f.kind) {
+            case FaultKind::DROP:        ok = b.drop_tensor(f.name); break;
+            case FaultKind::RENAME:      ok = b.rename_tensor(f.name, f.new_name); break;
+            case FaultKind::SHRINK_ROWS: ok = b.set_tensor_rows(f.name, f.rows); break;
+        }
+        // A fault naming a tensor the fixture does not contain would make the gate
+        // test nothing while reporting a pass. Refuse to write instead.
+        if (!ok) return false;
     }
 
     return b.write_to_file(path, s.file_alignment ? s.file_alignment : 4096);

@@ -206,6 +206,7 @@ public:
         if (trace_on_ && trace_n_ < trace_tokens_) ++trace_n_;
     }
     const char*         last_error() const noexcept { return last_err_; }
+    const char*         open_warnings() const noexcept { return open_warn_; }
 
 private:
     void        lookup_token_embd(const TensorBinding& emb, bool had_inv, int32_t token,
@@ -595,6 +596,12 @@ private:
     uint32_t          gen_steps_    = 0;
     uint64_t          seq_id_       = 1;
     char              last_err_[256]{};
+    // Declarations that were TOLERATED rather than required (see
+    // src/vm/binding_spec.h). Non-empty means the file opened and will run, but part
+    // of its declared architecture is absent and the forward pass is using a
+    // documented fallback instead. Populated during open(); read via
+    // moksha_open_warnings(). Empty on a fully-specified file.
+    char              open_warn_[1024]{};
 };
 
 // ----------------------------------------------------------------------------

@@ -14,6 +14,18 @@ bool str_ends_with(const char* s, const char* suffix) noexcept {
     return (ls >= lf) && (std::memcmp(s + (ls - lf), suffix, lf) == 0);
 }
 
+// Append one tolerated-declaration line to a bounded, caller-owned buffer.
+// Bounded because the buffer lives in MokshaEngine and open() must not allocate;
+// silently truncated rather than overflowing. Each line names the LAYER, because a
+// 40-layer model can tolerate this on some layers and not others and "the model
+// has no decay projections" would be the wrong summary of that.
+void warn_layer(char* buf, size_t cap, uint32_t layer, const char* what) noexcept {
+    if (!buf || cap == 0) return;
+    const size_t used = std::strlen(buf);
+    if (used + 1 >= cap) return;
+    std::snprintf(buf + used, cap - used, "layer %u: %s\n", layer, what);
+}
+
 bool bind_streamed_tensor_meta(const GgufReader& gguf, const ModelHParams& hp,
                                const char* name, TensorBinding* out) noexcept {
     const GgufTensorInfo* ti = gguf.find_tensor(name);
@@ -81,7 +93,8 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
                           const GgufReader& gguf, const ModelHParams& hp,
                           const KernelTable& kernels, moksha_ard_mode_t ard_mode,
                           StaticArena& arena, LayerBindings* out_lb,
-                          char* err_buf, size_t err_cap) noexcept {
+                          char* err_buf, size_t err_cap,
+                          char* warn_buf, size_t warn_cap) noexcept {
     LayerBindings& lb = *out_lb;
     lb                = LayerBindings{};
     lb.layer_idx      = l;
@@ -183,15 +196,34 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
         }
 
         if (lb.is_gdn) {
+            // GDN variants, declared TOLERATED in binding_spec.cpp and reported as
+            // warnings at open. The binder's original comment calls these "fallbacks"
+            // and they are: a GDN layer without alpha/beta runs the documented
+            // constant-decay recurrence, and a layer without a z-gate runs ungated.
+            // That is a DIFFERENT computation, not a missing one, so it is not a
+            // refusal -- but it was silent, and a user could not tell a Qwen3-Next
+            // export missing its decay projections from one that omits them by design.
+            // Warnings are collected in kv_include and surfaced by
+            // moksha_open_warnings().
             std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
             if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
                 std::snprintf(name, sizeof(name), "blk.%u.ssm_z.weight", l);
-                (void)bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
+                    warn_layer(warn_buf, warn_cap, l,
+                               "no attn_gate.weight or ssm_z.weight; the output gate "
+                               "is omitted (ungated DeltaNet)");
+                }
             }
             std::snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", l);
-            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_alpha);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_alpha)) {
+                warn_layer(warn_buf, warn_cap, l,
+                           "no ssm_alpha.weight; decay falls back to the constant default");
+            }
             std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
-            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_beta);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_beta)) {
+                warn_layer(warn_buf, warn_cap, l,
+                           "no ssm_beta.weight; write rate falls back to the constant default");
+            }
 
             std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
             lb.ssm_conv1d_w_f32 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
@@ -288,19 +320,55 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             lb.router_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_experts, arena);
         }
 
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
-        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
-        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_up);
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
-        (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_down);
+        // The shared expert is the term the forward pass adds to EVERY token on this
+        // layer (engine.cpp:2290). It used to be bound with the result discarded, so a
+        // file that declares <arch>.expert_shared_count = 1 and does not carry these
+        // tensors opened, prefilled and decoded with the term silently omitted --
+        // execute_shared_expert() starts with `if (!lb.w_up.ptr) return;`. Declared in
+        // binding_spec.cpp as REQUIRED and enforced here; a missing one is a refusal.
+        //
+        // The gate is genuinely optional (RELU2 checkpoints have no gate matrix and
+        // the forward pass branches on w_gate.ptr); up/down are not.
+        if (hp.n_shared_experts > 0) {
+            if (hp.act_kind != ActKind::RELU2) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate)) {
+                    if (err_buf && err_cap) {
+                        std::snprintf(err_buf, err_cap,
+                                      "Missing %s (declared shared expert on layer %u)", name, l);
+                    }
+                    return false;
+                }
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
+                if (err_buf && err_cap) {
+                    std::snprintf(err_buf, err_cap,
+                                  "Missing %s (declared shared expert on layer %u)", name, l);
+                }
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_down)) {
+                if (err_buf && err_cap) {
+                    std::snprintf(err_buf, err_cap,
+                                  "Missing %s (declared shared expert on layer %u)", name, l);
+                }
+                return false;
+            }
+        }
         std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp_shexp.weight", l);
         (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_shexp_gate_inp);
     } else {
         lb.is_moe = false;
         if (stream_dense_ffn) {
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-            (void)bind_streamed_tensor_meta(gguf, hp, name, &lb.w_gate);
+            if (hp.act_kind != ActKind::RELU2) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                if (!bind_streamed_tensor_meta(gguf, hp, name, &lb.w_gate)) {
+                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                    return false;
+                }
+            }
             std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
             if (!bind_streamed_tensor_meta(gguf, hp, name, &lb.w_up)) {
                 if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
@@ -350,8 +418,25 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
                 }
             }
         } else {
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-            (void)bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate);
+            // The dense gate was the sibling nobody checked: `up` and `down` on the
+            // next two lines returned false, this one was cast to void. Its absence
+            // is not a missing matrix but a different network -- execute_dense_ffn()
+            // branches on `lb.w_gate.ptr` to choose the activation (engine.cpp:1778),
+            // so a gated FFN silently became an ungated one. Measured in
+            // docs/N1_N3_REPRODUCTION.md R2: same prompt, different continuation, both
+            // exit 0, no warning.
+            //
+            // RELU2 checkpoints are gate-less by architecture; there the requirement is
+            // correctly absent rather than waived.
+            if (hp.act_kind != ActKind::RELU2) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate)) {
+                    if (err_buf && err_cap) {
+                        std::snprintf(err_buf, err_cap, "Missing %s (dense FFN gate on layer %u)", name, l);
+                    }
+                    return false;
+                }
+            }
             std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
             if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
                 if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
@@ -388,7 +473,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             StaticArena& arena, ModelBindings* out_bindings,
                             char* err_buf, size_t err_cap,
                             const bool* stream_dense_ffn,
-                            const LoopConfig* loop_cfg) noexcept {
+                            const LoopConfig* loop_cfg,
+                            char* warn_buf, size_t warn_cap) noexcept {
     if (!out_bindings) return false;
     *out_bindings = ModelBindings{};
 
@@ -561,7 +647,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         if (pass == 0) {
             const bool stream_l = (stream_dense_ffn != nullptr) && stream_dense_ffn[l];
             if (!compile_single_layer(l, /*force_full_attn=*/false, stream_l, gguf, hp, kernels,
-                                      ard_mode, arena, &lb, err_buf, err_cap)) {
+                                      ard_mode, arena, &lb, err_buf, err_cap,
+                                      warn_buf, warn_cap)) {
                 return false;
             }
         }
@@ -640,7 +727,8 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
 
         if (has_eh && nx.enorm_f32 && nx.hnorm_f32 &&
             compile_single_layer(il, /*force_full_attn=*/true, /*stream_dense_ffn=*/false,
-                                 gguf, hp, kernels, MOKSHA_ARD_OFF, arena, &nx.block, nullptr, 0)) {
+                                 gguf, hp, kernels, MOKSHA_ARD_OFF, arena, &nx.block, nullptr, 0,
+                                 warn_buf, warn_cap)) {
             std::snprintf(name, sizeof(name), "blk.%u.nextn.embed_tokens.weight", il);
             if (!bind_resident_tensor(gguf, hp, name, arena, &nx.embed_tokens)) {
                 nx.embed_tokens       = out_bindings->tok_embd;

@@ -58,6 +58,7 @@ set(MOKSHA_SRCS
     src/ard/ard_directory.cpp
     src/vm/drafter_capture.cpp
     src/vm/bytecode.cpp
+    src/vm/binding_spec.cpp
     src/vm/engine.cpp
 )
 
@@ -190,6 +191,8 @@ foreach(t
     test_gateAA_ram_budget
     test_gateAB_ring_depth
     test_gateAC_batch_width_fit
+    test_gateAD_loader_strictness
+    test_gateAE_bench_honesty
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
