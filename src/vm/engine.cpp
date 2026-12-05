@@ -757,6 +757,19 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             physical_store_.enable_forward_victim(/*horizon_ticks=*/2u);
         }
 
+        // LOOM re-injection buffer. Allocated HERE, in the arena, because the first
+        // caller of note_loop_input_embedding is execute_program -- i.e. the first
+        // decode step. It used to malloc there on first use, which put a heap
+        // allocation on the hot path after moksha_open() and made the engine's
+        // "zero post-init heap allocation" guarantee false for --loop-reinject.
+        // docs/SERVER.md has always said callers allocate their own buffers before
+        // the first token; the engine owes itself the same rule.
+        if (loop_reinject_) {
+            loop_emb_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
+            loop_emb_cap_ = loop_emb_ ? hp_.d_model : 0;
+            if (!loop_emb_) return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+
         // ---- (E) build per-layer expert signatures ----
         //
         // Substitution compares experts by what they compute, so it needs one vector per
@@ -995,7 +1008,8 @@ void MokshaEngine::close() noexcept {
     expert_idx_.close_sidecar();
     shutdown_vulkan_uma(&vk_ctx_);
     gguf_.close();
-    std::free(loop_emb_);
+    // Arena-backed since the move into open(); the StaticArena owns the memory,
+    // so this only drops the pointer. It must NOT be std::free()d.
     loop_emb_     = nullptr;
     loop_emb_cap_ = 0;
     arena_.release();
@@ -3022,12 +3036,11 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
 
 void MokshaEngine::note_loop_input_embedding(const float* emb) noexcept {
     if (!emb) return;
-    if (loop_emb_ == nullptr || loop_emb_cap_ < hp_.d_model) {
-        // Allocated once and kept: the residual width never changes for a context.
-        loop_emb_ = static_cast<float*>(std::malloc(sizeof(float) * hp_.d_model));
-        if (loop_emb_ == nullptr) { loop_emb_cap_ = 0; return; }
-        loop_emb_cap_ = hp_.d_model;
-    }
+    // No allocation here: open() reserves this buffer in the arena when
+    // loop_reinject_ is set, so the hot path only ever copies into it. If the
+    // buffer is somehow absent (re-injection off), doing nothing is correct --
+    // it is only read under the same `loop_reinject_` condition.
+    if (loop_emb_ == nullptr || loop_emb_cap_ < hp_.d_model) return;
     std::memcpy(loop_emb_, emb, sizeof(float) * hp_.d_model);
 }
 

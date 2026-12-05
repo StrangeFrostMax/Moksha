@@ -30,6 +30,7 @@ print(client.chat.completions.create(
 | **Dependencies** | **Zero.** No TLS library, no JSON library, no HTTP library, no Python runtime. |
 | **CORS** | `Access-Control-Allow-Origin: *` plus a `204` preflight, so browser clients work |
 | **Isolation** | Each request resets the KV cache; concurrent clients are serialized, never corrupted |
+| **Allocation** | **Not** zero-allocation. The server calls `malloc` on the per-request path -- the logits buffer it hands to `moksha_prefill`, the HTTP read/realloc growth, the JSON arena, and the chat-template scratch buffer (**24 call sites** across `openai_server.cpp`, `json.cpp`, `http.cpp`, `chat_template.cpp`). The *engine* still performs zero post-open heap allocation; the server is a heap-using caller of it, exactly as `docs/USER_GUIDE.md` §18 describes |
 
 Verified by **`Gate I`** (`tests/test_gateI_openai_server.cpp`): JSON parser round-trips, chat
 templates for five families, real-socket request parsing, every route, SSE chunk framing,

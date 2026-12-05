@@ -1,6 +1,6 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `cac31db` (PR #39 merged), CI 5/5, `make check` 35/35,
+**Last verified:** `main` @ `b69a178`, CI 5/5, `make check` 35/35,
 `make check-asan` 35/35, real-model matrix 21/21, F1 re-executed on real checkpoints in CI
 (12/12 clean, see §1.F1).
 

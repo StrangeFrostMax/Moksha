@@ -1,6 +1,6 @@
 # Moksha (`v1.6.0`)
 
-**Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, **zero post-init heap allocations**, and **strictly zero `AVX-512` / `AMX` instructions**.
+**Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, and **strictly zero `AVX-512` / `AMX` instructions**. The **engine** performs **zero heap allocations after `moksha_open()`**; the HTTP server is a heap-using *caller* of that engine and allocates per request (disclosed in [`docs/SERVER.md` §1](docs/SERVER.md#1-what-is-guaranteed)).
 
 ### 📖 New here? Read the **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
 
@@ -149,7 +149,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 | **Gate M** | `test_gateM_batched_moe` | Batched MoE decode: logits bit-identical to the single-sequence path for every slot (`0.000e+00`), slot independence, width > top-k (slot-indexed workspace), dense path unaffected | **PASS** |
 | **Gate N** | `test_gateN_expert_substitution` | Resident expert substitution: exactness on byte-identical twins (`0.000e+00`), both gates proven live by counter delta, prefill path gated, no lease leak, negative result on non-redundant experts | **PASS** |
 
-- **CI Targets Verified (`5/5`):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)`, and `Android NDK (arm64-v8a Bionic)`.
+- **CI Targets (`5/5` build; `4/5` execute the suites):** `Linux x86-64 (AVX2 + ASan/UBSan + Zero-AVX512/AMX)`, `Linux x86-64 (CMake + Ninja + VEX256 AVX-VNNI)`, `Linux ARM64 (NEON + SDOT + I8MM)`, `Windows x64 (MSVC C++20 + Overlapped IOCP)` — all four **run** the 35 suites. `Android NDK (arm64-v8a Bionic)` is a **cross-compile only**: it builds and asserts the binary is `ARM aarch64`, and executes nothing.
 
 ---
 

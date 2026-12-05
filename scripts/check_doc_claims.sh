@@ -243,6 +243,41 @@ else
     [[ $fail -eq $prev ]] && ok "'make check' executes every gate it builds (${#RUN_GATES[@]} gates)"
 fi
 
+# --- 6. "<X> heap allocation" claims vs the code -------------------------------
+#
+# This check exists because the README asserted, for many versions, that Moksha has
+# "zero post-init heap allocations" -- and src/ contains 25 raw allocations, 24 of
+# them in the HTTP server. The sentence was true of the engine and false of the
+# product, and nothing compared it to the code. That is the exact failure this
+# script's header describes, and it was the one claim the script did not cover.
+#
+# The fixed wording scopes the guarantee: the ENGINE allocates nothing after
+# moksha_open(); src/server/ is a heap-using caller and says so in SERVER.md.
+#
+# So the check is now: if any document claims zero/unbanned heap allocation, then
+# every allocation outside src/server/ must be genuinely absent, AND the server
+# must be disclosed. Either half alone is not enough.
+ZERO_ALLOC_CLAIM=$(grep -lE 'zero (post-init )?heap allocation|malloc. .{0,12}banned' \
+    README.md docs/*.md 2>/dev/null | tr '\n' ' ')
+if [[ -n "$ZERO_ALLOC_CLAIM" ]]; then
+    # Count raw allocations in engine code only. src/server/ is deliberately excluded
+    # and must be named somewhere, or the exclusion would itself be a silent pass.
+    ENGINE_ALLOCS=$(grep -rhoE '\b(malloc|calloc|realloc)[[:space:]]*\(' src/ \
+        --include=*.cpp --include=*.h 2>/dev/null \
+        | wc -l)
+    SERVER_ALLOCS=$(grep -rhoE '\b(malloc|calloc|realloc)[[:space:]]*\(' src/server/ \
+        --include=*.cpp --include=*.h 2>/dev/null \
+        | wc -l)
+    ENGINE_ONLY=$(( ENGINE_ALLOCS - SERVER_ALLOCS ))
+    if [[ "$ENGINE_ONLY" -gt 0 ]]; then
+        err "a document claims zero heap allocation but engine code has ${ENGINE_ONLY} raw allocation(s) outside src/server/ -- scope the claim or remove the allocations"
+    elif ! grep -qiE 'server.*(heap|malloc|allocat)' docs/SERVER.md 2>/dev/null; then
+        err "a document claims zero heap allocation; src/server/ is exempt (${SERVER_ALLOCS} sites) but SERVER.md does not disclose it. Undisclosed exemptions are how the claim went wrong the first time"
+    else
+        ok "heap-allocation claim matches the code: 0 in engine, ${SERVER_ALLOCS} in src/server/ and disclosed"
+    fi
+fi
+
 if (( fail )); then
     echo "doc claims: CONTRADICTED" >&2
     exit 1

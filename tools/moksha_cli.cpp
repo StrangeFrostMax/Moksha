@@ -39,6 +39,14 @@ void print_usage(const char* prog) {
         "  --routing-beta <f>    PSR LogicalCache L cache-bias bonus (default: 0.0 = exact)\n"
         "  --ard <mode>          ARD v0.2: off | exact | cert | gate | ucb (default: exact)\n"
         "  --ard-eps <float>     ARD omission tolerance (default: 0.015)\n"
+        // Parsed since the transition predictor landed, but never listed here -- so
+        // the flag existed and no user could find it. The binder manifest recorded it
+        // as cli-reachable because the identifier appears in this file; reachability
+        // by grep is not the same as reachability by a person, and the audit caught
+        // the difference. LAB tier: the hit rate is unmeasurable without a checkpoint
+        // that was trained with the predictor, which is why it is off by default.
+        "  --transition-pred <N> MoE transition predictor lookahead in sequences (default: 0 = off)\n"
+        "  --transition-topk <N> Per-node top-k for the transition predictor's expert set\n"
         "  --kv-top-m <N>        Sub-linear KVFetch POPCNT top-M sparse recall, 0 = dense (max %u)\n"
         "  --expert-policy <m>   Adaptive expert residency (v1.6): csv of lease,victims,admission\n"
         "  --expert-pins <K>     Pin the K hottest experts per MoE layer (0 = none)\n"

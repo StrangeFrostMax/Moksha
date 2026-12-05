@@ -194,6 +194,11 @@ private:
     // M5 prediction stamps: tick at which (layer, expert) was last predicted by the
     // router lookahead. 0 = never predicted. Allocated only when the forward-victim
     // policy is requested, so the default path pays nothing.
+    // Kept so lazily-created tables (the forward-victim prediction table) can be
+    // arena-backed instead of heap-allocated. init() already receives the arena;
+    // it just was not retained, which is why enable_forward_victim() had no choice
+    // but calloc.
+    StaticArena*       arena_           = nullptr;
     uint32_t*          pred_tick_       = nullptr;
     uint32_t           pred_horizon_    = 0;   // ticks a prediction stays authoritative
     uint64_t           m5_scanned_      = 0;   // victim-scan steps with a forward filter active
