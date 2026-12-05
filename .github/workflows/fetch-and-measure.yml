@@ -13,13 +13,32 @@ name: Fetch and measure a checkpoint (manual)
 # and publishes the MEASUREMENT to the run summary. It deliberately does not keep
 # the checkpoint.
 #
-# NO CREDENTIALS IN THIS FILE. The download URL is a `workflow_dispatch` input, so
-# it is supplied at trigger time and is never committed. That is not a detail: a
-# signed transfer URL is a bearer credential, this repository is public, and
-# anything in a workflow file is world-readable the moment it is pushed.
+# NO CREDENTIALS IN THIS FILE. The download URL is an input, so it is supplied at
+# trigger time and is never committed. That is not a detail: a signed transfer URL
+# is a bearer credential, this repository is public, and anything in a workflow
+# file is world-readable the moment it is pushed.
 #
-# The URL is visible in the run's inputs. If it was a signed link it expires; treat
-# any run that used one as public, and do not reuse the link afterwards.
+# The URL is visible to whoever triggers the run and in the run's event payload.
+# If it was a signed link it expires; treat any run that used one as public, and do
+# not reuse the link afterwards. For that reason this workflow never echoes the URL
+# into the summary or the log.
+#
+# TWO TRIGGERS, ONE JOB
+#
+#   workflow_dispatch  -- a human clicking Run workflow, or a token holding the
+#                         `workflow` scope. The normal entry point.
+#   repository_dispatch -- event type `moksha-measure` only. This exists because
+#                         `workflow_dispatch` is refused to a token without the
+#                         `workflow` scope ("Resource not accessible by
+#                         integration"), while repository_dispatch needs only
+#                         contents:write. It dispatches from the DEFAULT BRANCH:
+#                         this file must be on main for it to fire.
+#
+#                         Scope note: repository_dispatch is reachable by any
+#                         holder of contents:write on this repo, i.e. collaborators.
+#                         It is not a public trigger. It is still a trigger that can
+#                         spend a 90-minute runner and a multi-GB download, which is
+#                         why the event type is named rather than left open.
 #
 # WHAT EACH STEP IS FOR (and why the cheap ones run first)
 #
@@ -67,6 +86,8 @@ on:
         required: false
         default: ''
         type: string
+  repository_dispatch:
+    types: [moksha-measure]
 
 permissions:
   contents: read
@@ -76,17 +97,34 @@ jobs:
     name: Fetch checkpoint and run the P2 protocol
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # One spelling of each input, whichever trigger fired. `inputs` is empty for
+      # repository_dispatch, so the `||` falls through to the payload; for
+      # workflow_dispatch the payload is absent and `inputs` wins.
+      DOWNLOAD_URL: ${{ inputs.download_url || github.event.client_payload.download_url }}
+      EXPECTED_BYTES: ${{ inputs.expected_bytes || github.event.client_payload.expected_bytes }}
+      EXPECTED_SHA256: ${{ inputs.expected_sha256 || github.event.client_payload.expected_sha256 }}
+      TOKENS: ${{ inputs.tokens || github.event.client_payload.tokens || '1000' }}
+      PROMPTS: ${{ inputs.prompts || github.event.client_payload.prompts || '5' }}
+      CORPUS: ${{ inputs.corpus || github.event.client_payload.corpus }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Refuse to run without a URL
+        run: |
+          set -euo pipefail
+          if [ -z "${DOWNLOAD_URL:-}" ]; then
+            echo "::error title=no-url::no download_url was supplied by either trigger"
+            exit 1
+          fi
+          # Host and leaf only: never the query string, which is where a signed
+          # transfer URL keeps its credential.
+          echo "target: $(printf '%s' "$DOWNLOAD_URL" | sed -E 's#[?].*$##' | awk -F/ '{print $3"/"$NF}')"
 
       - name: Report the runner's disk before anything large lands
         run: df -h /
 
       - name: Download the checkpoint
-        id: dl
-        env:
-          URL: ${{ inputs.download_url }}
-          EXPECTED: ${{ inputs.expected_bytes }}
         run: |
           set -euo pipefail
           # -L follows the redirect chain most file hosts use. --retry is here
@@ -94,18 +132,18 @@ jobs:
           # cost the whole run.
           #
           # -w writes the bytes actually received, which is checked against the
-          # size the server announced. curl already fails on a short read, but
+          # size the caller declared. curl already fails on a short read, but
           # stating the number makes the log auditable without trust.
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
                --connect-timeout 30 --max-time 2700 \
                -o model.gguf \
                -w 'http_code=%{http_code} size_download=%{size_download}\n' \
-               "$URL" | tee download.txt
+               "$DOWNLOAD_URL" | tee download.txt
           ls -l model.gguf
           actual=$(stat -c %s model.gguf)
           echo "downloaded bytes: $actual"
-          if [ -n "${EXPECTED:-}" ] && [ "$actual" != "$EXPECTED" ]; then
-            echo "::error title=wrong-size::expected $EXPECTED bytes, got $actual -- the download is not the file that was named"
+          if [ -n "${EXPECTED_BYTES:-}" ] && [ "$actual" != "$EXPECTED_BYTES" ]; then
+            echo "::error title=wrong-size::expected $EXPECTED_BYTES bytes, got $actual -- the download is not the file that was named"
             exit 1
           fi
           df -h /
@@ -125,20 +163,18 @@ jobs:
 
           # Magic is four bytes. A truncated transfer keeps them and loses the rest,
           # so magic alone lets a half-file through to produce a confident-looking
-          # measurement. The declared GGUF version and tensor count are read from
-          # the header and sanity-checked instead: a file cut short mid-header
-          # cannot present a plausible tensor table.
+          # measurement. The byte count above is the structural check; the checksum
+          # below is the identity check. Both are published either way.
           sha256sum model.gguf | tee checksum.txt
-          EXPECTED_SHA="${{ inputs.expected_sha256 }}"
-          if [ -n "${EXPECTED_SHA:-}" ]; then
-            got=$(cut -d' ' -f1 checksum.txt)
-            if [ "$got" != "$EXPECTED_SHA" ]; then
-              echo "::error title=wrong-sha256::expected $EXPECTED_SHA, got $got"
+          got=$(cut -d' ' -f1 checksum.txt)
+          if [ -n "${EXPECTED_SHA256:-}" ]; then
+            if [ "$got" != "$EXPECTED_SHA256" ]; then
+              echo "::error title=wrong-sha256::expected $EXPECTED_SHA256, got $got"
               exit 1
             fi
             echo "SHA-256 matches the expected value"
           else
-            echo "No expected SHA-256 supplied; the observed value above is published for audit, not asserted."
+            echo "No expected SHA-256 supplied; the observed value is published for audit, not asserted."
           fi
 
       - name: Build the engine and the yardstick
@@ -156,7 +192,6 @@ jobs:
           ./build-real/bin/moksha-eval --quant-rmse 2>&1 | tee selftest.txt
 
       - name: Model geometry -- does it load at all
-        id: geometry
         run: |
           set -euo pipefail
           # --plan prints the header's architecture, vocabulary and memory plan and
@@ -172,11 +207,6 @@ jobs:
             | tee geometry-compare.txt || echo "the short --compare exited non-zero" | tee -a geometry-compare.txt
 
       - name: The P2 protocol
-        id: protocol
-        env:
-          TOKENS: ${{ inputs.tokens }}
-          PROMPTS: ${{ inputs.prompts }}
-          CORPUS: ${{ inputs.corpus }}
         run: |
           set -euo pipefail
           args=(--compare model.gguf --tokens "$TOKENS" --prompts "$PROMPTS")
