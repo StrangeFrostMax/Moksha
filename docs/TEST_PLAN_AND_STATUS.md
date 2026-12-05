@@ -546,7 +546,7 @@ Baseline to compare your run against. **33/33 suites, total wall clock ≈ 8.7 s
 | `test_gateP_dualband_wiring` | P | — | Dual-band planner calibration, clamping, 0 heap allocs |
 | `test_gateQ_sidecar_planes` | Q | — | Sidecar 4-bit bit-exact; Plane-1 upgrade live; p0-only **lossy** (max \|Δlogit\| 1.474) |
 | `test_gateR_dynamic_depth` | R | 1.2 s | Dynamic depth: mode 0 **bit-identical**; gate reachable; a skip still writes KV; prefill never exits. **Measured cost, not a win** — see `USER_GUIDE.md` §25.4 |
-| `test_gateAD_loader_strictness` | AD | 180 ms | **57 checks.** 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
+| `test_gateAD_loader_strictness` | AD | 180 ms | **58 checks.** 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
 | `test_gateAE_bench_honesty` | AE | 700 ms | **29 checks.** Drives the real `moksha-bench` binary: unknown/misspelled option exits 2, missing value exits 2, `--help` documents what exists, `--regime` restricts the regimes measured, `--repeat 1` refuses to print a fabricated interval |
 
 Real-checkpoint results (`scripts/real_model_matrix.sh`, **21/21**): dense and MoE both

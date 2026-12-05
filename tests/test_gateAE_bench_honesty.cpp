@@ -147,13 +147,31 @@ std::string find_bench(const char* argv0) {
     return {};
 }
 
+// Quote a path for the shell that popen() will actually use.
+//
+// THE TWO SHELLS DO NOT AGREE. POSIX sh uses single quotes and the '\'' dance to
+// embed one; cmd.exe has no single-quote syntax at all -- it treats ' as an ordinary
+// character, so a single-quoted path is a program name starting with an apostrophe
+// and the launch fails. The first version of this gate emitted POSIX quoting
+// unconditionally, so on Windows every invocation returned empty output and
+// non-zero status: AE1..AE3 all failed while AE0 (which only stats the file) passed.
+// That pattern -- "the tool is there but produces nothing" -- was the clue.
 std::string shell_quote(const std::string& s) {
+#if defined(_WIN32)
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";   // cmd has no escape for " other than "
+        else out += c;
+    }
+    return out + "\"";
+#else
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "'\\''";
         else out += c;
     }
     return out + "'";
+#endif
 }
 
 } // namespace

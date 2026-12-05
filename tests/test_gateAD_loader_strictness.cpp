@@ -355,24 +355,33 @@ int main() {
             std::fclose(fp);
         }
         check(ok && size > 0, "AD7 measured the fixture size");
+        bool truncated = false;
         if (ok && size > 0) {
             // Cut 1 MiB off the end (or half the file if it is smaller). The index
             // still points past the new end, so this is a container-level corruption
             // rather than a semantic one -- a different rejection layer from AD2..AD9.
             const long keep = (size > (1L << 20)) ? (size - (1L << 20)) : (size / 2);
 #if defined(_WIN32)
-            // Win32 has no truncate(2); the fixture is regenerated per run anyway, so
-            // opening with "r+b" and leaving the length alone is not enough to test
-            // this case. Skip rather than pretend: a check that cannot run must never
-            // look like a check that passed.
+            // Win32 has no truncate(2). Skip rather than pretend: a check that cannot
+            // run must never look like a check that passed.
             std::printf("  [skip] AD7 truncation is POSIX-only\n");
 #else
-            (void)truncate(p.c_str(), keep);
+            // The return value is CHECKED, not discarded. This is the whole subject of
+            // the bug this gate exists for, so discarding it here would have been
+            // doubly wrong: the assertion below would then test a file that was never
+            // truncated and report a pass for a check that did not run. GCC 13 flags
+            // exactly that (`warn_unused_result` on truncate), which is how this was
+            // caught -- GCC 12 does not warn, so the local build was clean and three
+            // CI targets were not.
+            truncated = (truncate(p.c_str(), keep) == 0);
+            check(truncated, "AD7 the fixture was actually truncated");
 #endif
         }
-        const OpenResult r = try_open(p.c_str());
-        check(r.st != MOKSHA_OK, "AD7 a file truncated inside its data section is refused");
-        check(!r.opened, "AD7 the truncated file does not produce a usable context");
+        if (truncated) {
+            const OpenResult r = try_open(p.c_str());
+            check(r.st != MOKSHA_OK, "AD7 a file truncated inside its data section is refused");
+            check(!r.opened, "AD7 the truncated file does not produce a usable context");
+        }
     }
 
     // ------------------------------------------------------------------------ AD10
