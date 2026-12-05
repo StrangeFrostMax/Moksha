@@ -135,6 +135,8 @@ int main(int argc, char** argv) {
     c.n_decode_slots     = 1;
 
     moksha_context_t* ctx = nullptr;
+    std::printf("opening %s ...\n", cfg.model);
+    std::fflush(stdout);
     if (moksha_open(cfg.model, &c, &ctx) != MOKSHA_OK) {
         std::fprintf(stderr, "cannot open '%s': %s\n", cfg.model,
                      ctx ? moksha_last_error(ctx) : "open failed");
@@ -169,7 +171,14 @@ int main(int argc, char** argv) {
         moksha::eval_prompt_text(p, want, &text);
         int32_t n = moksha_tokenize(ctx, text.c_str(), text.size(), true,
                                     ids.data(), static_cast<uint32_t>(ids.size()));
-        if (n < 2) { std::printf("prompt %u tokenised to %d ids, skipped\n", p, n); continue; }
+        if (n < 2) {
+            // Say WHICH failure this is. A bare "skipped" is indistinguishable from a
+            // tokenizer error, and if every prompt skips the tool exits 1 having
+            // printed nothing that explains why.
+            std::printf("prompt %u tokenised to %d ids (error=%s), skipped\n", p, n,
+                        n < 0 ? moksha_last_error(ctx) : "none");
+            continue;
+        }
         if (static_cast<uint32_t>(n) > want) n = static_cast<int32_t>(want);
 
         std::printf("=== prompt %u: %d tokens ===\n", p, n);
@@ -245,7 +254,8 @@ int main(int argc, char** argv) {
     }
 
     if (n_positions == 0) {
-        std::printf("no positions were scored\n");
+        std::printf("no positions were scored -- every prompt was skipped before scoring;\n"
+                    "see the per-prompt 'tokenised to N ids' lines above for the reason\n");
         moksha_close(ctx);
         return 1;
     }
