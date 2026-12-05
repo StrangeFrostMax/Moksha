@@ -29,12 +29,16 @@
 // ============================================================================
 
 #include "src/gguf/gguf_reader.h"
+#include <vector>
 #include "src/gguf/gguf_writer.h"
 #include "src/kernels/dispatch.h"
 #include "src/tokenizer/bpe_train.h"
 #include "include/moksha.h"
 
 #include "src/tokenizer/eval_corpus.h"
+#include "src/tokenizer/bpe_train.h"
+#include "src/gguf/tokenizer_retarget.h"
+#include "src/gguf/gguf_reader.h"
 #include "tests/synthetic_gguf.h"
 
 #include <cstdio>
@@ -755,6 +759,240 @@ int main(int argc, char** argv) {
                               "(%.5f vs %.5f nats/token, diff %.2e)", oracle_mean, tool_mean, diff);
                 check(diff < 1e-4, l);
             }
+        }
+        std::remove(src.c_str());
+    }
+
+    // ------------------------------------------------------------------ AF13
+    // THE CORPUS VOCABULARY. --corpus replaces a model's tokenizer with one
+    // trained on text, at the model's own vocabulary size, and scores with it.
+    //
+    // Checked as an identity on the FILE first: a retargeted model must differ
+    // from its source in tokenizer metadata and NOTHING else. If the tensors moved
+    // or changed precision, a perplexity difference could no longer be attributed
+    // to the vocabulary, which is the entire point of the mode.
+    {
+        const std::string src  = moksha::test::temp_file_path("gateAF_corpus_src.gguf");
+        const std::string dst  = moksha::test::temp_file_path("gateAF_corpus_dst.gguf");
+        const std::string text = moksha::test::temp_file_path("gateAF_corpus_text.txt");
+
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "llama";
+        spec.n_layers = 2; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 0;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF13 fixture written");
+
+        // The corpus. Generated here rather than committed: a fixture corpus in git
+        // would be a sample artifact, which this project does not keep.
+        bool text_ok = false;
+        if (wrote) {
+            std::FILE* f = std::fopen(text.c_str(), "wb");
+            if (f) {
+                // The corpus must be VARIED enough to fill the model's vocabulary.
+                // Five repeated lines are not: that corpus exhausts its distinct
+                // pairs after 160 merges and the trainer stops at 416 of 512 ids,
+                // which the tool then correctly refuses. The first version of this
+                // gate used exactly those five lines and the check failed for a
+                // reason that had nothing to do with the feature.
+                //
+                // Generated deterministically -- a corpus fixture committed to git
+                // would be a sample artifact, and this project does not keep those.
+                static const char* kWords[] = {
+                    "moksha", "streams", "expert", "weights", "memory", "mapped",
+                    "checkpoint", "perplexity", "surprised", "reference", "precision",
+                    "quantisation", "attention", "residency", "policy", "decides",
+                    "geometry", "vocabulary", "tokenizer", "corpus", "trained",
+                    "merge", "byte", "level", "encode", "decode", "position",
+                };
+                const int n_words = static_cast<int>(sizeof(kWords) / sizeof(kWords[0]));
+                uint64_t lcg = 0x2545F4914F6CDD1DULL;
+                auto next = [&lcg]() {
+                    lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+                    return static_cast<uint32_t>(lcg >> 33);
+                };
+                for (int line = 0; line < 4000; ++line) {
+                    const int words = 4 + static_cast<int>(next() % 6u);
+                    for (int w = 0; w < words; ++w) {
+                        const char* word = kWords[next() % static_cast<uint32_t>(n_words)];
+                        std::fprintf(f, "%s", word);
+                        // Numbers in roughly half the positions: a corpus of 27
+                        // distinct words alone cannot fill 256 merges either.
+                        if (next() & 1u) std::fprintf(f, "%u", next() % 1000u);
+                        std::fprintf(f, " ");
+                    }
+                    std::fprintf(f, ".\n");
+                }
+                std::fclose(f);
+                text_ok = true;
+            }
+        }
+
+        if (wrote && text_ok) {
+            const std::string cmd = shell_quote(tool) + " --compare " + shell_quote(src) +
+                                    " --corpus " + shell_quote(text) + " --tokens 32 --prompts 1";
+            const Run r = run(cmd);
+            explain_failure("AF13", cmd, r);
+            check(r.ran && r.rc == 0, "AF13 --corpus runs end to end");
+
+            if (r.ran && r.rc == 0) {
+                check(r.out.find("corpus-trained") != std::string::npos,
+                      "AF13 the report compares the trained vocabulary against the file's own");
+                // The trained vocabulary must actually shrink the text. This is the
+                // direct evidence the vocabulary was LEARNED: a byte codec uses about
+                // one token per character, and a trained one uses fewer.
+                // Match the whole marked line, not a forwards search from the
+                // phrase: [PASS] comes BEFORE the text, so find("[PASS]", at)
+                // searches past it and can never match. The first version did
+                // exactly that and failed on a tool whose own check had passed.
+                const std::string pass_line = "[PASS] the corpus vocabulary covers text in fewer tokens";
+                const std::string fail_line = "[FAIL] the corpus vocabulary covers text in fewer tokens";
+                check(r.out.find(pass_line) != std::string::npos &&
+                      r.out.find(fail_line) == std::string::npos,
+                      "AF13 the corpus vocabulary covers the text in fewer tokens than the byte codec");
+
+                // THE FILE-LEVEL IDENTITY, checked on a file this gate builds
+                // itself. run_vocab_score deletes its intermediate, and more to the
+                // point a claim like "only the tokenizer changed" has to be
+                // measured or it is decoration. Two mutations proved it was
+                // decoration: flipping a byte in every tensor payload, and
+                // re-emitting the source's own token_type array, BOTH left the gate
+                // fully green.
+                std::FILE* cf = std::fopen(text.c_str(), "rb");
+                std::string ctext;
+                if (cf) {
+                    char cb[8192];
+                    size_t cn;
+                    while ((cn = std::fread(cb, 1, sizeof(cb), cf)) > 0) ctext.append(cb, cn);
+                    std::fclose(cf);
+                }
+                moksha::bpetrain::BpeModel bv;
+                std::string berr;
+                const bool btrain = moksha::bpetrain::train({ctext}, 512, &bv, &berr);
+                check(btrain, "AF13 a 512-id vocabulary is trained for the identity check");
+
+                if (btrain) {
+                    moksha::RetargetReport brep;
+                    const bool bwrite = moksha::retarget_tokenizer(src.c_str(), dst.c_str(),
+                                                                   bv, &brep, &berr);
+                    check(bwrite, "AF13 the fixture is retargeted through the library");
+                    if (bwrite) {
+                        moksha::GgufReader a, b;
+                        const bool ao = a.open(src.c_str(), false, false);
+                        const bool bo = b.open(dst.c_str(), false, false);
+                        check(ao && bo, "AF13 both the source and the retargeted file reopen");
+                        if (ao && bo) {
+                            check(a.n_tensors() == b.n_tensors(),
+                                  "AF13 the retargeted file carries the same number of tensors");
+
+                            // Tensor payloads, byte-for-byte. A retarget must not
+                            // move a single weight: otherwise a perplexity
+                            // difference could no longer be attributed to the
+                            // vocabulary, which is what the mode is for.
+                            bool tensors_identical = true;
+                            const moksha::GgufTensorInfo* ta = a.tensors();
+                            const moksha::GgufTensorInfo* tb = b.tensors();
+                            for (uint32_t i = 0; i < a.n_tensors() && i < b.n_tensors(); ++i) {
+                                if (ta[i].byte_size != tb[i].byte_size || ta[i].type != tb[i].type ||
+                                    std::strcmp(ta[i].name, tb[i].name) != 0) {
+                                    tensors_identical = false;
+                                    break;
+                                }
+                                std::vector<uint8_t> pa(static_cast<size_t>(ta[i].byte_size));
+                                std::vector<uint8_t> pb(static_cast<size_t>(tb[i].byte_size));
+                                if (!a.read_tensor_bytes(&ta[i], pa.data()) ||
+                                    !b.read_tensor_bytes(&tb[i], pb.data()) ||
+                                    std::memcmp(pa.data(), pb.data(), pa.size()) != 0) {
+                                    tensors_identical = false;
+                                    break;
+                                }
+                            }
+                            check(tensors_identical,
+                                  "AF13 every tensor payload is byte-identical to the source");
+
+                            // token_type: every id normal (1). The trained
+                            // vocabulary reserves no control or special ids, and
+                            // inheriting the source's would mark learned tokens as
+                            // special -- which makes decode_one render them as empty
+                            // strings. With the synthetic fixture's placeholder
+                            // tokens that never triggers, which is exactly why it
+                            // has to be checked on the file rather than inferred.
+                            const moksha::GgufKvEntry* tt = b.find_kv("tokenizer.ggml.token_type");
+                            bool all_normal = (tt != nullptr);
+                            uint32_t n_tt = 0;
+                            if (tt && tt->type == moksha::GgufValType::ARRAY) {
+                                n_tt = static_cast<uint32_t>(tt->arr_count);
+                                for (uint32_t i = 0; i < n_tt; ++i) {
+                                    int32_t v = 0;
+                                    std::memcpy(&v, tt->val_ptr + static_cast<size_t>(i) * 4, 4);
+                                    if (v != 1) { all_normal = false; break; }
+                                }
+                            }
+                            check(all_normal && n_tt == 512,
+                                  "AF13 every token_type in the retargeted file is normal (1)");
+
+                            // And the positives: the retargeted file really does
+                            // carry the trained table.
+                            const moksha::GgufKvEntry* tk = b.find_kv("tokenizer.ggml.tokens");
+                            const moksha::GgufKvEntry* mk = b.find_kv("tokenizer.ggml.merges");
+                            check(tk && tk->arr_count == 512,
+                                  "AF13 the retargeted file carries the trained token table");
+                            check(mk && mk->arr_count == bv.merges.size() && bv.merges.size() > 0,
+                                  "AF13 the retargeted file carries the trained merge rules");
+
+                            // No inherited special ids. See the comment in
+                            // tokenizer_retarget.cpp: an inherited bos_token_id of 1
+                            // makes encode(add_bos) prepend byte 0x01.
+                            const moksha::GgufKvEntry* bos = b.find_kv("tokenizer.ggml.bos_token_id");
+                            int32_t bos_v = 0;
+                            if (bos && bos->val_ptr) {
+                                std::memcpy(&bos_v, bos->val_ptr, sizeof(bos_v));
+                                bos_v = bos_v < 0 ? -1 : bos_v;
+                            }
+                            check(bos_v == -1,
+                                  "AF13 no boot special id is inherited from the source");
+                        }
+                    }
+                }
+            }
+        }
+        std::remove(src.c_str());
+        std::remove(dst.c_str());
+        std::remove(text.c_str());
+    }
+
+    // ------------------------------------------------------------------ AF14
+    // THE TRAINER REFUSES RATHER THAN CORRUPTING.
+    //
+    // retarget_tokenizer must refuse a vocabulary whose size does not match the
+    // model. Padding the table would add ids no merge can produce; truncating it
+    // would leave the model addressing rows the tokenizer cannot emit. Either way
+    // the file would still parse, so the failure would be a wrong number rather
+    // than an error -- which is the worst possible outcome and the reason this is
+    // an assertion instead of a convention.
+    {
+        const std::string src = moksha::test::temp_file_path("gateAF_size_src.gguf");
+        moksha::test::SynthModelSpec spec;
+        spec.arch = "llama";
+        spec.n_layers = 2; spec.d_model = 128; spec.n_heads = 4; spec.n_kv_heads = 2;
+        spec.n_ff = 365; spec.n_vocab = 512; spec.n_experts = 0;
+        const bool wrote = moksha::test::write_synthetic_model_gguf(src.c_str(), spec);
+        check(wrote, "AF14 fixture written");
+
+        if (wrote) {
+            moksha::bpetrain::BpeModel small;
+            small.n_bytes = 256;
+            small.tokens.resize(300);            // 300 != the model's 512
+            for (std::size_t i = 0; i < small.tokens.size(); ++i) {
+                small.tokens[i] = "t" + std::to_string(i);
+            }
+            moksha::RetargetReport rep;
+            std::string err;
+            const bool ok = moksha::retarget_tokenizer(src.c_str(), "/dev/null.gguf",
+                                                       small, &rep, &err);
+            check(!ok, "AF14 a mismatched-size vocabulary is refused, not padded or truncated");
+            check(err.find("mismatch") != std::string::npos,
+                  "AF14 the refusal names the mismatch");
         }
         std::remove(src.c_str());
     }
