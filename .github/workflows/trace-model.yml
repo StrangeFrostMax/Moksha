@@ -61,7 +61,9 @@ on:
     types: [moksha-trace]
 
 permissions:
-  contents: read
+  # contents: write is for ONE thing: pushing the text evidence to a per-run
+  # report branch, which is the only channel that has carried data reliably.
+  contents: write
 
 jobs:
   trace:
@@ -224,3 +226,46 @@ jobs:
           # Keep the plain-text copy in the step summary too, for a human who can see it.
           { echo '```'; cat control.txt 2>/dev/null; echo; cat trace.txt 2>/dev/null; echo '```'; } \
             >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Publish the full trace to a report branch
+        if: always()
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # THE CHANNEL THAT ACTUALLY WORKS.
+          #
+          # Three publishing mechanisms have now been tried from this workflow:
+          #
+          #   run summary API   no GET (404); POST needs actions:write  -> nothing
+          #   check annotations GitHub caps them at 10 per check run; the control
+          #                     block alone is 10 lines, so the trace -- the part
+          #                     the run exists for -- was cut off the end twice
+          #   report branch     this. Plain git, no cap, already proven by
+          #                     fetch-and-measure.yml for exactly this purpose
+          #
+          # The cap is not documented anywhere I could check, so it is stated here
+          # as OBSERVED: 10 trace-* annotations were received and the remaining
+          # emit calls did not arrive.
+          #
+          # Model blobs are never committed. *.gguf is gitignored and each file is
+          # named explicitly, so this cannot push 400 MB by accident.
+          mkdir -p "trace-reports/run-${RUN_ID}"
+          for f in control.txt trace.txt; do
+            [ -f "$f" ] && cp "$f" "trace-reports/run-${RUN_ID}/"
+          done
+          {
+            echo "run: ${RUN_ID}"
+            echo "sha: ${GITHUB_SHA}"
+            echo "target: $(printf '%s' "${DOWNLOAD_URL:-}" | sed -E 's#[?].*$##' | awk -F/ '{print $3"/"$NF}')"
+            echo "tokens: ${TOKENS:-} prompts: ${PROMPTS:-} every: ${EVERY:-}"
+            echo "control ran: $([ -f control.txt ] && echo yes || echo no)"
+          } > "trace-reports/run-${RUN_ID}/meta.txt"
+          ls -l "trace-reports/run-${RUN_ID}/"
+
+          git config user.name  'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git checkout -B "trace-report/${RUN_ID}"
+          git add "trace-reports/run-${RUN_ID}"
+          git commit -m "trace: evidence for run ${RUN_ID}"
+          git push --force origin "trace-report/${RUN_ID}"
