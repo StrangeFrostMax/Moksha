@@ -76,9 +76,27 @@ struct Run {
     std::string out;
 };
 
+// CMD.EXE STRIPS THE FIRST AND LAST QUOTE OF THE /c ARGUMENT.
+//
+// popen() on Windows is _popen(), which builds "cmd.exe /c <command>". If the
+// command starts with a quote -- which it does as soon as the program path is
+// quoted -- cmd removes that opening and the final quote, and what is left is
+// mangled: `"prog.exe" --compare "C:\path"` becomes `prog.exe" --compare "C:\path`
+// and cmd answers "The filename, directory name, or volume label syntax is
+// incorrect." Wrapping the WHOLE command in one further pair of quotes is the
+// documented way to make the inner quoting survive.
+//
+// This is why every check that passed a temp-file path failed on Windows while
+// --quant-rmse, which passes no path, was fine. It cost several round trips
+// because the failure presents as a model-open failure, not a quoting one.
 Run run(const std::string& cmd) {
     Run r;
-    std::FILE* p = MOKSHA_POPEN((cmd + " 2>&1").c_str(), "r");
+#if defined(_WIN32)
+    const std::string full = "\"" + cmd + " 2>&1\"";
+#else
+    const std::string full = cmd + " 2>&1";
+#endif
+    std::FILE* p = MOKSHA_POPEN(full.c_str(), "r");
     if (!p) return r;
     char buf[4096];
     while (std::fgets(buf, sizeof(buf), p)) r.out += buf;
