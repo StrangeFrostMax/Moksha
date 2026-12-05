@@ -37,9 +37,19 @@ jobs:
           bytes=$(wc -c < /tmp/build.log 2>/dev/null || echo 0)
           echo "::notice title=build-summary::clean_rc=${clean_rc} make_rc=${rc} bytes=${bytes} jobs=$(nproc)"
           if [ "$rc" -ne 0 ]; then
+            # AT MOST EIGHT ANNOTATIONS. GitHub silently drops everything past ~10 per
+            # step, so emitting one per matching line means the first ten incidental
+            # matches hide the one that matters. Summary first, then the first
+            # diagnostics, then the tail only if nothing matched.
             echo "::error title=build-summary::make failed rc=${rc} bytes=${bytes}"
-            grep -nE 'error:|Error [0-9]|undefined reference|No rule to make|collect2|ld:' /tmp/build.log \
-              | head -30 | while IFS= read -r line; do echo "::error title=build::$line"; done
+            hits=$(grep -nE 'error:|Error [0-9]|undefined reference|No rule to make|collect2:|ld:' /tmp/build.log | head -7)
+            if [ -n "$hits" ]; then
+              printf '%s\n' "$hits" | while IFS= read -r line; do echo "::error title=build::$line"; done
+            else
+              grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -5 | while IFS= read -r line; do
+                echo "::error title=build-tail::$line"
+              done
+            fi
             grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -40
             exit "$rc"
           fi
@@ -366,10 +376,10 @@ jobs:
           cmake -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cmake -j"$(nproc)" > /tmp/cmake.log 2>&1 || {
             rc=$?
-            tail -60 /tmp/cmake.log
-            grep -E 'error:|undefined reference|FAILED' /tmp/cmake.log | head -25 | while IFS= read -r line; do
+            grep -E 'error:|undefined reference|FAILED' /tmp/cmake.log | head -7 | while IFS= read -r line; do
               echo "::error title=cmake-build::$line"
             done
+            tail -60 /tmp/cmake.log
             exit $rc
           }
 
@@ -421,10 +431,10 @@ jobs:
           cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release
           cmake --build build-arm64 -j"$(nproc)" > /tmp/arm.log 2>&1 || {
             rc=$?
-            tail -60 /tmp/arm.log
-            grep -E 'error:|undefined reference' /tmp/arm.log | head -25 | while IFS= read -r line; do
+            grep -E 'error:|undefined reference' /tmp/arm.log | head -7 | while IFS= read -r line; do
               echo "::error title=arm64-build::$line"
             done
+            tail -60 /tmp/arm.log
             exit $rc
           }
 
@@ -436,9 +446,12 @@ jobs:
           set -e
           printf '%s\n' "$OUT"
           if [ "$RC" -ne 0 ]; then
-            printf '%s\n' "$OUT" | grep -E '\[FAIL\]|Failed' | while IFS= read -r line; do
-              echo "::error::$line"
-            done
+            # Capped at 7: GitHub drops annotations past ~10 per step, and an
+            # uncapped loop means the surviving ones are whichever happened to be
+            # first. Summary first so it can never be crowded out.
+            echo "::error title=ctest-summary::rc=$RC"
+            printf '%s\n' "$OUT" | grep -E '\(Failed\)|\*\*\*Failed|\[FAIL\]' | head -7 \
+              | while IFS= read -r line; do echo "::error title=ctest::$line"; done
             exit "$RC"
           fi
           ./build-arm64/bin/moksha-bench --synthetic --pp 16 --tg 16
@@ -468,25 +481,34 @@ jobs:
       - name: Run Win32 IOCP & Determinism Gate Suite
         shell: pwsh
         run: |
-          $out = ctest --test-dir build-win64 -C Release --output-on-failure 2>&1
+          # GITHUB DROPS ANNOTATIONS BEYOND ~10 PER STEP, SILENTLY. That is what made
+          # this job unreadable for several runs: the filter loop emitted every
+          # matching line, the cap discarded all but the first handful, and the lines
+          # that survived were ordinary passes. The failure text was never missing --
+          # it was suppressed by the transport.
+          #
+          # So: capture to a file, print everything, and annotate AT MOST a handful of
+          # lines chosen for what they say. The summary goes first because it is the
+          # one annotation that must never be crowded out.
+          $log = "$env:TEMP\ctest-win.log"
+          ctest --test-dir build-win64 -C Release --output-on-failure > $log 2>&1
           $rc = $LASTEXITCODE
-          $out | ForEach-Object {
-            $line = $_.ToString()
-            Write-Host $line
-            # ctest's own summary is "N - test_name (Failed)"; the [FAIL] lines come
-            # from the gate itself. Annotating both means the checks API names the
-            # gate AND the assertion, instead of reporting "1 tests failed out of 33"
-            # and leaving the reader to open the raw log for the name.
-            if ($line -match '\[FAIL\]' -or $line -match '\(Failed\)' -or $line -match '\*\*\*Failed') {
-              Write-Output "::error::$line"
-            }
-          }
+          Get-Content $log | ForEach-Object { Write-Host $_ }
+          $lines = Get-Content $log
+          $failed = $lines | Where-Object { $_ -match '\(Failed\)' -or $_ -match '\*\*\*Failed' -or $_ -match '\[FAIL\]' }
+          Write-Output "::notice title=ctest-summary::rc=$rc lines=$($lines.Count) failed=$(@($failed).Count)"
           if ($rc -ne 0) {
-            # Same fallback as the Linux build step: if no assertion line matched,
-            # annotate the tail so the failure is readable from the checks API.
-            if (-not ($out | Select-String -Pattern '\[FAIL\]' -Quiet)) {
-              $out | Select-Object -Last 25 | ForEach-Object {
-                Write-Output "::error title=ctest-tail::$($_.ToString())"
+            $shown = 0
+            foreach ($l in $failed) {
+              if ($shown -ge 7) { break }
+              Write-Output "::error title=ctest::$l"
+              $shown++
+            }
+            if ($shown -eq 0) {
+              # Nothing matched: annotate the last few lines so the job is not red and
+              # silent. Capped, because the cap is the thing that bit us.
+              for ($i = [Math]::Max(0, $lines.Count - 5); $i -lt $lines.Count; $i++) {
+                Write-Output "::error title=ctest-tail::$($lines[$i])"
               }
             }
             exit $rc
