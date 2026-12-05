@@ -525,6 +525,18 @@ jobs:
             foreach ($l in $testout) {
               Write-Output "::error title=gate-output::$l"
             }
+            # Everything from the first [FAIL] marker to the end of the failing
+            # gate's own output. The six lines above are usually enough, but when a
+            # check fails because a SUBPROCESS failed, the six lines name the check
+            # and nothing about why -- which is a round trip per guess. This window
+            # carries the tool's captured output too.
+            $all = $lines | Where-Object { $_ -match '^\s*\d+: ' }
+            $firstFail = -1
+            for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '\[FAIL\]') { $firstFail = $i; break } }
+            if ($firstFail -ge 0) {
+              $win = $all[$firstFail..([Math]::Min($all.Count - 1, $firstFail + 40))]
+              foreach ($l in $win) { Write-Output "::error title=gate-window::$l" }
+            }
             # The gate also writes its section markers to stderr, which is unbuffered
             # and therefore survives a crash. ctest does not merge stderr into the
             # captured stream for a passing test, so run the crashed gate directly to
