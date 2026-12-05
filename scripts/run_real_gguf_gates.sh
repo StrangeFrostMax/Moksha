@@ -51,6 +51,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# A skipped gate is not a passed gate. Counted so the summary cannot imply otherwise.
+SKIPPED_GATES=0
+
 MOKSHA_CLI="${BIN_DIR}/moksha"
 MOKSHA_PACK="${BIN_DIR}/moksha-pack"
 MOKSHA_BENCH="${BIN_DIR}/moksha-bench"
@@ -77,21 +80,51 @@ run_gate_on_model() {
     local telem_file="${work_dir}/${base_name}_telemetry.jsonl"
 
     # 1. Deterministic Greedy RESIDENT + PAGED_ASYNC Parity Gate (Run 1 == Run 2 == Paged!)
-    "${MOKSHA_CLI}" --model "${gguf_file}" \
+    # Each run's exit status is captured, not left to `set -e`. Under `set -e` a
+    # failing command aborts the function before the diagnostics below can run, so
+    # the script exited 1 while printing nothing about why -- measured on a 4-byte
+    # fake .gguf: rc=1 and one line of output. "It failed" with no cause is the same
+    # defect as "it passed" with no evidence.
+    local run_err=""
+    run_err="${work_dir}/${base_name}_err1.txt"
+    if ! "${MOKSHA_CLI}" --model "${gguf_file}" \
         --prompt "Moksha inference engine verification:" \
         --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
-        --regime resident --kv roto4 --telemetry "${telem_file}" > "${out1}" 2>/dev/null
+        --regime resident --kv roto4 --telemetry "${telem_file}" > "${out1}" 2>"${run_err}"; then
+        echo "[FAIL] RESIDENT run 1 exited non-zero on ${gguf_file}; its stderr was:" >&2
+        sed -n '1,5p' "${run_err}" >&2 || true
+        return 1
+    fi
 
-    "${MOKSHA_CLI}" --model "${gguf_file}" \
+    if ! "${MOKSHA_CLI}" --model "${gguf_file}" \
         --prompt "Moksha inference engine verification:" \
         --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
-        --regime resident --kv roto4 > "${out2}" 2>/dev/null
+        --regime resident --kv roto4 > "${out2}" 2>"${run_err}"; then
+        echo "[FAIL] RESIDENT run 2 exited non-zero on ${gguf_file}; its stderr was:" >&2
+        sed -n '1,5p' "${run_err}" >&2 || true
+        return 1
+    fi
 
-    "${MOKSHA_CLI}" --model "${gguf_file}" \
+    if ! "${MOKSHA_CLI}" --model "${gguf_file}" \
         --prompt "Moksha inference engine verification:" \
         --max-tokens 16 --temp 0.0 --seed 42 --no-spec \
-        --regime paged --slot-frac 0.50 --kv roto4 > "${out_paged}" 2>/dev/null
+        --regime paged --slot-frac 0.50 --kv roto4 > "${out_paged}" 2>"${run_err}"; then
+        echo "[FAIL] PAGED_ASYNC run exited non-zero on ${gguf_file}; its stderr was:" >&2
+        sed -n '1,5p' "${run_err}" >&2 || true
+        return 1
+    fi
 
+    # ABSENT IS NOT ZERO. Two empty files compare equal, so the parity check below
+    # would pass on a run that produced no output at all -- a model refused at open,
+    # a crash after fork, a closed fd. flyx hit the same class ('a load that loaded
+    # .ok with its log cut short is not measured, not 0'). Require real content
+    # before the comparison means anything.
+    for f in "${out1}" "${out2}" "${out_paged}"; do
+        if [[ ! -s "${f}" ]]; then
+            echo "[FAIL] ${f} is empty: a run that produced no tokens cannot be compared, and two empty files would compare equal" >&2
+            return 1
+        fi
+    done
     if ! cmp -s "${out1}" "${out2}" || ! cmp -s "${out1}" "${out_paged}"; then
         echo "[FAIL] Non-deterministic or RESIDENT vs PAGED_ASYNC mismatch on ${gguf_file}!" >&2
         diff -u "${out1}" "${out_paged}" || true
@@ -104,10 +137,17 @@ run_gate_on_model() {
     echo "  [PASS] Gate 1: RESIDENT == PAGED_ASYNC greedy parity + JSONL schema verified"
 
     # 2. Sub-linear KVFetch POPCNT Top-M + Turbo3 KV Gate
-    "${MOKSHA_CLI}" --model "${gguf_file}" \
+    # This used to print PASS unconditionally: the CLI's exit status was discarded,
+    # so a decode that failed still reported success. `if ! cmd` rather than a bare
+    # command because `set -e` does not abort on a failed command whose status is
+    # being tested -- and that is the whole point here.
+    if ! "${MOKSHA_CLI}" --model "${gguf_file}" \
         --prompt "Long-context sub-linear KVFetch POPCNT recall smoke check:" \
         --max-tokens 16 --temp 0.0 --seed 42 \
-        --kv turbo3 --kv-top-m 16 > /dev/null 2>&1
+        --kv turbo3 --kv-top-m 16 > /dev/null 2>&1; then
+        echo "[FAIL] Gate 2: --kv turbo3 --kv-top-m 16 exited non-zero on ${gguf_file}" >&2
+        return 1
+    fi
     echo "  [PASS] Gate 2: Sub-linear KVFetch (--kv turbo3 --kv-top-m 16) + speculative verify passed"
 
     # 3. .moksha.bp Coalesced Bitplane Sidecar + Plane-0 Cold-Tail Streaming Gate
@@ -120,12 +160,22 @@ run_gate_on_model() {
         rm -f "${bp_file}"
         echo "  [PASS] Gate 3: .moksha.bp sidecar pack + PAGED Plane-0 cold-tail (--bp-tail-thresh 0.25) passed"
     else
-        echo "  [SKIP] Gate 3: Checkpoint has no Q4_0/Q4_K MoE or Dense FFN tensors for .moksha.bp"
+        # A skipped gate is NOT a passed gate, and the summary line must not let a
+        # reader assume otherwise. Count it, report it at the end.
+        SKIPPED_GATES=$((SKIPPED_GATES + 1))
+        echo "  [SKIP] Gate 3: Checkpoint has no Q4_0/Q4_K MoE or Dense FFN tensors for .moksha.bp (NOT a pass)"
     fi
 
     # 4. Dual-Regime Throughput & Memory Telemetry Gate
-    "${MOKSHA_BENCH}" --model "${gguf_file}" --pp 16 --tg 16 > /dev/null
-    echo "  [PASS] Gate 4: moksha-bench dual-regime roofline check passed"
+    # --threads pinned: an unpinned run measures whatever the host happened to give
+    # it, so two machines cannot be compared and neither can two runs. flyx's
+    # 'nvidia-smi read the first GPU of all, not the one it ran on' is the same
+    # defect one layer down: the number was real, the attribution was not.
+    if ! "${MOKSHA_BENCH}" --model "${gguf_file}" --pp 16 --tg 16 --threads 1 > /dev/null; then
+        echo "[FAIL] Gate 4: moksha-bench exited non-zero on ${gguf_file}" >&2
+        return 1
+    fi
+    echo "  [PASS] Gate 4: moksha-bench dual-regime roofline check passed (threads pinned to 1)"
 }
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/moksha_real_gates.XXXXXX")"
@@ -184,4 +234,8 @@ for f in "${GGUF_FILES[@]}"; do
     run_gate_on_model "${f}" "${TMP_WORK}"
 done
 
-echo "=== ALL ${#GGUF_FILES[@]} REAL-GGUF REGRESSION GATES PASSED ==="
+if [[ "${SKIPPED_GATES}" -gt 0 ]]; then
+    echo "=== ${#GGUF_FILES[@]} REAL-GGUF GATES PASSED, ${SKIPPED_GATES} SKIPPED (not passes) ==="
+else
+    echo "=== ALL ${#GGUF_FILES[@]} REAL-GGUF REGRESSION GATES PASSED ==="
+fi

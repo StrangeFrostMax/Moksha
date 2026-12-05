@@ -8,7 +8,16 @@ AR             ?= ar
 OPT_FLAGS      ?= -O3
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=
-CXXFLAGS       ?= -std=c++20 $(OPT_FLAGS) -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter -I. -pthread $(EXTRA_CXXFLAGS)
+# The revision and the optimisation flags are compiled INTO the binary so a
+# benchmark can say what produced it. A throughput number with no revision
+# attached cannot be reproduced or compared, and "we ran it on main" is not a
+# revision. GIT_REVISION is baked at build time; a build outside a git tree gets
+# the literal "unknown (built outside git)" rather than a plausible-looking guess.
+GIT_REVISION   ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown (built outside git)")
+BUILD_FLAGS    ?= $(OPT_FLAGS)
+PROVENANCE_DEFS = -DMOKSHA_GIT_REVISION='"$(GIT_REVISION)"' -DMOKSHA_BUILD_FLAGS='"$(BUILD_FLAGS)"'
+
+CXXFLAGS       ?= -std=c++20 $(OPT_FLAGS) -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter -I. -pthread $(PROVENANCE_DEFS) $(EXTRA_CXXFLAGS)
 LDFLAGS        ?= -pthread -ldl -lm $(EXTRA_LDFLAGS)
 
 UNAME_S := $(shell uname -s)

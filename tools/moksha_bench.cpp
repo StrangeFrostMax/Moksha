@@ -628,6 +628,134 @@ int run_eval_matrix() {
 
 } // namespace
 
+// ============================================================================
+// Provenance. A throughput number with no machine attached is not a measurement,
+// it is a rumour.
+//
+// Taken from flyx, whose commit history is largely an inventory of ways a
+// benchmark can lie about itself: a load that "succeeded" with its log cut short
+// counted as zero; nvidia-smi read the FIRST GPU on a host that ran the second;
+// a headless card inherited its desktop twin's speeds. Every one of those is a
+// provenance failure -- the number was real, the attribution was not.
+//
+// Two rules are enforced here:
+//
+//   1. ABSENT IS NOT ZERO. If a field cannot be determined, it prints as
+//      "unknown", never as 0. A 0 says "measured, and it was zero"; a guess in
+//      that slot is worse than a gap.
+//   2. NAME THE THING THAT MEASURED. The CPU model string, the core count the
+//      engine actually used, the build flags the binary was compiled with, the
+//      source revision, and the KV mode. Without these two runs cannot be
+//      compared, and this repository has argued repeatedly that comparing them
+//      anyway is how benchmarks become fiction.
+// ============================================================================
+struct Provenance {
+    char cpu[192];
+    char os[64];
+    char features[128];
+    uint32_t logical  = 0;
+    uint32_t cores    = 0;
+    uint32_t io_cores = 0;
+    const char* revision = nullptr;
+    const char* build = nullptr;
+};
+
+static void read_first_line_containing(const char* path, const char* needle,
+                                       char* out, size_t cap) noexcept {
+    out[0] = '\0';
+    std::FILE* f = std::fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (needle && !std::strstr(line, needle)) continue;
+        size_t n = std::strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (n >= cap) n = cap - 1;
+        std::memcpy(out, line, n);
+        out[n] = '\0';
+        break;
+    }
+    std::fclose(f);
+}
+
+static Provenance collect_provenance() noexcept {
+    Provenance p{};
+#if defined(_WIN32)
+    std::snprintf(p.os, sizeof(p.os), "windows");
+#else
+    std::snprintf(p.os, sizeof(p.os), "unix");
+#endif
+    // The engine already probes CPUID and, on Linux, the topology. Use that rather
+    // than re-deriving it from /proc/cpuinfo: two parsers of the same machine will
+    // eventually disagree, and then the benchmark and the engine would be reporting
+    // different hardware for the same run.
+    const moksha::CpuFeatures& f = moksha::detect_cpu_features();
+    if (f.brand[0] && f.arch_name[0]) {
+        std::snprintf(p.cpu, sizeof(p.cpu), "%s (%s)", f.brand, f.arch_name);
+    } else if (f.brand[0]) {
+        std::snprintf(p.cpu, sizeof(p.cpu), "%s", f.brand);
+    } else if (f.arch_name[0]) {
+        std::snprintf(p.cpu, sizeof(p.cpu), "%s", f.arch_name);
+    } else {
+        // Fall back to the kernel's own string, and say where it came from.
+        char line[192] = {0};
+        read_first_line_containing("/proc/cpuinfo", "model name", line, sizeof(line));
+        if (!line[0])
+            read_first_line_containing("/proc/cpuinfo", "Hardware", line, sizeof(line));
+        if (line[0]) {
+            char* colon = std::strchr(line, ':');
+            const char* v = colon ? colon + 1 : line;
+            while (*v == ' ' || *v == '\t') ++v;
+            // Bound the source explicitly. At -O1 the compiler can see that `v`
+            // points into a 192-byte buffer and that "%s (procfs)" could therefore
+            // need 201 bytes, so it refuses under -Werror=format-truncation; at -O3
+            // it cannot see that far and the warning does not fire. The build must
+            // not depend on which optimisation level is chosen.
+            // Precision, not a second buffer: "%s" with an explicit maximum field
+            // width tells the compiler exactly how many bytes can be written, so the
+            // warning stops because the truncation is now deliberate and bounded
+            // rather than because a smaller buffer happened to satisfy it.
+            std::snprintf(p.cpu, sizeof(p.cpu), "%.150s (procfs)", v);
+        } else {
+            std::snprintf(p.cpu, sizeof(p.cpu), "unknown");
+        }
+    }
+    p.logical  = f.logical_cpus;
+    p.cores    = f.physical_compute_cores;
+    p.io_cores = f.io_efficiency_cores;
+    p.features[0] = '\0';
+    if (f.has_avx2)      std::strncat(p.features, "avx2 ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_fma3)      std::strncat(p.features, "fma3 ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_f16c)      std::strncat(p.features, "f16c ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_avx_vnni)  std::strncat(p.features, "avx-vnni ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_neon)      std::strncat(p.features, "neon ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_arm_dotprod) std::strncat(p.features, "dotprod ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (f.has_arm_i8mm)  std::strncat(p.features, "i8mm ", sizeof(p.features) - std::strlen(p.features) - 1);
+    if (p.features[0]) p.features[std::strlen(p.features) - 1] = '\0';  // drop trailing space
+    p.revision = MOKSHA_GIT_REVISION;
+    p.build    = MOKSHA_BUILD_FLAGS;
+    return p;
+}
+
+static void print_provenance(const Provenance& p) noexcept {
+    std::printf("  ---- provenance (what measured this) ----\n");
+    std::printf("      cpu      : %s\n", p.cpu);
+    std::printf("      os       : %s\n", p.os);
+    // Rule 1 in practice: an undetermined count prints as "unknown", never 0.
+    if (p.logical > 0) std::printf("      logical  : %u\n", p.logical);
+    else               std::printf("      logical  : unknown\n");
+    if (p.cores > 0)   std::printf("      compute  : %u physical (P+E, SMT deduplicated)\n", p.cores);
+    else               std::printf("      compute  : unknown\n");
+    if (p.io_cores > 0) std::printf("      io-cores : %u\n", p.io_cores);
+    std::printf("      features : %s\n", p.features[0] ? p.features : "none detected");
+    std::printf("      revision : %s\n",
+                (p.revision && p.revision[0]) ? p.revision : "unknown (built outside git)");
+    std::printf("      build    : %s\n",
+                (p.build && p.build[0]) ? p.build : "unknown");
+    std::printf("      note     : timings on a shared or virtualised host are not "
+                "comparable to bare metal.\n");
+}
+
 void print_usage(const char* argv0) {
     std::printf(
         "usage: %s [options]\n"
@@ -747,6 +875,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "moksha-bench: --pp and --tg must be >= 1\n");
         return 2;
     }
+
+    // Provenance goes FIRST, before any number is printed, and on both paths.
+    // A reader who sees a throughput figure must already know what produced it;
+    // printing it afterwards makes it possible to quote the number and drop the
+    // context, which is how benchmarks become fiction.
+    const Provenance prov = collect_provenance();
+    print_provenance(prov);
 
     if (eval_matrix) {
         return run_eval_matrix();
