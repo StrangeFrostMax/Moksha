@@ -249,6 +249,9 @@ struct RequirementSink {
     void (*on_tensor)(void* ctx, const TensorRequirement&) noexcept = nullptr;
     void (*on_group)(void* ctx, const AnyOfGroup&) noexcept          = nullptr;
     void* ctx = nullptr;
+    // Aggregate initialisation order is positional and two of these are function
+    // pointers, so a silent transposition would still compile. It is written out
+    // here rather than left to the reader.
 };
 
 bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& hp,

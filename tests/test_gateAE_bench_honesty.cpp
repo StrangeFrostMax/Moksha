@@ -97,21 +97,52 @@ Run run(const std::string& cmd) {
 // A signal death leaves WIFEXITED false; -1 then means "did not exit normally",
 // which every assertion below treats as a failure rather than as a pass.
 
-std::string find_bench() {
-    // Relative to the working directory the build runs each gate from (the repo
-    // root), which is also how CI invokes them.
-    const char* candidates[] = {
-        "./build/bin/moksha-bench",
-        "../build/bin/moksha-bench",
-        "./build-arm64/bin/moksha-bench",
-        "./build-asan/bin/moksha-bench",
-    };
-    for (const char* c : candidates) {
-        std::FILE* f = std::fopen(c, "rb");
-        if (f) {
-            std::fclose(f);
-            return c;
+bool file_exists(const std::string& p) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
+// Locate moksha-bench.
+//
+// THE ONE PLACE WHERE THIS IS ALLOWED TO LOOK IS NEXT TO THE GATE ITSELF. A first
+// version hardcoded "./build/bin/moksha-bench", which is the Make layout only: the
+// CMake builds put tools in <build>/bin and MSVC adds a Release/ subdirectory and a
+// .exe extension. That version failed on three of the five CI targets, and it failed
+// as "AE0 the binary is present" -- a gate reporting a missing artifact when the
+// artifact was there, which is worse than no gate, because it trains people to
+// ignore the message.
+//
+// Every build system in this repository puts the tools and the gates in the SAME
+// directory, so deriving the directory from argv[0] works for all of them by
+// construction rather than by a list that has to be kept in sync.
+std::string find_bench(const char* argv0) {
+    const char* kName = "moksha-bench";
+
+    auto in_dir = [&](std::string dir) -> std::string {
+        if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
+        for (const char* ext : {"", ".exe"}) {
+            const std::string p = dir + kName + ext;
+            if (file_exists(p)) return p;
         }
+        return {};
+    };
+
+    // 1. The directory holding this executable.
+    std::string self = (argv0 && argv0[0]) ? argv0 : "";
+    const std::size_t slash = self.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        if (const std::string p = in_dir(self.substr(0, slash)); !p.empty()) return p;
+    }
+
+    // 2. Fall back to the layouts the build systems use, for the case where the
+    //    harness runs a gate from a copied location.
+    for (const char* d : {"./build/bin", "../build/bin", "./build-arm64/bin",
+                          "../build-arm64/bin", "./build-asan/bin",
+                          "./build/bin/Release", "./build-win64/bin/Release",
+                          "../build-win64/bin/Release"}) {
+        if (const std::string p = in_dir(d); !p.empty()) return p;
     }
     return {};
 }
@@ -127,10 +158,11 @@ std::string shell_quote(const std::string& s) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc;
     std::printf("Gate AE -- moksha-bench argument handling and result honesty\n");
 
-    const std::string bench = find_bench();
+    const std::string bench = find_bench(argv[0]);
     check(!bench.empty(), "AE0 the moksha-bench binary is present next to the gates");
     if (bench.empty()) {
         std::printf("\nGate AE: the binary was not found, so nothing below could run.\n"

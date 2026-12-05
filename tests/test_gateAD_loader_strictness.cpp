@@ -59,6 +59,7 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -386,7 +387,8 @@ int main() {
         check(g.open(p.c_str(), true, false), "AD10 reader opens the fixture");
         moksha::ModelHParams hp{};
         check(moksha::parse_model_hparams(g, &hp), "AD10 hyper-parameters parse");
-        moksha::BindingSpec spec;
+        auto spec_ptr = std::make_unique<moksha::BindingSpec>();
+        moksha::BindingSpec& spec = *spec_ptr;
         check(moksha::build_binding_spec(g, hp, /*stream_dense_ffn=*/false, &spec),
               "AD10 a declaration is derived from the hyper-parameters");
 
@@ -412,7 +414,8 @@ int main() {
         check(moksha::test::write_synthetic_model_gguf(pd.c_str(), dense_spec()), "AD10 dense fixture written");
         moksha::GgufReader gd;
         moksha::ModelHParams hpd{};
-        moksha::BindingSpec sd;
+        auto sd_ptr = std::make_unique<moksha::BindingSpec>();
+        moksha::BindingSpec& sd = *sd_ptr;
         check(gd.open(pd.c_str(), true, false) && moksha::parse_model_hparams(gd, &hpd) &&
               moksha::build_binding_spec(gd, hpd, false, &sd),
               "AD10 dense declaration built");
@@ -466,13 +469,17 @@ int main() {
 
             moksha::GgufReader g;
             moksha::ModelHParams hp{};
-            moksha::BindingSpec spec;
+            auto spec_ptr = std::make_unique<moksha::BindingSpec>();
+        moksha::BindingSpec& spec = *spec_ptr;
             const bool built = g.open(p.c_str(), true, false) &&
                                moksha::parse_model_hparams(g, &hp) &&
                                moksha::build_binding_spec(g, hp, false, &spec);
             if (!built) { check(false, "AD12 declaration built"); continue; }
 
-            static moksha::ResolvedRequirement res[8000];
+            // Heap, not static or stack: 8000 * ~120 B. This gate is run under
+            // sanitizers on a 1 MiB thread stack in CI.
+            auto res_buf = std::make_unique<moksha::ResolvedRequirement[]>(8000);
+            moksha::ResolvedRequirement* res = res_buf.get();
             const char* detail = nullptr;
             const uint32_t array_bad = moksha::check_binding_spec(g, spec, res, 8000, &detail);
             moksha::RequiredFailure first{};

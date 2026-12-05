@@ -17,7 +17,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build Orthodox C++20 Engine, Tools & Gate Suites (Make)
-        run: make clean && make -j$(nproc)
+        # A build failure must be diagnosable from the checks API, not only from the
+        # raw job log. Capturing to a file (rather than piping) keeps make's own exit
+        # status AND lets every diagnostic be re-emitted as an annotation.
+        run: |
+          set -o pipefail
+          make clean
+          make -j"$(nproc)" > /tmp/build.log 2>&1 || {
+            rc=$?
+            grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -60
+            grep -E 'error:|Error [0-9]|undefined reference' /tmp/build.log | head -25 | while IFS= read -r line; do
+              echo "::error title=build::$line"
+            done
+            exit $rc
+          }
+          grep -vE '^(g\+\+|c\+\+|ar) ' /tmp/build.log | tail -5
 
       - name: Verify Zero AVX-512 (zmm) & Zero AMX Instructions
         run: |
@@ -338,7 +352,14 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
           cmake -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-cmake -j$(nproc)
+          cmake --build build-cmake -j"$(nproc)" > /tmp/cmake.log 2>&1 || {
+            rc=$?
+            tail -60 /tmp/cmake.log
+            grep -E 'error:|undefined reference|FAILED' /tmp/cmake.log | head -25 | while IFS= read -r line; do
+              echo "::error title=cmake-build::$line"
+            done
+            exit $rc
+          }
 
       - name: Execute CTest Gate Matrix & Verify Zero EVEX Drift
         run: |
@@ -384,8 +405,16 @@ jobs:
 
       - name: Build Native ARM64 Engine & Microkernels
         run: |
+          set -o pipefail
           cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-arm64 -j$(nproc)
+          cmake --build build-arm64 -j"$(nproc)" > /tmp/arm.log 2>&1 || {
+            rc=$?
+            tail -60 /tmp/arm.log
+            grep -E 'error:|undefined reference' /tmp/arm.log | head -25 | while IFS= read -r line; do
+              echo "::error title=arm64-build::$line"
+            done
+            exit $rc
+          }
 
       - name: Run Native ARM64 Gate 0..Gate E & Synthetic Roofline Bench
         run: |
