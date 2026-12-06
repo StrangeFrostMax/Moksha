@@ -118,7 +118,13 @@ struct VkPhysicalDeviceMemoryProperties {
 // --- loader -------------------------------------------------------------------
 #if defined(_WIN32)
 void*       g_lib  = nullptr;
-#define VK_SYM(name) GetProcAddress(reinterpret_cast<HMODULE>(g_lib), name)
+// GetProcAddress returns FARPROC, a function pointer of no fixed signature. Exposing
+// that to the call sites forces a function-pointer-to-function-pointer cast, which
+// -Wcast-function-type rejects and MinGW rejects under -Werror. Launder it to void*
+// here -- the conversion the C ABI performs anyway -- so every call site does the
+// one cast that is well-defined. (This exact defect was found by the MinGW CI job
+// added in the same commit as this file's first failing build.)
+#define VK_SYM(name) reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(g_lib), name))
 #else
 void*       g_lib  = nullptr;
 #define VK_SYM(name) dlsym(g_lib, name)

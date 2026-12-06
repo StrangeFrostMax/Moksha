@@ -620,3 +620,121 @@ jobs:
           done
           test "$rc" -eq 0
           file build-android/bin/moksha | grep -E "ARM aarch64"
+
+  # ---------------------------------------------------------------------------
+  # MinGW-w64. Added because a user could not build the Windows binary with
+  # MinGW and had to patch the source to get a working executable: two real
+  # portability defects sat in the tree because this matrix only ever built
+  # Windows with MSVC, which has never been the toolchain people actually use
+  # for a quick Windows build from Git Bash.
+  #
+  #   * topology.cpp read PROCESSOR_RELATIONSHIP::EfficiencyClass, a member
+  #     mingw-w64's headers do not declare. Now selected by constexpr-if on
+  #     __MINGW32__ with a homogeneous-core fallback.
+  #   * two GetProcAddress() results were cast straight from FARPROC to a typed
+  #     function pointer, which -Wcast-function-type rejects and -Werror turns
+  #     fatal. Now routed through void*, which is the conversion the C ABI
+  #     performs anyway.
+  #
+  # This job builds the same artifact the MSVC job builds, from the same
+  # Makefile, and runs the gate suite against it: a successful compile alone
+  # would not have caught either defect being reintroduced in a way that still
+  # compiles on MSVC and not here.
+  # ---------------------------------------------------------------------------
+  windows-x64-mingw:
+    name: Windows x64 (MinGW-w64 GCC, Makefile path)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            make
+            coreutils
+            diffutils
+            git
+
+      - name: Build with MinGW-w64 g++ (-Werror, same flags as the MSVC job)
+        run: |
+          # Capture to a file so the summary line exists even when the build dies
+          # before printing anything about itself.
+          set +e
+          # nproc comes from coreutils, which msys2 does not guarantee. Without
+          # it `make -j""` exits 2 before compiling anything -- measured, 709
+          # bytes of log and rc=2. Fall back to a fixed width so a missing tool
+          # degrades the build rate instead of failing the job.
+          jobs=$(nproc 2>/dev/null || echo 4)
+          make -j"${jobs}" > /tmp/mingw-build.log 2>&1
+          rc=$?
+          bytes=$(wc -c < /tmp/mingw-build.log 2>/dev/null || echo 0)
+          echo "::notice title=mingw-build-summary::rc=${rc} bytes=${bytes}"
+          if [ "$rc" -ne 0 ]; then
+            # Match DIAGNOSTICS, not command lines. The first version of this
+            # filter matched `error ` and so annotated every echoed compile
+            # command -- because each one contains `-Werror` -- and the actual
+            # diagnostic was never emitted. Same failure the linux-x86 job's
+            # comments describe: a filter that matches the wrong thing reports
+            # nothing useful and looks like it reported.
+            n=0
+            while IFS= read -r line; do
+              case "$line" in *-Werror*) continue ;; esac
+              echo "::error::$line"
+              n=$((n + 1))
+              [ "$n" -ge 12 ] && break
+            done < <(grep -aE ': error:|: fatal error|undefined reference|cannot find -l|\*\*\* No rule' /tmp/mingw-build.log)
+            # The whole log as ONE annotation. GitHub caps annotations per step
+            # at ~10 and the log here has been under 1 KB every time, so collapsing
+            # it onto one line is strictly better than tailing: the reason for the
+            # failure has twice been in a line that a tail of 40 rows kept, but that
+            # only reached the raw log, which is not always downloadable.
+            # Command lines are noise here and they crowd out the answer: every
+            # one contains -Werror, and a head-truncated dump of a 12 KB log kept
+            # only compile commands and cut the diagnostic off the end. Drop them,
+            # keep the TAIL, then annotate.
+            diag=$(grep -av -- ' -Werror' /tmp/mingw-build.log | tail -50 | tr -d '\r' | tr '\n' '~')
+            echo "::error title=mingw-diagnostics::${diag:0:6000}"
+            exit "$rc"
+          fi
+          ls -la build/bin/moksha.exe
+
+      - name: Run the gate suite against the MinGW binary
+        # The Makefile names gate binaries without an .exe suffix and has no EXEEXT
+        # mechanism, so a literal `make check` would leave each gate's run to
+        # whatever shell name resolution does on this runner. Each gate is invoked
+        # by its explicit .exe path instead: same set as the `check` recipe, derived
+        # from the Makefile rather than retyped, so a new gate is picked up here
+        # automatically and a missing binary is an error rather than a skip.
+        run: |
+          set +e
+          rc=0
+          gates=$(grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' Makefile | sort -u)
+          total=$(printf '%s\n' "$gates" | wc -l)
+          ran=0
+          for g in $gates; do
+            if [ -f "build/bin/$g.exe" ]; then
+              ran=$((ran + 1))
+              if ! ./build/bin/$g.exe > "/tmp/$g.log" 2>&1; then
+                # Annotate the gate's own verdict line. Printing to the raw log only
+                # made this job report "test_gateP_dualband_wiring failed" with no
+                # reason: the CHECK macro writes "[FAIL] file:line: message" to
+                # stderr, and that text never reached an annotation.
+                why=$(grep -a '\[FAIL\]' "/tmp/$g.log" | head -3 | tr -d '\r' | tr '\n' '~')
+                [ -n "$why" ] || why=$(tail -8 "/tmp/$g.log" | tr -d '\r' | tr '\n' '~')
+                echo "::error title=gate::$g failed ~${why}"
+                rc=1
+              fi
+            else
+              echo "::error title=missing::build/bin/$g.exe was not built"
+              rc=1
+            fi
+          done
+          echo "::notice title=mingw-gates::ran=${ran} of ${total} rc=${rc}"
+          exit $rc

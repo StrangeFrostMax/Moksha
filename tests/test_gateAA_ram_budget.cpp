@@ -56,20 +56,22 @@ void check(bool cond, const char* what) {
 }
 
 // Peak RSS in KiB, or -1 where the platform has no equivalent.
-void reset_hwm() {
+//
+// POSIX-only on purpose, and the reason is worth keeping: the only caller is the
+// fork()-based measurement loop below, which Win32 cannot run (no fork). The
+// Windows arm of hwm_kb() read K32GetProcessMemoryInfo and nothing ever called it
+// -- dead code that MSVC tolerates and MinGW rejects under -Werror=unused-function,
+// which is how the MinGW job found it. The Windows body is deleted rather than
+// #ifdef'd out so the next reader cannot conclude this gate measures peak RSS on
+// Windows. It does not; the gate skips there and says so.
 #if !defined(_WIN32)
+void reset_hwm() {
     // VmHWM never falls, so a baseline taken after other work already includes that work's peak.
     FILE* f = std::fopen("/proc/self/clear_refs", "w");
     if (f) { std::fputs("5", f); std::fclose(f); }
-#endif
 }
 
 long hwm_kb() {
-#if defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS pmc{};
-    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return -1;
-    return static_cast<long>(pmc.PeakWorkingSetSize / 1024);
-#else
     FILE* f = std::fopen("/proc/self/status", "r");
     if (!f) return -1;
     char line[256];
@@ -79,8 +81,8 @@ long hwm_kb() {
     }
     std::fclose(f);
     return v;
-#endif
 }
+#endif  // !_WIN32 -- see the note above: there is no measurement loop on Win32
 
 struct Row {
     unsigned budget_mb;

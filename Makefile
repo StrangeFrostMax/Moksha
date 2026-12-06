@@ -116,7 +116,8 @@ TOOLS := \
 	$(BIN_DIR)/moksha-batch-bench \
 	$(BIN_DIR)/moksha-eval \
 	$(BIN_DIR)/moksha-ppl-trace \
-	$(BIN_DIR)/moksha-vk-probe
+	$(BIN_DIR)/moksha-vk-probe \
+	$(BIN_DIR)/moksha-describe
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
 ifeq ($(UNAME_S),Linux)
@@ -259,6 +260,13 @@ $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
 $(BIN_DIR)/moksha-vk-probe: tools/moksha_vk_probe.cpp
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+# Prints what the engine decided a checkpoint IS, from the header alone. Links
+# libmoksha because it needs the real parse_model_hparams -- a second copy of that
+# logic would describe something other than what the engine runs.
+$(BIN_DIR)/moksha-describe: tools/moksha_describe.cpp $(LIB_MOKSHA)
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
 # OpenAI-compatible HTTP server (POSIX sockets: Linux / Android).
 $(BIN_DIR)/moksha-serve: tools/moksha_serve.cpp $(LIB_MOKSHA)

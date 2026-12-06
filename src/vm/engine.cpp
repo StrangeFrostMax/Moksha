@@ -224,24 +224,34 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
     p.weights_bytes = gguf.file().file_size;
 
     // Looped-Transformer effective depth (parameter count is unchanged by looping)
+    //
+    // n_main_layers, NOT n_layers. A file may declare block_count = N + 1 with the
+    // last block holding the NextN/MTP head (unsloth, bartowski, lmstudio-community
+    // all publish this), and that block carries no decoder weights. Reporting
+    // n_layers here meant a 24-layer Qwen3.5 with an inline MTP head printed
+    // "25 layer passes per token" while the forward pass correctly executed 24 --
+    // the printed depth and the executed depth disagreed, and the reader is
+    // entitled to believe the printed one.
+    const uint32_t n_dec_layers =
+        (hp.n_main_layers > 0 && hp.n_main_layers <= hp.n_layers) ? hp.n_main_layers : hp.n_layers;
     const uint32_t loop_count = (cfg.loop_count > 1u) ? cfg.loop_count : 1u;
     // Same window arithmetic as compile_model_bytecode: explicit [start,end) wins, then
     // the legacy prefix spelling, then the whole stack. Kept in lockstep deliberately --
     // if these two disagree the planner reports an effective depth the engine never runs.
-    uint32_t loop_span = hp.n_layers;
+    uint32_t loop_span = n_dec_layers;
     if (cfg.loop_start > 0u || cfg.loop_end > 0u) {
         uint32_t w0 = cfg.loop_start;
         uint32_t w1 = (cfg.loop_end > 0u) ? (cfg.loop_end - 1u)
-                                          : (hp.n_layers ? hp.n_layers - 1u : 0u);
-        if (w1 >= hp.n_layers) w1 = hp.n_layers ? hp.n_layers - 1u : 0u;
-        if (w0 > w1) { w0 = 0; w1 = hp.n_layers ? hp.n_layers - 1u : 0u; }
+                                          : (n_dec_layers ? n_dec_layers - 1u : 0u);
+        if (w1 >= n_dec_layers) w1 = n_dec_layers ? n_dec_layers - 1u : 0u;
+        if (w0 > w1) { w0 = 0; w1 = n_dec_layers ? n_dec_layers - 1u : 0u; }
         loop_span = (w1 - w0) + 1u;
-    } else if (cfg.loop_mid_layers > 0u && cfg.loop_mid_layers < hp.n_layers) {
+    } else if (cfg.loop_mid_layers > 0u && cfg.loop_mid_layers < n_dec_layers) {
         loop_span = cfg.loop_mid_layers;
     }
     // Effective depth per token = looped passes + trailing layers that run exactly once.
-    const uint32_t trailing = (hp.n_layers > loop_span) ? (hp.n_layers - loop_span) : 0u;
-    p.loop_unroll = (hp.n_layers == 0) ? 1u : ((loop_span * loop_count) + trailing);
+    const uint32_t trailing = (n_dec_layers > loop_span) ? (n_dec_layers - loop_span) : 0u;
+    p.loop_unroll = (n_dec_layers == 0) ? 1u : ((loop_span * loop_count) + trailing);
 
     const uint32_t plan_seq_slots =
         (cfg.n_decode_slots < 1) ? 1u
@@ -751,7 +761,10 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     }
 
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
-    loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
+    // n_main_layers: the MTP block is not a decoder layer. Bindings may override.
+    loop_span_   = bindings_.loop_span ? bindings_.loop_span
+                                        : ((hp_.n_main_layers > 0 && hp_.n_main_layers <= hp_.n_layers)
+                                               ? hp_.n_main_layers : hp_.n_layers);
     loop_first_  = bindings_.loop_first;
     loop_last_   = bindings_.loop_last;
     loop_layer_mode_ = bindings_.loop_layer_mode;
@@ -776,7 +789,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     // Effective depth per token = looped passes + trailing layers that run exactly once.
     // Effective depth per token: the looped window runs loop_count times (block or layer
     // mode -- same instruction count), everything outside it runs once.
-    loop_unroll_ = loop_count_ * loop_span_ + (hp_.n_layers - loop_span_);
+    loop_unroll_ = loop_count_ * loop_span_ +
+                   ((loop_span_ <= hp_.n_layers) ? (hp_.n_layers - loop_span_) : 0u);
     loop_pass_   = 0;
     if (loop_count_ > kMaxLoopPasses) {
         std::snprintf(last_err_, sizeof(last_err_),
