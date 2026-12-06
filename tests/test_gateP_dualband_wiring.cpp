@@ -67,19 +67,37 @@ static unsigned long g_heap_allocs = 0;
 // standalone case where the C version counted=1). operator new is the one hook the
 // compiler cannot route around for C++ allocations.
 //
+// ALL of the replaceable forms are replaced, scalar and array, and that is not
+// belt-and-braces -- it is a measured requirement. Only the scalar form used to be
+// here, and the self-probe below allocates with `new char[64]`, which is
+// operator new[]. On glibc/libstdc++ operator new[] is implemented in terms of
+// operator new, so the scalar override saw it and the probe passed. On Windows the
+// replacement is fine but libstdc++'s operator new[] delegates to its own operator
+// new INSIDE the libstdc++ DLL, so a definition in this executable is shadowed for
+// every array allocation and the count stays at 0. The MinGW CI job failed this
+// gate at P6 -- correctly: the counter really was not observing array allocations
+// there. Defining the array forms removes the delegation step entirely, so the
+// result no longer depends on which way the standard library happens to implement
+// it.
+//
 // The replacement must pair new with delete; GCC's -Wmismatched-new-delete (an error in
 // this tree) flags that pairing, so it is suppressed for exactly these two definitions
 // rather than for the whole file.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-void* operator new(std::size_t n) {
+static void* count_and_allocate(std::size_t n) {
     ++g_heap_allocs;
     void* p = std::malloc(n ? n : 1);
     if (!p) std::abort();
     return p;
 }
+
+void* operator new(std::size_t n) { return count_and_allocate(n); }
+void* operator new[](std::size_t n) { return count_and_allocate(n); }
 void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 #pragma GCC diagnostic pop
 
 namespace {
