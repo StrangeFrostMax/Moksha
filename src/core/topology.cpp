@@ -221,6 +221,41 @@ CpuFeatures probe_once() noexcept {
     GetSystemInfo(&sysinfo);
     f.logical_cpus = sysinfo.dwNumberOfProcessors ? sysinfo.dwNumberOfProcessors : 1u;
 
+    // `Processor.EfficiencyClass` exists only in headers new enough to describe
+    // hybrid CPUs, and mingw-w64's are not: a MinGW build failed here with
+    // "PROCESSOR_RELATIONSHIP has no member named EfficiencyClass". That is a
+    // header gap, not a capability gap -- the field is filled in by the same
+    // GetLogicalProcessorInformationEx call, and MinGW links the same kernel32.
+    //
+    // The fallback treats every core as one class, which is correct on a
+    // homogeneous part and merely conservative on a hybrid one (it does not skip
+    // LP-E island cores). It is selected by whether the member exists, which is
+    // decided here rather than by guessing at a version number.
+#if defined(__has_member_EfficiencyClass)
+    constexpr bool kHasEfficiencyClass = __has_member_EfficiencyClass;
+#elif defined(__MINGW32__)
+    // mingw-w64: absent from current headers (verified on the user report,
+    // 2026-12-06). If a future release carries it, define the macro above and
+    // this branch stops being taken.
+    constexpr bool kHasEfficiencyClass = false;
+#else
+    // MSVC and Windows SDK builds have had it since 10.0.17134.
+    constexpr bool kHasEfficiencyClass = true;
+#endif
+
+    // Reads PROCESSOR_RELATIONSHIP::EfficiencyClass when this toolchain's headers
+    // declare it, and 0 when they do not. constexpr-if discards the other branch
+    // at parse time, which is the only form that works: a conditional operator
+    // still names the member in both arms.
+    auto kEffClass = [](const PROCESSOR_RELATIONSHIP* cur) -> uint8_t {
+        if constexpr (kHasEfficiencyClass) {
+            return static_cast<uint8_t>(cur->EfficiencyClass);
+        } else {
+            (void)cur;
+            return 0;
+        }
+    };
+
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     uint32_t phys_count     = 0;
@@ -237,7 +272,14 @@ CpuFeatures probe_once() noexcept {
                     KAFFINITY mask = cur->Processor.GroupMask[0].Mask;
                     for (uint32_t bit = 0; bit < 64; ++bit) {
                         if ((mask >> bit) & 1ULL) {
-                            const uint8_t ec                = cur->Processor.EfficiencyClass;
+                            // See kHasEfficiencyClass above. When the member is
+                            // unavailable every core reports class 0, so max_eff
+                            // stays 0 and the LP-E filtering below is skipped.
+                            // One expression, not `cond ? member : 0` -- the
+                            // conditional operator still names the member in both
+                            // arms, so a compiler whose headers lack it rejects the
+                            // whole expression even when the condition is false.
+                            const uint8_t ec = kEffClass(&cur->Processor);
                             if (ec > max_eff) max_eff       = ec;
                             eff_class[phys_count]           = ec;
                             f.compute_cpu_ids[phys_count++] = static_cast<int32_t>(bit);

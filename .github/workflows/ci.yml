@@ -620,3 +620,90 @@ jobs:
           done
           test "$rc" -eq 0
           file build-android/bin/moksha | grep -E "ARM aarch64"
+
+  # ---------------------------------------------------------------------------
+  # MinGW-w64. Added because a user could not build the Windows binary with
+  # MinGW and had to patch the source to get a working executable: two real
+  # portability defects sat in the tree because this matrix only ever built
+  # Windows with MSVC, which has never been the toolchain people actually use
+  # for a quick Windows build from Git Bash.
+  #
+  #   * topology.cpp read PROCESSOR_RELATIONSHIP::EfficiencyClass, a member
+  #     mingw-w64's headers do not declare. Now selected by constexpr-if on
+  #     __MINGW32__ with a homogeneous-core fallback.
+  #   * two GetProcAddress() results were cast straight from FARPROC to a typed
+  #     function pointer, which -Wcast-function-type rejects and -Werror turns
+  #     fatal. Now routed through void*, which is the conversion the C ABI
+  #     performs anyway.
+  #
+  # This job builds the same artifact the MSVC job builds, from the same
+  # Makefile, and runs the gate suite against it: a successful compile alone
+  # would not have caught either defect being reintroduced in a way that still
+  # compiles on MSVC and not here.
+  # ---------------------------------------------------------------------------
+  windows-x64-mingw:
+    name: Windows x64 (MinGW-w64 GCC, Makefile path)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+            make
+            diffutils
+            git
+
+      - name: Build with MinGW-w64 g++ (-Werror, same flags as the MSVC job)
+        run: |
+          # Capture to a file so the summary line exists even when the build dies
+          # before printing anything about itself.
+          set +e
+          make -j"$(nproc)" > /tmp/mingw-build.log 2>&1
+          rc=$?
+          bytes=$(wc -c < /tmp/mingw-build.log 2>/dev/null || echo 0)
+          echo "::notice title=mingw-build-summary::rc=${rc} bytes=${bytes}"
+          if [ "$rc" -ne 0 ]; then
+            grep -E 'error:|error |\*\*\*' /tmp/mingw-build.log | head -12 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -40 /tmp/mingw-build.log
+            exit "$rc"
+          fi
+          ls -la build/bin/moksha.exe
+
+      - name: Run the gate suite against the MinGW binary
+        # The Makefile names gate binaries without an .exe suffix and has no EXEEXT
+        # mechanism, so a literal `make check` would leave each gate's run to
+        # whatever shell name resolution does on this runner. Each gate is invoked
+        # by its explicit .exe path instead: same set as the `check` recipe, derived
+        # from the Makefile rather than retyped, so a new gate is picked up here
+        # automatically and a missing binary is an error rather than a skip.
+        run: |
+          set +e
+          rc=0
+          gates=$(grep -oE 'test_(gate[0-9A-Za-z_]+|kv_mrr)' Makefile | sort -u)
+          total=$(printf '%s\n' "$gates" | wc -l)
+          ran=0
+          for g in $gates; do
+            if [ -f "build/bin/$g.exe" ]; then
+              ran=$((ran + 1))
+              if ! ./build/bin/$g.exe > "/tmp/$g.log" 2>&1; then
+                echo "::error title=gate::$g failed"
+                tail -5 "/tmp/$g.log"
+                rc=1
+              fi
+            else
+              echo "::error title=missing::build/bin/$g.exe was not built"
+              rc=1
+            fi
+          done
+          echo "::notice title=mingw-gates::ran=${ran} of ${total} rc=${rc}"
+          exit $rc

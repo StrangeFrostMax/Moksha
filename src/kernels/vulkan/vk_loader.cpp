@@ -54,7 +54,14 @@ bool init_vulkan_uma(VulkanUmaContext* ctx, void* host_arena_base, size_t host_a
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (!lib) return false;
-    auto get_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
+    // FARPROC is a function pointer of unspecified signature, so a direct
+    // function-pointer-to-function-pointer cast is a type-punning conversion that
+    // GCC and Clang warn about under -Wcast-function-type and MinGW rejects
+    // outright. Routing through void* is the standard-safe form: it is the
+    // conversion the C ABI actually performs, and it keeps -Werror quiet on every
+    // compiler without #ifdefs. (Reported as a MinGW build failure 2026-12-06.)
+    auto get_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "vkGetInstanceProcAddr")));
     ctx->lib_handle = reinterpret_cast<void*>(lib);
 #else
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);

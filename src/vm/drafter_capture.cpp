@@ -226,7 +226,10 @@ bool generate_ephemeral_dek(uint32_t out_key[8]) noexcept {
     HMODULE adv = LoadLibraryA("advapi32.dll");
     if (adv) {
         using RtlGenRandomFn = BOOLEAN(WINAPI*)(PVOID, ULONG);
-        auto fn = reinterpret_cast<RtlGenRandomFn>(GetProcAddress(adv, "SystemFunction036"));
+        // Via void* for the same reason as vk_loader.cpp: a direct FARPROC ->
+        // function-pointer cast is rejected by MinGW and warned about by GCC.
+        auto fn = reinterpret_cast<RtlGenRandomFn>(
+            reinterpret_cast<void*>(GetProcAddress(adv, "SystemFunction036")));
         const BOOLEAN ok = fn ? fn(out_key, 32) : FALSE;
         FreeLibrary(adv);
         if (ok) return true;

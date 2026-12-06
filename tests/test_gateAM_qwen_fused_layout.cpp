@@ -220,6 +220,38 @@ int main(int argc, char** argv) {
     check(hp_mtp.n_main_layers == 4,                    "AM6 main layers exclude the MTP block (4)");
     check(hp_mtp.layer_is_gdn(3) == false,              "AM6 block 3 is the attention layer (stride 4)");
 
+    // AM6b: the PLANNED and REPORTED depth must exclude the MTP block.
+    //
+    // This is the assertion that was missing. Until 2026-12-06 the forward pass
+    // correctly executed n_main_layers while plan.loop_unroll and the CLI's
+    // "layer passes/token" line reported n_layers, so a 24-layer Qwen3.5 with an
+    // inline MTP head printed 25. Every gate passed, because no gate compared the
+    // number that is PRINTED against the number that is EVALUATED -- the forward
+    // loop was right and only the statement about it was wrong.
+    {
+        moksha::GgufReader r;
+        moksha::test::SynthModelSpec s = base_spec();
+        s.mtp_block_in_count = true;
+        if (r.open(p_mtp.c_str(), false, true)) {
+            moksha::ModelHParams hp{};
+            if (moksha::parse_model_hparams(r, &hp)) {
+                moksha_mem_plan_t plan{};
+                moksha_config_t cfg;
+                moksha_default_config(&cfg);
+                cfg.max_seq_len = 128;
+                const moksha_status_t st = moksha_plan_memory(p_mtp.c_str(), &cfg, &plan);
+                check(st == MOKSHA_OK, "AM6b the MTP fixture still plans");
+                if (st == MOKSHA_OK) {
+                    check(plan.loop_unroll == hp.n_main_layers,
+                          "AM6b plan.loop_unroll is the DECODER layer count (4), not block_count (5)");
+                    check(plan.loop_unroll != hp.n_layers,
+                          "AM6b plan.loop_unroll does not report the MTP block as a decoder layer");
+                }
+            }
+            r.close();
+        }
+    }
+
     // And it must still run: the MTP block must not be planned as a decoder layer.
     const Run rm = run_model(p_mtp, n_vocab);
     if (!rm.ok) std::printf("  [diag] mtp failed to open/run: %s\n", rm.why);
