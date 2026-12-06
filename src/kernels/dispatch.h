@@ -33,6 +33,7 @@ using DequantRowFn = void (*)(GgmlType w_type, const void* MOKSHA_RESTRICT src_r
 using RmsNormFn = void (*)(float* MOKSHA_RESTRICT dst, const float* MOKSHA_RESTRICT x,
                            const float* MOKSHA_RESTRICT weight, size_t d, float eps) noexcept;
 
+
 // rope_dim == 0 applies RoPE to all head_dim channels; 0 < rope_dim <= head_dim applies partial RoPE
 // to the leading rope_dim channels of each head (Qwen 3.8 Flash, GLM-4.5/5, DeepSeek MLA).
 using RopeInplaceFn = void (*)(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint32_t head_dim,
@@ -60,6 +61,12 @@ struct KernelTable {
     GemvRowsFn    gemv_rows;
     DequantRowFn  dequant_row;
     RmsNormFn     rmsnorm;
+    // Zero-centered twin: same contract, gain is (1 + w) instead of w. Selected per model
+    // (never per element) so a model that does not need it runs the identical hot path.
+    // Every table MUST fill this (scalar tables fill it with the scalar_zc entry, SIMD
+    // tables override it); engine.cpp asserts it is non-null before any model that needs
+    // it, so a forgotten fill is a refusal rather than a silent wrong-gain fallback.
+    RmsNormFn     rmsnorm_zc = nullptr;
     RopeInplaceFn rope_inplace;
     ActFusedFn    act_fused;
     FusedGateUpFn fused_gate_up;
@@ -80,6 +87,7 @@ bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows, const block_q8_K* x
                         const block_q8_0* x_q80, float* y_out, size_t n_rows, size_t k,
                         uint64_t exact_zero_mask) noexcept;
 void avx2_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
+void avx2_rmsnorm_zc(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
 void avx2_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                        uint32_t pos, float freq_base, bool neox_style) noexcept;
 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
@@ -103,6 +111,7 @@ void fill_arm_neon_base_kernels(KernelTable* tbl) noexcept;
 void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept;
 void fill_arm_i8mm_kernels(KernelTable* tbl) noexcept;
 void neon_rmsnorm(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
+void neon_rmsnorm_zc(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept;
 void neon_quantize_row_q8_K(const float* x, block_q8_K* out_q8,
                             size_t k, uint64_t* out_exact_zero_mask, float* out_l2_norm) noexcept;
 void neon_quantize_row_q8_0(const float* x, block_q8_0* out_q8,

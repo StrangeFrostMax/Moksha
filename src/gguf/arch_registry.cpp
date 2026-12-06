@@ -149,6 +149,18 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->has_qk_norm      = true;
         out_hp->gdn_layer_stride = 4; // 3 Gated DeltaNet layers : 1 Full Attention layer
         out_hp->rope_freq_base   = 1000000.0f;
+        // "Following Qwen3-Next, we adopt zero-centered RMSNorm to constrain the growth of
+        // RMSNorm weights. The same formulation is consistently applied to all other
+        // RMSNorm layers used throughout the model." (arXiv:2608.30320, Sec. 2.1.1)
+        //
+        // Applied to the block norms and the per-head QK norms. NOT applied to the GDN
+        // internal ssm_norm or the MLA latent norms: the paper's sentence covers the
+        // transformer's RMSNorm layers, and those two are separate recurrences whose
+        // normalisation the paper does not discuss. Left non-zc deliberately rather than
+        // extrapolated -- if a checkpoint says otherwise, zcr_apply_* switches them.
+        out_hp->zero_centered_rmsnorm = true;
+        out_hp->zcr_apply_block_norm  = true;
+        out_hp->zcr_apply_qk_norm     = true;
     } else if (str_eq(arch, "qwen35") || str_eq(arch, "qwen3_5")) {
         out_hp->family             = ArchFamily::QWEN35;
         out_hp->rope_neox          = true;

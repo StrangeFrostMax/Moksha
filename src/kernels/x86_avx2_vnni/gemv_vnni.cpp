@@ -1035,6 +1035,7 @@ void fill_avx2_kernels(KernelTable* tbl) noexcept {
     tbl->quantize_q8_0  = &avx2_quantize_row_q8_0;
     tbl->gemv_rows      = &avx2_gemv_rows;
     tbl->rmsnorm        = &avx2_rmsnorm;
+    tbl->rmsnorm_zc     = &avx2_rmsnorm_zc;
     tbl->rope_inplace   = &avx2_rope_inplace;
     tbl->act_fused      = &avx2_act_fused;
     tbl->fused_gate_up  = &avx2_fused_gate_up;
@@ -1046,6 +1047,7 @@ void fill_avx_vnni_kernels(KernelTable* tbl) noexcept {
     tbl->quantize_q8_0  = &avx2_quantize_row_q8_0;
     tbl->gemv_rows      = &avx_vnni_gemv_rows;
     tbl->rmsnorm        = &avx2_rmsnorm;
+    tbl->rmsnorm_zc     = &avx2_rmsnorm_zc;
     tbl->rope_inplace   = &avx2_rope_inplace;
     tbl->act_fused      = &avx2_act_fused;
     tbl->fused_gate_up  = &avx2_fused_gate_up;

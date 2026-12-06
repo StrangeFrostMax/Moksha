@@ -17,6 +17,18 @@ enum class RouterFunc : uint8_t {
     SIGMOID = 1
 };
 
+// ArchFamily is a NAMING label for logs, telemetry and chat-template selection.
+//
+// It is NOT a dispatch key, and it was read as one: `grep -c 'family'` showed 20
+// assignments and zero reads outside this file, so a reader (and an earlier review of
+// mine) reasonably concluded Qwen3.8 had dedicated handling. It has a dedicated LABEL.
+// Behaviour comes from the flags set beside each assignment -- rope_neox, has_qk_norm,
+// gdn_layer_stride, gdn_tiled_kv_heads, zero_centered_rmsnorm -- and a family member
+// with no flags behind it is a name, not support.
+//
+// Adding a member here does NOT make an architecture work. test_gateAL_family_is_not_dispatch
+// asserts this property: an arch may be registered without gaining behaviour, and the
+// flags are what a gate must pin.
 enum class ArchFamily : uint8_t {
     UNKNOWN         = 0,
     LLAMA_DENSE     = 1,
@@ -92,6 +104,8 @@ struct PrismHadamardSpec {
 struct ModelHParams {
     static constexpr uint32_t kMaxLayers = 256;
 
+    // A LABEL, not a dispatch key -- see the note above the enum. 20 assignments, 0 reads
+    // outside arch_registry.cpp. Never branch on this to decide behaviour; use the flags.
     ArchFamily family              = ArchFamily::UNKNOWN;
     char       arch[48]            = {0};
     // Filled in when parse_model_hparams() rejects a file for a STRUCTURAL reason
@@ -135,6 +149,24 @@ struct ModelHParams {
     uint32_t   ssm_n_group         = 0; // <arch>.ssm.group_count (QK-head count in Qwen 3.5 / Qwen3-Next)
     bool       gdn_tiled_kv_heads  = false; // true on Qwen 3.5 / Qwen 3.5 MoE: kv_h = v_h % n_k
     uint32_t   nextn_predict_layers = 0;    // Native Qwen 3.5 / DeepSeek NextN MTP block count
+
+    // Zero-centered RMSNorm: the stored weight is a RESIDUAL, so the effective gain is
+    // (1 + w) rather than w. Qwen3.8-Next states this is used on every RMSNorm in the
+    // model ("Following Qwen3-Next, we adopt zero-centered RMSNorm to constrain the
+    // growth of RMSNorm weights", arXiv:2608.30320 Sec. 2.1.1).
+    //
+    // Getting this wrong does not crash and does not produce garbage: a checkpoint
+    // trained with (1 + w) and evaluated with w produces a smooth, plausible, WRONG
+    // model -- the same failure mode as the Falcon-H1 attn_norm gain. It therefore has
+    // to be an explicit, asserted property rather than an assumption either way.
+    bool       zero_centered_rmsnorm = false;
+
+    // Which RMSNorm sites the flag applies to. The paper says "all", but the GDN
+    // internal ssm_norm and the MLA latent norms are separate code paths, so the
+    // in-model norm (pre-attention, pre-FFN, output) and the per-head QK norms are
+    // switched independently and can be enabled from a checkpoint's evidence.
+    bool       zcr_apply_block_norm = true;  // pre-attention / pre-FFN / final output norm
+    bool       zcr_apply_qk_norm    = true;  // per-head QK norms
 
     // Mamba-2 selective scan (Falcon-H1, Nemotron-H). Distinct from the GDN delta rule
     // above: this is S_t = exp(softplus(dt_t) * A) * S_{t-1} + dt_t * x_t (x) B_t with a

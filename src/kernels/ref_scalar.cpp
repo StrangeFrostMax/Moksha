@@ -898,6 +898,27 @@ void scalar_rmsnorm(float* MOKSHA_RESTRICT dst, const float* MOKSHA_RESTRICT x,
     }
 }
 
+// Zero-centered RMSNorm: identical to scalar_rmsnorm except the stored weight is a
+// residual, so the gain is (1 + w). Kept as a SEPARATE entry point rather than a bool
+// argument on the existing one: the hot path must not pay a branch per element, and a
+// separate symbol means the AVX2/NEON twins can be selected at table-build time, so a
+// model that does not need it runs byte-identical code to before.
+void scalar_rmsnorm_zc(float* MOKSHA_RESTRICT dst, const float* MOKSHA_RESTRICT x,
+                       const float* MOKSHA_RESTRICT weight, size_t d, float eps) noexcept {
+    double ss = 0.0;
+    for (size_t i = 0; i < d; ++i) {
+        ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(d)) + eps);
+    if (weight) {
+        for (size_t i = 0; i < d; ++i) dst[i] = x[i] * inv_rms * (1.0f + weight[i]);
+    } else {
+        // No weight at all is not the same as a zero weight: a missing vector must stay a
+        // plain unit gain, not become gain 1.0 everywhere via (1 + nothing).
+        for (size_t i = 0; i < d; ++i) dst[i] = x[i] * inv_rms;
+    }
+}
+
 void scalar_rope_inplace(float* MOKSHA_RESTRICT qk, uint32_t n_heads, uint32_t head_dim,
                          uint32_t rope_dim, uint32_t pos, float freq_base, bool neox_style) noexcept {
     const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
@@ -1002,6 +1023,7 @@ const KernelTable& get_scalar_kernels() noexcept {
         &scalar_gemv_rows,
         &scalar_dequant_row,
         &scalar_rmsnorm,
+        &scalar_rmsnorm_zc,
         &scalar_rope_inplace,
         &scalar_act_fused,
         &scalar_fused_gate_up,

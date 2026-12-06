@@ -201,6 +201,18 @@ static void format_arena_shortfall(char* buf, size_t cap, const moksha::StaticAr
                   what, want, arena.remaining(), arena.capacity(), arena.used());
 }
 
+// Which RMSNorm entry point this model uses, per site kind.
+//
+// Qwen3.8-Next stores zero-centered RMSNorm weights (effective gain 1 + w) on every
+// transformer RMSNorm; everything else stores plain weights (gain w). Applying the wrong
+// one is silent: a smooth, plausible, wrong model, which is the same failure class as the
+// Falcon-H1 attn_norm gain. So the choice is made from an explicit parsed property and
+// asserted non-null, never inferred at the call site.
+//
+// The two kinds are kept separate because the paper's "all RMSNorm layers" sentence
+// covers the transformer norms and the per-head QK norms; the MLA latent norms are a
+// different projection and stay on the plain path unless a checkpoint says otherwise.
+
 bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
                 const moksha_config_t& cfg, ArenaPlanResult* out_plan) noexcept {
     if (!out_plan) return false;
@@ -1670,7 +1682,7 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     const uint32_t ao_dim = hp_.n_heads * vd;
     uint32_t       wo_in  = ao_dim;
 
-    kernels_.rmsnorm(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
+    block_norm_fn()(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
     if (trace::enabled()) {
         trace::tensor_here("h_in_residual", lb.layer_idx, h_in, hp_.d_model);
         trace::tensor_here("attn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
@@ -1883,13 +1895,13 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         if (lb.q_norm_f32) {
             for (uint32_t h = 0; h < hp_.n_heads; ++h) {
                 float* qh = q_buf_ + static_cast<size_t>(h) * kd;
-                kernels_.rmsnorm(qh, qh, lb.q_norm_f32, kd, hp_.rms_eps);
+                qk_norm_fn()(qh, qh, lb.q_norm_f32, kd, hp_.rms_eps);
             }
         }
         if (lb.k_norm_f32) {
             for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
                 float* kptr = k_buf_ + static_cast<size_t>(kh) * kd;
-                kernels_.rmsnorm(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
+                qk_norm_fn()(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
             }
         }
         if (lb.use_rope) {
@@ -2306,8 +2318,8 @@ void MokshaEngine::forward_nextn_step(const float* h_trunk_pre_norm, int32_t nex
     if (!nx.enabled) return;
 
     lookup_token_embd(nx.embed_tokens, nx.embed_hadamard_inv, next_tok, nextn_cat_);
-    kernels_.rmsnorm(nextn_cat_, nextn_cat_, nx.enorm_f32, hp_.d_model, hp_.rms_eps);
-    kernels_.rmsnorm(nextn_cat_ + hp_.d_model, h_trunk_pre_norm, nx.hnorm_f32, hp_.d_model, hp_.rms_eps);
+    block_norm_fn()(nextn_cat_, nextn_cat_, nx.enorm_f32, hp_.d_model, hp_.rms_eps);
+    block_norm_fn()(nextn_cat_ + hp_.d_model, h_trunk_pre_norm, nx.hnorm_f32, hp_.d_model, hp_.rms_eps);
 
     const float* x_eh = prepare_act_for_weights(
         nextn_cat_, 2 * hp_.d_model, nx.eh_proj.hadamard_fwd, false,
@@ -2318,7 +2330,7 @@ void MokshaEngine::forward_nextn_step(const float* h_trunk_pre_norm, int32_t nex
     for (uint32_t i = 0; i < hp_.d_model; ++i) out_h_mtp[i] += proj_out_[i];
 
     const float h_l2 = vec_l2_norm(out_h_mtp, hp_.d_model);
-    kernels_.rmsnorm(ffn_out_, out_h_mtp, nx.block.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+    block_norm_fn()(ffn_out_, out_h_mtp, nx.block.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
     if (!nx.block.is_moe) {
         // Use proj_out_ as output scratch so h_norm_ of the trunk is untouched!
         execute_dense_ffn(nx.layer_idx, nextn_pos, /*is_prefill=*/true, nx.block, ffn_out_, h_l2, proj_out_);
@@ -2352,7 +2364,7 @@ void MokshaEngine::forward_nextn_step(const float* h_trunk_pre_norm, int32_t nex
     }
 
     if (out_logits) {
-        kernels_.rmsnorm(ffn_out_, out_h_mtp, nx.shared_head_norm_f32, hp_.d_model, hp_.rms_eps);
+        block_norm_fn()(ffn_out_, out_h_mtp, nx.shared_head_norm_f32, hp_.d_model, hp_.rms_eps);
         const float* x_hd = prepare_act_for_weights(
             ffn_out_, hp_.d_model, nx.shared_head_head.hadamard_fwd, false,
             ggml_uses_q8_K(nx.shared_head_head.type), ggml_uses_q8_0(nx.shared_head_head.type));
@@ -2495,7 +2507,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
             const bool  tr_ffn      = trace::wants(seq_pos);
             if (tr_ffn) trace::tensor_here("h_pre_ffn", lb.layer_idx, h_cur_, hp_.d_model);
-            kernels_.rmsnorm(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+            block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
             if (tr_ffn) trace::tensor_here("ffn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
             if (dense_store_.is_streamed(lb.layer_idx)) {
                 LayerBindings eff_lb = lb;
@@ -2527,7 +2539,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         if (inst.op == OpCode::LAYER_MOE_FFN) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
-            kernels_.rmsnorm(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+            block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
 
             const float* x_rt = prepare_act_for_weights(
                 h_norm_, hp_.d_model, lb.w_router.hadamard_fwd, false,
@@ -2608,7 +2620,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                 dense_store_.prefetch_first_streamed_layer();
             }
             std::memcpy(h_pre_norm_, h_cur_, hp_.d_model * sizeof(float));
-            kernels_.rmsnorm(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+            block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
             if (out_logits || (cfg_.drafter_log_dir && !cfg_.session_no_log)) {
                 float* dst_l = out_logits ? out_logits : logits_buf_;
                 const float* x_lm = prepare_act_for_weights(
@@ -2697,7 +2709,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
 
                     for (uint32_t b = 0; b < B; ++b) {
                         float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
-                        kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m,
+                        block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m,
                                          eff_lb.ffn_norm_f32, d_m, hp_.rms_eps);
                         if (dm_q8k && need_up_q8k) {
                             kernels_.quantize_q8_K(xn, pf_q8k_ + static_cast<size_t>(b) * dm_q8k, d_m, nullptr, nullptr);
@@ -2751,7 +2763,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                     for (uint32_t b = 0; b < B; ++b) {
                         float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
                         const float h_l2 = vec_l2_norm(hb, hp_.d_model);
-                        kernels_.rmsnorm(h_norm_, hb, eff_lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                        block_norm_fn()(h_norm_, hb, eff_lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                         const uint32_t saved_gs = gen_steps_;
                         gen_steps_ = saved_gs + b;
                         execute_dense_ffn(l, base_pos + b, /*is_prefill=*/false, eff_lb, h_norm_, h_l2, ffn_out_);
@@ -2771,7 +2783,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                 float* hb        = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
                 float* x_in      = pf_ffn_in_ + static_cast<size_t>(b) * hp_.d_model;
                 const float h_l2 = vec_l2_norm(hb, hp_.d_model);
-                kernels_.rmsnorm(x_in, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                block_norm_fn()(x_in, hb, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                 const float* x_rt = prepare_act_for_weights(
                     x_in, hp_.d_model, lb.w_router.hadamard_fwd, false,
                     ggml_uses_q8_K(lb.w_router.type), ggml_uses_q8_0(lb.w_router.type));
@@ -2827,7 +2839,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
     for (uint32_t b = 0; b < B; ++b) {
         const float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
         float* hn_dst   = spec_h_norm_ + static_cast<size_t>(b) * hp_.d_model;
-        kernels_.rmsnorm(hn_dst, hb, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+        block_norm_fn()(hn_dst, hb, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
     }
     const float* lm_x_batch = spec_h_norm_;
     if (bindings_.output_lm_head.hadamard_fwd && hp_.hadamard.enabled) {
@@ -2904,7 +2916,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
             for (uint32_t b = 0; b < B; ++b) {
                 float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
-                kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.attn_norm_f32, d_m, hp_.rms_eps);
+                block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.attn_norm_f32, d_m, hp_.rms_eps);
                 if (trace::wants(base_pos + b)) {
                     trace::tensor("attn_norm_out", l, xn, d_m, base_pos + b);
                 }
@@ -2956,13 +2968,13 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 if (lb.q_norm_f32) {
                     for (uint32_t h = 0; h < hp_.n_heads; ++h) {
                         float* qh = qb + static_cast<size_t>(h) * kd;
-                        kernels_.rmsnorm(qh, qh, lb.q_norm_f32, kd, hp_.rms_eps);
+                        qk_norm_fn()(qh, qh, lb.q_norm_f32, kd, hp_.rms_eps);
                     }
                 }
                 if (lb.k_norm_f32) {
                     for (uint32_t kh = 0; kh < hp_.n_kv_heads; ++kh) {
                         float* kptr = kb + static_cast<size_t>(kh) * kd;
-                        kernels_.rmsnorm(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
+                        qk_norm_fn()(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
                     }
                 }
                 if (trace::wants(base_pos + b)) {
@@ -3065,7 +3077,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
                 for (uint32_t b = 0; b < B; ++b) {
                     float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
-                    kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m, eff_lb.ffn_norm_f32, d_m, hp_.rms_eps);
+                    block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m, eff_lb.ffn_norm_f32, d_m, hp_.rms_eps);
                     if (eff_lb.w_up.hadamard_fwd && hp_.hadamard.enabled) {
                         prism_fwht_forward(xn, had_buf_, d_m, hp_.hadamard.block_size, hp_.hadamard.find_signs(d_m));
                         std::memcpy(xn, had_buf_, d_m * sizeof(float));
@@ -3130,7 +3142,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 float* hb   = pf_h_ + static_cast<size_t>(b) * d_m;
                 float* x_in = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
                 pf_h_l2[b]  = vec_l2_norm(hb, d_m);
-                kernels_.rmsnorm(x_in, hb, lb.ffn_norm_f32, d_m, hp_.rms_eps);
+                block_norm_fn()(x_in, hb, lb.ffn_norm_f32, d_m, hp_.rms_eps);
             }
 
             const bool uma_routed =
@@ -3241,7 +3253,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                 if (dense_store_.enabled()) {
                     dense_store_.prefetch_first_streamed_layer();
                 }
-                kernels_.rmsnorm(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+                block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
                 float* dst_l = out_logits ? out_logits : logits_buf_;
                 const float* x_lm = prepare_act_for_weights(
                     h_norm_, hp_.d_model, bindings_.output_lm_head.hadamard_fwd, false,
@@ -3319,7 +3331,7 @@ void MokshaEngine::apply_loop_boundary(float* h, bool is_final) const noexcept {
     if (loop_renorm_ && bindings_.output_norm_f32) {
         // Bounded residual stream across depth recurrence (Loop Scaling law); the final
         // pass leaves the state untouched so FINAL_LOGITS stays the authority.
-        kernels_.rmsnorm(h, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+        block_norm_fn()(h, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
     }
 }
 
@@ -3776,7 +3788,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                 for (uint32_t sl = 0; sl < W; ++sl) {
                     float*       h     = pf_h_ + static_cast<size_t>(sl) * d_m;
                     const float  h_l2  = vec_l2_norm(h, d_m);
-                    kernels_.rmsnorm(h_norm_, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
+                    block_norm_fn()(h_norm_, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
                     const uint32_t saved_gs = gen_steps_;
                     gen_steps_ = saved_gs + sl;
                     execute_dense_ffn(inst.layer_idx, kv_.slot_pos(sl), /*is_prefill=*/false,
@@ -3808,7 +3820,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                 for (uint32_t sl = 0; sl < W; ++sl) {
                     float*       xn = pf_ffn_in_ + static_cast<size_t>(sl) * d_m;
                     const float* h  = pf_h_ + static_cast<size_t>(sl) * d_m;
-                    kernels_.rmsnorm(xn, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
+                    block_norm_fn()(xn, h, eff.ffn_norm_f32, d_m, hp_.rms_eps);
                 }
                 const uint32_t dm_q8k = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
                 const uint32_t dm_q80 = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
@@ -3873,7 +3885,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                         hp_.d_model * sizeof(float));
             for (uint32_t sl = 0; sl < W; ++sl) {
                 float* h = pf_h_ + static_cast<size_t>(sl) * hp_.d_model;
-                kernels_.rmsnorm(h_norm_, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+                block_norm_fn()(h_norm_, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
                 const float* x_lm = prepare_act_for_weights(
                     h_norm_, hp_.d_model, bindings_.output_lm_head.hadamard_fwd, false,
                     ggml_uses_q8_K(bindings_.output_lm_head.type),
@@ -3895,7 +3907,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
             float*       acc[kMaxBatchSeqs];
             for (uint32_t sl = 0; sl < W; ++sl) {
                 float* h = pf_h_ + static_cast<size_t>(sl) * hp_.d_model;
-                kernels_.rmsnorm(h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model, h,
+                block_norm_fn()(h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model, h,
                                  lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                 xn[sl]  = h_norm_batch_ + static_cast<size_t>(sl) * hp_.d_model;
                 acc[sl] = h;
@@ -3981,13 +3993,13 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
                 if (dense_store_.is_streamed(l)) {
                     // Streamed interior layer: 0 disk I/O! Evaluate RAM-resident Rank-4 Secant Surrogate!
                     if (secant_cnt_[l] > 0) {
-                        kernels_.rmsnorm(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                        block_norm_fn()(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                         eval_dense_secant(l, loop_pass_, h_norm_, ffn_out_);
                         for (uint32_t i = 0; i < hp_.d_model; ++i) d_h[i] += ffn_out_[i];
                     }
                 } else if (lb.w_up.ptr && lb.w_down.ptr) {
                     // Resident Pinned Anchor FFN (Prefix / Strided Interior / Final Alignment Anchor): exact RAM execution!
-                    kernels_.rmsnorm(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                    block_norm_fn()(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                     const bool need_up_q8k = ggml_uses_q8_K(lb.w_up.type) ||
                                              (lb.w_gate.ptr && ggml_uses_q8_K(lb.w_gate.type));
                     const bool need_up_q80 = ggml_uses_q8_0(lb.w_up.type) ||
@@ -4006,7 +4018,7 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
                 }
             } else {
                 // MoE Layer: INV-2 Zero-I/O Self-Drafter (LogicalCache frozen + Resident READY experts only!)
-                kernels_.rmsnorm(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+                block_norm_fn()(h_norm_, d_h, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
                 if (lb.w_up.ptr && lb.w_down.ptr) {
                     const bool need_up_q8k = ggml_uses_q8_K(lb.w_up.type) ||
                                              (lb.w_gate.ptr && ggml_uses_q8_K(lb.w_gate.type));
@@ -4117,7 +4129,7 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
         }
 
         kv_.advance_pos(1);
-        kernels_.rmsnorm(h_norm_, d_h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+        block_norm_fn()(h_norm_, d_h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
         feed_tok             = draft_lm_shortlist_argmax(h_norm_);
         out_draft[drafted++] = feed_tok;
     }
@@ -4156,7 +4168,7 @@ uint32_t MokshaEngine::draft_tokens(int32_t cur_token, uint32_t max_k, int32_t* 
                 ggml_uses_q8_K(bindings_.mtp_proj.type), ggml_uses_q8_0(bindings_.mtp_proj.type));
             parallel_gemv(bindings_.mtp_proj, x_mp, act_q8k_, act_q80_, ffn_out_);
             if (bindings_.mtp_norm_f32) {
-                kernels_.rmsnorm(proj_out_, ffn_out_, bindings_.mtp_norm_f32, hp_.d_model, hp_.rms_eps);
+                block_norm_fn()(proj_out_, ffn_out_, bindings_.mtp_norm_f32, hp_.d_model, hp_.rms_eps);
             } else {
                 std::memcpy(proj_out_, ffn_out_, hp_.d_model * sizeof(float));
             }

@@ -518,6 +518,7 @@ void fill_arm_dotprod_kernels(KernelTable* tbl) noexcept {
     tbl->quantize_q8_0  = &neon_quantize_row_q8_0;
     tbl->gemv_rows      = &arm_dotprod_gemv_rows;
     tbl->rmsnorm        = &neon_rmsnorm;
+    tbl->rmsnorm_zc     = &neon_rmsnorm_zc;
     tbl->rope_inplace   = &neon_rope_inplace;
     tbl->act_fused      = &neon_act_fused;
     tbl->fused_gate_up  = &neon_fused_gate_up;

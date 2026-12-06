@@ -36,6 +36,38 @@ void neon_rmsnorm(float* dst, const float* x, const float* weight, size_t d, flo
     }
 }
 
+// Zero-centered variant: gain is (1 + w).
+void neon_rmsnorm_zc(float* dst, const float* x, const float* weight, size_t d, float eps) noexcept {
+    float32x4_t sum0 = vdupq_n_f32(0.0f);
+    float32x4_t sum1 = vdupq_n_f32(0.0f);
+    size_t i = 0;
+    for (; i + 8 <= d; i += 8) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        sum0 = vfmaq_f32(sum0, v0, v0);
+        sum1 = vfmaq_f32(sum1, v1, v1);
+    }
+    float ss = vaddvq_f32(vaddq_f32(sum0, sum1));
+    for (; i < d; ++i) ss += x[i] * x[i];
+
+    const float scale = 1.0f / std::sqrt(ss / static_cast<float>(d) + eps);
+    const float32x4_t vs   = vdupq_n_f32(scale);
+    const float32x4_t vone = vdupq_n_f32(1.0f);
+    size_t j = 0;
+    if (weight) {
+        for (; j + 4 <= d; j += 4) {
+            const float32x4_t wv = vaddq_f32(vone, vld1q_f32(weight + j));
+            vst1q_f32(dst + j, vmulq_f32(vmulq_f32(vld1q_f32(x + j), vs), wv));
+        }
+        for (; j < d; ++j) dst[j] = x[j] * scale * (1.0f + weight[j]);
+    } else {
+        for (; j + 4 <= d; j += 4) {
+            vst1q_f32(dst + j, vmulq_f32(vld1q_f32(x + j), vs));
+        }
+        for (; j < d; ++j) dst[j] = x[j] * scale;
+    }
+}
+
 void neon_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                        uint32_t pos, float freq_base, bool neox_style) noexcept {
     const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
@@ -366,6 +398,7 @@ void fill_arm_neon_base_kernels(KernelTable* tbl) noexcept {
     tbl->quantize_q8_0  = &neon_quantize_row_q8_0;
     tbl->gemv_rows      = &neon_base_gemv_rows;
     tbl->rmsnorm        = &neon_rmsnorm;
+    tbl->rmsnorm_zc     = &neon_rmsnorm_zc;
     tbl->rope_inplace   = &neon_rope_inplace;
     tbl->act_fused      = &neon_act_fused;
     tbl->fused_gate_up  = &neon_fused_gate_up;
