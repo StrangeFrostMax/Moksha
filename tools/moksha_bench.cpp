@@ -910,6 +910,7 @@ int main(int argc, char** argv) {
     std::printf("  ISA     : AVX2=%d FMA3=%d F16C=%d BMI2=%d AVX_VNNI(VEX256)=%d | Kernel=%s\n",
                 cpu.has_avx2, cpu.has_fma3, cpu.has_f16c, cpu.has_bmi2, cpu.has_avx_vnni, kt.backend_name);
 
+    double gemv_gbps = 0.0;   // read by the DRAM-triad block below
     {
         constexpr size_t K = 2048;
         constexpr size_t M = 512;
@@ -925,15 +926,90 @@ int main(int argc, char** argv) {
         for (int w = 0; w < 10; ++w) {
             kt.gemv_rows(moksha::GgmlType::Q4_K, wq.data(), xf.data(), xq.data(), nullptr, yf.data(), M, K, 0ULL, false);
         }
+        // BEST OF N, not one sample. Measured on a shared 1-core VM, one pass of
+        // this loop reported 9.31, 4.76 and 8.55 GB/s on three identical runs --
+        // a 2x spread from scheduler interference alone. A single sample of this
+        // number is not a measurement and must not be the basis of a roofline
+        // claim; the best of N is the closest available estimate of what the
+        // kernel does when it is not being preempted.
         constexpr int kIters = 200;
-        const uint64_t t0 = moksha::pal::monotonic_ns();
-        for (int it = 0; it < kIters; ++it) {
-            kt.gemv_rows(moksha::GgmlType::Q4_K, wq.data(), xf.data(), xq.data(), nullptr, yf.data(), M, K, 0ULL, false);
+        double best_sec = 0.0;
+        for (int rep = 0; rep < 7; ++rep) {
+            const uint64_t t0 = moksha::pal::monotonic_ns();
+            for (int it = 0; it < kIters; ++it) {
+                kt.gemv_rows(moksha::GgmlType::Q4_K, wq.data(), xf.data(), xq.data(), nullptr, yf.data(), M, K, 0ULL, false);
+            }
+            const double sec = double(moksha::pal::monotonic_ns() - t0) * 1e-9;
+            if (best_sec == 0.0 || sec < best_sec) best_sec = sec;
         }
-        const double sec  = double(moksha::pal::monotonic_ns() - t0) * 1e-9;
+        const double sec  = best_sec;
         const double gbps = (double(M * rb) * double(kIters)) / (sec * 1e9);
         const double gops = (2.0 * double(M * K) * double(kIters)) / (sec * 1e9);
-        std::printf("  Q4_K GEMV (1 thread): %.2f GB/s effective weight BW | %.2f GFLOP/s\n", gbps, gops);
+        gemv_gbps = gbps;
+        std::printf("  Q4_K GEMV (1 thread, best of 7): %.2f GB/s effective weight BW | %.2f GFLOP/s\n", gbps, gops);
+    }
+
+    // ------------------------------------------------------------------------
+    // DRAM triad, the number the GEMV line above has to be read against.
+    //
+    // "Effective weight BW" is bytes of weights divided by wall time, so it can
+    // only ever be a LOWER bound on what the kernel achieved: part of every row
+    // was already in cache. Without a measured ceiling the figure invites the
+    // wrong conclusion -- that the kernel is at roofline when it is at 94% of a
+    // cache-resident ceiling and the real headroom is recomputation, or vice
+    // versa. This is a streaming read whose working set is chosen larger than
+    // any consumer L3, so it is bounded by memory, not by the kernel.
+    //
+    // It is a ceiling for READ bandwidth. Anything measured below it is not
+    // "at roofline"; anything measured above it means the working set fit in
+    // cache and the comparison does not apply.
+    {
+        // 4 buffers of 64 MiB = 256 MiB, well past consumer L3 (<= 32 MiB per CCD
+        // on Zen3, 96 MiB on the X3D parts) and past what a VM slice usually gets.
+        constexpr size_t kBufBytes = 64u << 20;
+        constexpr size_t kN        = kBufBytes / sizeof(float);
+        constexpr int    kIters    = 3;
+        std::vector<float> a(kN, 1.0f), b(kN, 2.0f), c(kN, 0.0f);
+        float* pa = a.data();
+        float* pb = b.data();
+        float* pc = c.data();
+        auto triad_once = [&]() {
+            for (size_t i = 0; i < kN; ++i) pc[i] = pa[i] + 2.0f * pb[i];
+        };
+        triad_once();   // fault the pages in and populate cache before timing
+        double tsec = 0.0;
+        for (int rep = 0; rep < 5; ++rep) {
+            const uint64_t tt0 = moksha::pal::monotonic_ns();
+            for (int it = 0; it < kIters; ++it) triad_once();
+            const double sec = double(moksha::pal::monotonic_ns() - tt0) * 1e-9;
+            if (tsec == 0.0 || sec < tsec) tsec = sec;
+        }
+        // c[i] = a[i] + 2*b[i]: two reads plus one write per element. Both
+        // figures are reported, because the weight-streaming kernel only READS --
+        // comparing it against the read+write total would understate how close it
+        // is to the limit it is actually subject to.
+        const double rd_bytes  = double(kN) * sizeof(float) * 2.0 * double(kIters);
+        const double tot_bytes = double(kN) * sizeof(float) * 3.0 * double(kIters);
+        const double tgbps     = tot_bytes / (tsec * 1e9);
+        const double rgbps     = rd_bytes / (tsec * 1e9);
+        std::printf("  DRAM stream (1 thread, best of 5): %.2f GB/s read+write | %.2f GB/s read | "
+                    "%.0f MiB working set\n", tgbps, rgbps,
+                    double(4 * kBufBytes) / (1024.0 * 1024.0));
+        const double ratio = gemv_gbps / (rgbps > 0.0 ? rgbps : 1.0);
+        // Whether the GEMV microbenchmark above can be memory-bound at all depends
+        // entirely on whether its weights fit in cache, and that is a property of
+        // the fixture (512 rows x 2048 cols of Q4_K), not of the kernel under test.
+        const double gemv_mib = double(512 * 2048 / 256 * 144) / (1024.0 * 1024.0);
+        std::printf("  Q4_K GEMV above streams %.2f MiB of weights -- %s\n", gemv_mib,
+                    gemv_mib < 8.0 ? "L2-RESIDENT, so that figure is a cache throughput, not DRAM"
+                                   : "large enough to reach DRAM");
+        std::printf("  GEMV as a fraction of the read ceiling: %.0f%%%s\n", ratio * 100.0,
+                    ratio > 100.0 ? "  -- above 100%, which is the proof that the GEMV fixture "
+                                    "does not reach DRAM: do not cite it as a memory-bandwidth result"
+                                  : "");
+        std::printf("  A model whose weights do not fit in L3 is bounded by the read ceiling above, "
+                    "not by the GEMV kernel. Optimising instruction selection moves the first number; "
+                    "only prefetch and cache policy move the second.\n");
     }
 
     const std::string synth_file_str = moksha::test::temp_file_path("moksha_bench_synth.gguf");
