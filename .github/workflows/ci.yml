@@ -722,8 +722,13 @@ jobs:
             if [ -f "build/bin/$g.exe" ]; then
               ran=$((ran + 1))
               if ! ./build/bin/$g.exe > "/tmp/$g.log" 2>&1; then
-                echo "::error title=gate::$g failed"
-                tail -5 "/tmp/$g.log"
+                # Annotate the gate's own verdict line. Printing to the raw log only
+                # made this job report "test_gateP_dualband_wiring failed" with no
+                # reason: the CHECK macro writes "[FAIL] file:line: message" to
+                # stderr, and that text never reached an annotation.
+                why=$(grep -a '\[FAIL\]' "/tmp/$g.log" | head -3 | tr -d '\r' | tr '\n' '~')
+                [ -n "$why" ] || why=$(tail -8 "/tmp/$g.log" | tr -d '\r' | tr '\n' '~')
+                echo "::error title=gate::$g failed ~${why}"
                 rc=1
               fi
             else
