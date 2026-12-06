@@ -174,6 +174,9 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
     const uint32_t n_group = hp_.mamba2_n_group ? hp_.mamba2_n_group : 1u;
     const uint32_t d_conv  = hp_.mamba2_d_conv ? hp_.mamba2_d_conv : 4u;
     if (n_head == 0 || d_state == 0 || d_inner == 0 || (d_inner % n_head) != 0) return false;
+    // `taps` below has a fixed extent of 8; d_conv is clamped to [2, 8] at parse time, and
+    // this refuses rather than overrunning if a caller ever builds hparams by hand.
+    if (d_conv < 2 || d_conv > 8) return false;
     const uint32_t head_dim = d_inner / n_head;
     // xBC only. The z slice is NOT convolved: upstream reshapes the conv state to
     // {d_conv-1, d_inner + 2*n_group*d_state} and drops z before it. Folding z in here
@@ -202,7 +205,9 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
     // OLDEST sample and index d_conv-1 multiplies the current one. Indexing the current
     // row at 0 time-reverses the whole convolution -- it still produces finite, plausible
     // numbers, so nothing crashes; the model just answers wrongly.
-    const float* taps[d_conv];
+    // Fixed extent, not `taps[d_conv]`: a variable-length array is not standard C++ and
+    // MSVC/Android NDK reject it. d_conv is validated to <= 8 at parse time.
+    const float* taps[8];
     for (uint32_t t = 0; t < hist; ++t) taps[t] = ring + static_cast<size_t>(t) * conv_dim;
     taps[hist] = xin;                                 // newest sample, last tap
 
