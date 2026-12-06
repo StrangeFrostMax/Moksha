@@ -65,7 +65,8 @@ CORE_SRCS := \
 	src/vm/drafter_capture.cpp \
 	src/vm/bytecode.cpp \
 	src/vm/binding_spec.cpp \
-	src/vm/engine.cpp
+	src/vm/engine.cpp \
+	src/vm/layer_trace.cpp
 
 SERVER_SRCS := \
 	src/server/json.cpp \

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include "src/vm/layer_trace.h"
 
 namespace moksha {
 
@@ -1062,10 +1063,12 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
 
     // FREEZE ARENA! Zero dynamic allocations permitted on the hot path from here onward!
     arena_.freeze();
+    trace::open(hp_);
     return MOKSHA_OK;
 }
 
 void MokshaEngine::close() noexcept {
+    trace::close();
     if (arena_.capacity() > 0) {
         moksha_stats_t snap;
         get_stats(&snap);
@@ -1581,6 +1584,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     uint32_t       wo_in  = ao_dim;
 
     kernels_.rmsnorm(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
+    if (trace::enabled()) {
+        trace::tensor_here("h_in_residual", lb.layer_idx, h_in, hp_.d_model);
+        trace::tensor_here("attn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
+    }
 
     if (lb.is_mla) {
         // ====================================================================
@@ -2358,8 +2365,12 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             if (dense_store_.enabled()) {
                 dense_store_.on_enter_layer_attn(lb.layer_idx);
             }
+            const bool tr = trace::wants(seq_pos);
+            if (tr) trace::tensor_here("h_layer_in", lb.layer_idx, h_cur_, hp_.d_model);
             execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
+            if (tr) trace::tensor_here("attn_out", lb.layer_idx, proj_out_, hp_.d_model);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
+            if (tr) trace::tensor_here("h_after_attn", lb.layer_idx, h_cur_, hp_.d_model);
             continue;
         }
 
@@ -2395,7 +2406,10 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         if (inst.op == OpCode::LAYER_DENSE_FFN) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
+            const bool  tr_ffn      = trace::wants(seq_pos);
+            if (tr_ffn) trace::tensor_here("h_pre_ffn", lb.layer_idx, h_cur_, hp_.d_model);
             kernels_.rmsnorm(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+            if (tr_ffn) trace::tensor_here("ffn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
             if (dense_store_.is_streamed(lb.layer_idx)) {
                 LayerBindings eff_lb = lb;
                 if (dense_store_.acquire_layer(lb.layer_idx, &eff_lb.w_gate.ptr, &eff_lb.w_up.ptr,
@@ -2409,13 +2423,16 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                         update_dense_secant(lb.layer_idx, loop_pass_, h_norm_, ffn_out_);
                     }
                     for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
+                    if (tr_ffn) trace::tensor_here("h_after_ffn", lb.layer_idx, h_cur_, hp_.d_model);
                 }
             } else {
                 if (dense_store_.enabled() && dense_store_.is_pinned(lb.layer_idx)) {
                     stats_.physical_slot_hits++;
                 }
                 execute_dense_ffn(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, ffn_out_);
+                if (tr_ffn) trace::tensor_here("ffn_out", lb.layer_idx, ffn_out_, hp_.d_model);
                 for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += ffn_out_[i];
+                if (tr_ffn) trace::tensor_here("h_after_ffn", lb.layer_idx, h_cur_, hp_.d_model);
             }
             continue;
         }
@@ -2550,8 +2567,14 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
 
         for (uint32_t b = 0; b < B; ++b) {
             float* hb = pf_h_ + static_cast<size_t>(b) * hp_.d_model;
+            // Trace only the armed position. The batched prefill handles every earlier
+            // prompt token; the reference is compared at one position only.
+            const bool tr_fin = trace::wants(base_pos + b);
+            if (tr_fin) trace::tensor("h_layer_in", l, hb, hp_.d_model, base_pos + b);
             execute_layer_attention(lb, base_pos + b, hb, proj_out_);
+            if (tr_fin) trace::tensor("attn_out", l, proj_out_, hp_.d_model, base_pos + b);
             for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
+            if (tr_fin) trace::tensor("h_after_attn", l, hb, hp_.d_model, base_pos + b);
             // The lookahead moved below, after the shared expert, for the same reason as
             // the decode path: it must see h_attn + shared_out.
         }
@@ -2759,6 +2782,9 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
     for (uint32_t b = 0; b < B; ++b) {
         lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv,
                           chunk_tokens[b], pf_h_ + static_cast<size_t>(b) * d_m);
+        if (trace::wants(base_pos + b)) {
+            trace::tensor("embd", 0, pf_h_ + static_cast<size_t>(b) * d_m, d_m, base_pos + b);
+        }
         record_token_history(chunk_tokens[b]);
     }
 
@@ -2792,6 +2818,9 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             for (uint32_t b = 0; b < B; ++b) {
                 float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
                 kernels_.rmsnorm(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.attn_norm_f32, d_m, hp_.rms_eps);
+                if (trace::wants(base_pos + b)) {
+                    trace::tensor("attn_norm_out", l, xn, d_m, base_pos + b);
+                }
                 if (lb.wq.hadamard_fwd && hp_.hadamard.enabled) {
                     prism_fwht_forward(xn, had_buf_, d_m, hp_.hadamard.block_size, hp_.hadamard.find_signs(d_m));
                     std::memcpy(xn, had_buf_, d_m * sizeof(float));
@@ -2849,6 +2878,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                         kernels_.rmsnorm(kptr, kptr, lb.k_norm_f32, kd, hp_.rms_eps);
                     }
                 }
+                if (trace::wants(base_pos + b)) {
+                    trace::tensor("k_pre_rope", l, kb, hp_.n_kv_heads * kd, base_pos + b);
+                    trace::tensor("q_pre_rope", l, qb, hp_.n_heads * kd, base_pos + b);
+                }
                 if (lb.use_rope) {
                     rope_inplace_scaled(kernels_, qb, hp_.n_heads, kd, hp_.rope_dim,
                                         base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
@@ -2856,8 +2889,16 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                                         base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
                 }
 
+                if (trace::wants(base_pos + b)) {
+                    trace::tensor("q_post_rope", l, qb, hp_.n_heads * kd, base_pos + b);
+                    trace::tensor("k_post_rope", l, kb, hp_.n_kv_heads * kd, base_pos + b);
+                    trace::tensor("v_pre_kv", l, vb, hp_.n_kv_heads * vd, base_pos + b);
+                }
                 kv_.store_kv(l, base_pos + b, kb, vb);
                 kv_.attention_decode(l, base_pos + b, kernels_, pool_, qb, aob);
+                if (trace::wants(base_pos + b)) {
+                    trace::tensor("attn_heads", l, aob, ao_dim, base_pos + b);
+                }
 
                 if (lb.wq_has_interleaved_gate) {
                     const float* z    = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
@@ -2900,8 +2941,15 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
         } else {
             for (uint32_t b = 0; b < B; ++b) {
                 float* hb = pf_h_ + static_cast<size_t>(b) * d_m;
+                // Trace the armed position only: earlier prompt tokens are compared
+                // elsewhere against a reference's single-pass prefill, which is different
+                // arithmetic, so dumping them would measure the schedule and not the math.
+                const bool tr_b = trace::wants(base_pos + b);
+                if (tr_b) trace::tensor("h_layer_in", l, hb, d_m, base_pos + b);
                 execute_layer_attention(lb, base_pos + b, hb, proj_out_);
+                if (tr_b) trace::tensor("attn_out", l, proj_out_, d_m, base_pos + b);
                 for (uint32_t i = 0; i < d_m; ++i) hb[i] += proj_out_[i];
+                if (tr_b) trace::tensor("h_after_attn", l, hb, d_m, base_pos + b);
             }
         }
 
@@ -3063,6 +3111,10 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                                       float* out_logits) noexcept {
     if (!tokens || n_tokens == 0) return MOKSHA_ERR_INVALID_ARG;
     if (kv_.seq_len() + n_tokens > kv_.max_seq_len()) return MOKSHA_ERR_OUT_OF_MEMORY;
+
+    if (trace::enabled()) {
+        trace::arm(static_cast<uint32_t>(kv_.seq_len()) + n_tokens - 1u);
+    }
 
     const uint64_t t0      = pal::monotonic_ns();
     const bool     has_nx  = bindings_.nextn.enabled && cfg_.enable_speculative;

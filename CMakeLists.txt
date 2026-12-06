@@ -79,6 +79,7 @@ set(MOKSHA_SRCS
     src/vm/bytecode.cpp
     src/vm/binding_spec.cpp
     src/vm/engine.cpp
+    src/vm/layer_trace.cpp
 )
 
 if(WIN32)
