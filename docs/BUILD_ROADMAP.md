@@ -212,7 +212,7 @@ the CI matrix. Current state: **42/42 suites passing**. They are **executed** on
 | P | `test_gateP_dualband_wiring` | Dual-band KV planner: calibration, clamping, 0 heap allocs across a window |
 | Q | `test_gateQ_sidecar_planes` | `.moksha.bp` Plane-0/Plane-1 demand upgrade; p0-only is lossy |
 | R | `test_gateR_dynamic_depth` | Dynamic depth: off is bit-identical, the gate is reachable, a skip still writes KV, prefill never exits |
-| S | `test_gateS_checkpoint_contract` | No checkpoint is silently half-run: unknown architectures and half-populated blocks are refused, and the refusal names the tensor |
+| S | `test_gateS_checkpoint_contract` | No checkpoint is silently half-run: unknown architectures and half-populated blocks are refused, and the refusal names the tensor. **S7**: sparse-attention `deepseek32`/`deepseek41` refused by name rather than run as full attention |
 | T | `test_gateT_forward_eviction` | Forward (next-use) expert eviction: inert by default, wired to the router lookahead, and residency-only (logits bit-identical) |
 | AF | `test_gateAF_yardstick` | The quality instrument is valid and **seen to fail**: reproduces the published weight-RMSE ladder through the real kernels, and is checked by construction against a mutated fixture |
 | AG | `test_gateAG_binder` | Finding F1 is closed as a *class*: every `moksha_config_t` field must appear in the Binder manifest, every declared reachability is checked against `tools/moksha_cli.cpp` and `tools/moksha_serve.cpp`, and no gap may be left unexplained. A new knob that ships without declaring itself fails the build |

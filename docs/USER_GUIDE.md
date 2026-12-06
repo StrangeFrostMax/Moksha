@@ -1559,14 +1559,20 @@ original weights. If Moksha "made it work", it would be inventing the missing no
 
 ### 26.5 Verified
 
-`Gate S` (`tests/test_gateS_checkpoint_contract.cpp`), 6 checks:
+`Gate S` (`tests/test_gateS_checkpoint_contract.cpp`), 10 checks:
 
 * **S1** an unregistered architecture is refused, not defaulted;
 * **S2** attention presenting without `attn_norm` is refused;
 * **S3** an incomplete recurrent group is refused;
 * **S4** the refusal names the offending tensor;
 * **S5** the bare `ffn_norm` spelling is accepted and is **bit-identical** (`max |Δlogit| = 0.0`);
-* **S6** a complete, registered checkpoint still loads — no over-rejection.
+* **S6** a complete, registered checkpoint still loads — no over-rejection;
+* **S7** the two architectures whose attention is *sparse by construction* —
+  `deepseek32` (V3.2-Exp) and `deepseek41` (V4.1) — are **refused**, and the refusal names
+  the lightning indexer. Both used to match the `deepseek2` prefix and run as ordinary MLA
+  with full attention over a checkpoint trained to run top-k attention: every
+  `blk.N.indexer_*` tensor loaded and read by nothing. A different function, not a slower
+  one. Verified per tag by breaking one branch at a time.
 
 Two bugs were found in the gate itself while writing it, both of which would have made it pass
 for the wrong reason: a GGUF string rename that changed the byte length (silently corrupting the
@@ -1625,6 +1631,10 @@ complete dense file and a complete MoE file each report **nothing**.
 * The contract table covers the two shapes seen so far. A novel hybrid (e.g. one whose recurrent
   part is not triggered by `ssm_in.weight`) would still slip through; the general defence is
   refusing unknown architectures, which is now in place.
+* **Sparse-attention models are refused, not run.** `deepseek32` and `deepseek41` need a
+  lightning indexer to choose top-k KV per token; this engine has no indexer and computes
+  full attention. Implementing it is the only way to run those checkpoints, and it is
+  beyond a loader change.
 
 ---
 

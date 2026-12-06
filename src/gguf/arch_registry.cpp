@@ -269,7 +269,48 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
                (str_starts(arch, "deepseek") && (str_contains(model_name, "V4") || str_contains(model_name, "v4")))) {
         out_hp->family      = ArchFamily::DEEPSEEK_V4;
         out_hp->router_func = RouterFunc::SIGMOID;
-    } else if (str_starts(arch, "deepseek2") || str_starts(arch, "deepseek3") || str_eq(arch, "deepseek")) {
+    } else if (str_eq(arch, "deepseek32") || str_eq(arch, "deepseek41")) {
+        // ------------------------------------------------------------------
+        // LASER / sparse attention: REFUSE, do not approximate.
+        //
+        // `deepseek32` is DeepSeek-V3.2-Exp, and `deepseek41` is V4.1. Both are
+        // MLA + MoE whose attention is *sparse by construction*: a lightning indexer
+        // scores every past position and only the top-k are attended to. The tensors
+        // that implement it are NOT optional decoration:
+        //
+        //   blk.N.indexer_proj.weight       [n_embd,   indexer_n_head]
+        //   blk.N.indexer_attn_k.weight     [n_embd,   indexer_head_size]
+        //   blk.N.indexer_attn_q_b.weight   [q_lora,   indexer_n_head*head_size]
+        //   blk.N.indexer_k_norm.weight     [indexer_head_size]
+        //   blk.N.indexer_k_norm.bias       [indexer_head_size]
+        //
+        // This engine has no indexer and no sparse KV selection. Before this branch it
+        // also had no case for either tag, so BOTH fell into the `deepseek2` prefix
+        // match, loaded as an ordinary MLA model, and ran FULL attention over a
+        // checkpoint trained to run top-k attention. That is not a slower answer, it is
+        // a different function: the model would attend to positions it has learned to
+        // ignore, using a KV cache the indexer was supposed to prune.
+        //
+        // The tensor audit (Gate AN) would name those five tensors per layer, which is
+        // why this is visible at all -- but a warning is the wrong instrument for a
+        // known-wrong computation. A refused load is recoverable; a confident wrong
+        // answer is not. This is the same judgement as `falcon-h1`, made before the file
+        // runs rather than after.
+        //
+        // V4 (no `.1`) is a different architecture and is handled above, not here.
+        std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
+                      "architecture '%s' uses a lightning indexer to select sparse KV "
+                      "(blk.N.indexer_*); this engine computes full attention only, so "
+                      "running it would attend to positions the model was trained to "
+                      "ignore. Refused rather than approximated -- use llama.cpp for this "
+                      "checkpoint", arch);
+        return false;
+    } else if (str_starts(arch, "deepseek2") || str_starts(arch, "deepseek3") ||
+               str_eq(arch, "deepseek")) {
+        // V2, V3 and the (invented but harmless) `deepseek3` alias: MLA with FULL
+        // attention. V3.2 drops the full attention for an indexer, which is why the two
+        // tags that do are refused by the branch above instead of being matched here by
+        // prefix -- the prefix match is exactly how `deepseek32` used to run wrong.
         out_hp->family = ArchFamily::DEEPSEEK_V2_3;
         if (str_starts(arch, "deepseek3")) out_hp->router_func = RouterFunc::SIGMOID;
     } else if (str_eq(arch, "flint") || str_eq(arch, "flint_moe") || str_starts(arch, "flint")) {

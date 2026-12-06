@@ -809,6 +809,26 @@ and agreed. The fixture flag `gdn_real_geometry` makes that case representable; 
 opt-in precisely so the other 40 gates' fixtures stay byte-identical (an earlier
 unconditional version silently rewrote them and broke AF, G, H and J).
 
+#### Gate S7 — sparse attention is refused, not approximated
+
+`deepseek32` is DeepSeek-V3.2-Exp and `deepseek41` is V4.1. Both are MLA + MoE whose
+attention is **sparse by construction**: a lightning indexer
+(`blk.N.indexer_proj` / `indexer_attn_k` / `indexer_attn_q_b` / `indexer_k_norm`) scores
+every past position and only the top-k are attended to.
+
+Neither tag had a case in the registry, so both matched the `deepseek2` **prefix** and ran
+as an ordinary MLA model — every indexer tensor bound into the arena and read by nothing,
+full attention over a checkpoint trained to run top-k attention, no warning. That is a
+different function, not a slower one. Gate AN names the tensors; for a *known* wrong
+computation a warning is the wrong instrument, so both tags now refuse with the mechanism
+in the message.
+
+S7 patches `general.architecture` in a good fixture to each tag in turn (length-preserving
+header rewrite) and requires `MOKSHA_ERR_UNSUPPORTED_ARCH` **and** the word `indexer` in the
+refusal. Mutation-tested one tag at a time: dropping `deepseek41` from the branch fails
+only the `deepseek41` check; dropping `deepseek32` fails only the `deepseek32` one. Both
+reverted.
+
 #### Gate AN — a file that loads is not a file that was fully read
 
 `tests/test_gateAN_tensor_accounting.cpp`, **24 checks, rc=0**.
