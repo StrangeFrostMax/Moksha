@@ -652,7 +652,7 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             mingw-w64-x86_64-gcc
@@ -671,10 +671,23 @@ jobs:
           bytes=$(wc -c < /tmp/mingw-build.log 2>/dev/null || echo 0)
           echo "::notice title=mingw-build-summary::rc=${rc} bytes=${bytes}"
           if [ "$rc" -ne 0 ]; then
-            grep -E 'error:|error |\*\*\*' /tmp/mingw-build.log | head -12 | while IFS= read -r line; do
+            # Match DIAGNOSTICS, not command lines. The first version of this
+            # filter matched `error ` and so annotated every echoed compile
+            # command -- because each one contains `-Werror` -- and the actual
+            # diagnostic was never emitted. Same failure the linux-x86 job's
+            # comments describe: a filter that matches the wrong thing reports
+            # nothing useful and looks like it reported.
+            n=0
+            while IFS= read -r line; do
+              case "$line" in *-Werror*) continue ;; esac
               echo "::error::$line"
-            done
-            tail -40 /tmp/mingw-build.log
+              n=$((n + 1))
+              [ "$n" -ge 12 ] && break
+            done < <(grep -aE ': error:|: fatal error|undefined reference|cannot find -l|\*\*\* No rule' /tmp/mingw-build.log)
+            # Unconditional context: if the grep above matched nothing, these
+            # lines are what the job has to work with.
+            echo "---- first 40 log lines ----"
+            head -40 /tmp/mingw-build.log
             exit "$rc"
           fi
           ls -la build/bin/moksha.exe
