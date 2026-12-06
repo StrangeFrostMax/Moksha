@@ -1,4 +1,5 @@
 #include "src/kv/kv_cache.h"
+#include "src/vm/layer_trace.h"
 #include "src/core/topology.h"
 #include <cmath>
 #include <cstring>
@@ -213,8 +214,10 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
 
     // Recompute B and C AFTER convolution: upstream convolves the whole xBC block and
     // then views B/C out of the result, so the conv output is what the scan consumes.
-    scratch_m2_.resize(static_cast<size_t>(conv_dim));
+    // +d_inner for the pre-gate scan output, kept only so the trace can report it.
+    scratch_m2_.resize(static_cast<size_t>(conv_dim) + d_inner);
     float* conv_out = scratch_m2_.data();
+    float* scan_raw = conv_out + conv_dim;
     for (uint32_t ch = 0; ch < conv_dim; ++ch) {
         float acc = conv_b ? conv_b[ch] : 0.0f;
         for (uint32_t t = 0; t < d_conv; ++t) {
@@ -233,6 +236,8 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
         std::memcpy(ring + static_cast<size_t>(hist - 1) * conv_dim, xin,
                     static_cast<size_t>(conv_dim) * sizeof(float));
     }
+
+    trace::tensor_here("m2_conv_silu", layer, conv_out, conv_dim);
 
     const float* const cb_x = conv_out;                                   // x
     const float* const cb_B = conv_out + d_inner;                         // B
@@ -266,9 +271,13 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
             // -- silu applies to z, NOT to the scan output. Applying it to the scan output
             // instead is a different function and was the last discrepancy here.
             const float zz = z[dim];
+            scan_raw[dim] = yv;   // pre-gate, for the trace only
             out[dim] = (zz / (1.0f + std::exp(-zz))) * yv;
         }
     }
+
+    trace::tensor_here("m2_scan_pre_gate", layer, scan_raw, d_inner);
+    trace::tensor_here("m2_out", layer, out, d_inner);
 
     // --- optional grouped RMS norm (no weight => no norm, per upstream) --------------
     if (norm) {

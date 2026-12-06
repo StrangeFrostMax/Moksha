@@ -851,6 +851,86 @@ mutation-proved.
 
 ---
 
+### H7 — Falcon-H1 correctness: the tensor-diff instrument (and what it found)
+
+| | |
+| :--- | :--- |
+| **Status** | **Instrument landed. Root cause narrowed to layer 0, not yet fixed** |
+| **Supersedes** | The "correlate the logits" method used in H5 and in the deep dive |
+
+Two rounds of H5 debugging compared *logits*: Pearson correlation 0.6518, argmax rank,
+single-logit deltas. None of those localise a fault. What was missing was the first tensor at
+which the two implementations stop agreeing. This adds that.
+
+#### The instrument
+
+- `MOKSHA_TRACE_LAYER=<path>` makes the engine dump per-layer tensor summaries from the layer
+  walk (`src/vm/layer_trace.cpp`). Zero cost when unset — one pointer test per hook.
+- The reference dumps the same summaries from llama.cpp's own graph via `cb_eval`, which
+  reaches **every** intermediate node (1,495 tensors for this model).
+- `scripts/trace_compare.py` classifies each difference as `MATCH`, `PERMUTED`,
+  `SAME NORM` or `DIFFERENT`. The classification matters: "max|diff| = 0.47" cannot tell a
+  wrong norm scale from a rotated head layout, and guessing between them is what costs rounds.
+- It dumps **one position** — the newest token of the first prefill. Earlier prompt tokens go
+  down the batched path, whose arithmetic differs in shape from a reference's single pass.
+
+#### Two harness bugs it immediately exposed in *itself*
+
+Both worth recording, because both produced confident-looking wrong answers first:
+
+1. **Column convention.** llama.cpp's per-head tensors are `[head_dim, n_head]`, so their last
+   column is the last *head*; per-token tensors are `[d_model, n_tok]`, where it is the last
+   *token*. Reading both as tokens compared head 7 against head 0 and made a working rotation
+   look broken. Now discriminated by second-axis width and recorded in the dump.
+2. **Batched-path coverage.** The decode walk and the prompt's last token take different code
+   paths. Hooks placed only in the decode walk produced an empty trace, twice.
+
+#### What it established
+
+The divergence begins at **layer 0** and exists *before* RoPE:
+
+| layer 0 tensor | llama.cpp l2 | Moksha l2 | verdict |
+| :--- | ---: | ---: | :--- |
+| `attn_norm` (normed input) | 22.6271 (RMS 1.000000) | 14.8572 (RMS 0.6566) | **DIFFERENT** |
+| `Qcur` pre-RoPE | 5.968 | 2.596 | DIFFERENT |
+| `Kcur` pre-RoPE | 317.0 | 378.6 | DIFFERENT |
+| `Vcur` post-RoPE | 9.812 | 9.841 | SAME NORM, different values |
+
+Every normed tensor in llama.cpp's graph measures **RMS 1.000000**; the file's own
+`blk.0.attn_norm.weight` measures RMS **0.6387**. That 0.64 is what Moksha applies and what
+llama.cpp appears not to.
+
+#### The ablation, and why the obvious fix is WRONG
+
+Patching `blk.0.attn_norm.weight` to a constant **2.0** left llama.cpp's `attn_norm-0` node
+**bit-identical** (`l2 = 22.62708912` both runs, identical min/max). The tensor appears inert.
+
+So binding a unit gain in its place was the obvious move. **It was tried, and it made the
+output strictly worse** — from plausible-but-wrong text to token salad. It has been reverted.
+
+That contradiction is unresolved, and the honest reading is that the ablation and the source
+disagree with each other:
+
+- `src/llama-graph.cpp:2047` multiplies by `mw` whenever it is non-NULL, and the Falcon-H1
+  graph passes `model.layers[il].attn_norm`, which **is** created with
+  `TENSOR_NOT_REQUIRED` absent — i.e. required. By that reading the weight *is* applied.
+- The ablation says its value has no effect.
+
+Possible explanations, none yet tested: the patched tensor is not the one the graph binds; the
+dump reads a node the multiply does not feed; or the two runs coincidentally agree because the
+weight enters somewhere that cancels. **This is the next experiment**: dump
+`layer.attn_norm`'s *data pointer and content* from inside the reference build, and confirm
+whether the 2.0 survived loading, rather than inferring it from a node downstream.
+
+#### Why this is progress rather than another swing
+
+The search space is a single tensor at a single layer, with a reproducible diff and a
+classifier. It is no longer 24 layers, 168 tensors and a correlation coefficient. And the
+instrument is permanent: any future architecture mismatch gets the same treatment in one run
+instead of two rounds.
+
+---
+
 ## 2. Unverified — code exists, has never executed
 
 These are not bugs. They are **unproven**, and no document in this repo may claim them as measured.
