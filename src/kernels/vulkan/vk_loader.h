@@ -8,6 +8,19 @@ namespace moksha {
 
 class ThreadPool;
 
+// --- VkStructureType values this subsystem uses --------------------------------
+// Hand-typed, because the tree has no Vulkan headers and takes no SDK dependency
+// (AGENTS_VULKAN.md §3). They live in the header rather than in the .cpp so that
+// Gate AO can assert them against the Khronos registry -- a constant nothing can
+// address is a constant nothing can check.
+//
+// This one earned its name: until Gate AO, vk_uma_ctx.cpp chained 1000072001 into
+// a VkBufferCreateInfo. That value is VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+// the buffer one is 1000072000. Both structures are 24 bytes with identical layout,
+// so the mistake type-checked, passed every device-free gate, and could only have
+// been surfaced by a validation layer -- which this tree does not run.
+constexpr uint32_t kVkStructureTypeExternalMemoryBufferCreateInfo = 1000072000u;
+
 // ============================================================================
 // Zero-SDK Dynamic Vulkan 1.3 UMA Loader, SPIR-V Compute Pipeline & COPE
 // Dynamically probes libvulkan.so.1 / vulkan-1.dll at runtime without requiring

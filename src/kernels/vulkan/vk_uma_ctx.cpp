@@ -11,6 +11,7 @@ namespace moksha {
 
 namespace {
 
+
 using PFN_vkVoidFunction = void (*)();
 using VkInstance         = void*;
 using VkPhysicalDevice   = void*;
@@ -124,7 +125,8 @@ struct VkComputePipelineCreateInfo {
 };
 
 struct VkExternalMemoryBufferCreateInfo {
-    uint32_t    sType;       // 1000072001 = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO
+    uint32_t    sType;       // 1000072000 = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO
+                             // (was documented as 1000072001, which is the IMAGE one -- see Gate AO)
     const void* pNext;
     uint32_t    handleTypes; // 0x80 = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 };
@@ -407,8 +409,15 @@ bool build_vulkan_uma_compute_pipeline(VulkanUmaContext* ctx, PFN_vkGetInstanceP
     get_queue(dev, ctx->compute_queue_family, 0, &ctx->compute_queue);
 
     // 1. Zero-Copy Host-Pointer Import of StaticArena via coherent VK_EXT_external_memory_host!
+    //
+    // VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO is 1000072000. This was
+    // 1000072001 until Gate AO -- that value is *_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, and
+    // it was being chained into a VkBufferCreateInfo. Both structures have identical
+    // (sType, pNext, handleTypes) layout, so it compiled, passed every device-free gate,
+    // and was invisible without a driver: the chain declared an image while creating a
+    // buffer. Gate AO now pins this table against the Khronos registry.
     VkExternalMemoryBufferCreateInfo ext_bci{};
-    ext_bci.sType       = 1000072001u;
+    ext_bci.sType       = kVkStructureTypeExternalMemoryBufferCreateInfo;
     ext_bci.handleTypes = 0x80u;
 
     VkBufferCreateInfo bci{};

@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 42/42 verification suites (Gate 0 .. Gate AN)
+make check                            # 43/43 verification suites (Gate 0 .. Gate AO)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -1476,7 +1476,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 42/42 and `make check-asan` 42/42 pass with this gate in the matrix.
+`make check` 43/43 and `make check-asan` 43/43 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1580,7 +1580,7 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 42/42 and `make check-asan` 42/42.
+`make check` 43/43 and `make check-asan` 43/43.
 
 ### 26.6 The half-read file: tensors nothing asked for (v1.11)
 
