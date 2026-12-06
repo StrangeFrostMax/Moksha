@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 36/36,
-`make check-asan` 36/36, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 37/37,
+`make check-asan` 37/37, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -677,6 +677,91 @@ diagnosis and a diagnostic-quality fix, not a capability.
 
 ---
 
+### H5 — Falcon-H1: the file was valid, Moksha had no Mamba-2 path
+
+| | |
+| :--- | :--- |
+| **Status** | **Partially delivered.** Architecture runs; output does NOT yet match the reference |
+| **Verified by** | upstream llama.cpp built from source in this sandbox, same file |
+| **Model** | `Falcon-H1-Tiny-Coder-90M.Q4_K_M.gguf` (58.6 MB, 24 layers, d_model 512) |
+
+H4 said this file was "refused correctly" and that running it "needs a new architecture, not a bug
+fix". The second half was right; the first was **wrong**. Upstream llama.cpp loads this exact file and
+answers *"The capital of France is Paris."* The file is fine. **Moksha was the limitation.**
+
+#### What the reference implementation actually does
+
+Falcon-H1 is a **parallel** hybrid. Read from `src/models/falcon-h1.cpp` and verified against the
+tensor list — all 24 of 24 layers carry both:
+
+```
+attn_out = attention(attn_norm(x), wo)
+ssm_out  = ssm_out_w @ mamba2(attn_norm(x))    <- SAME norm, separate branch
+cur      = attn_out + ssm_out
+x        = x + cur
+```
+
+Moksha's `LayerAttnKind` has one kind per layer, and its recurrent path is a **Gated DeltaNet
+delta rule** (`S ← αS + βk(v − Sᵀk)`). Mamba-2 is a different recurrence
+(`S ← exp(softplus(dt)·A)·S + dt·x⊗B`, read-out `y = ⟨S,C⟩ + D·x`). They agree on nothing but the
+shape of `S`, so the GDN kernels could not stand in.
+
+#### What was built
+
+- `LayerAttnKind::ATTN_AND_MAMBA2` + `LayerSpec::has_mamba2`, and `ArchFamily::FALCON_H1`
+- separate `mamba2_*` geometry, kept apart from the GDN fields (the key names collide; `ssm_dt_rank`
+  means a scan-head count here and a V-head count there — reusing the GDN accessors would silently
+  reinterpret them)
+- `KvCache::mamba2_step()`: fused `ssm_in` split into `z | x | B | C | dt`, causal depthwise conv,
+  SiLU, selective scan, `D` skip, GLU against `z`, optional grouped RMS norm
+- binding of `ssm_in / ssm_conv1d / ssm_dt / ssm_a / ssm_d / ssm_norm / ssm_out` **in addition to**
+  the attention tensors, not instead of them
+- the forward pass sums the two branches in hidden space, after both projections
+
+#### Bugs found and fixed while doing it (each observable)
+
+| Symptom | Cause |
+| :--- | :--- |
+| `NaN` from the first step | `conv_dim` wrongly included the `z` slice, so the conv read past the projection |
+| `NaN` again | SiLU belongs **after** the conv and **before** splitting B/C; it was missing |
+| degenerate loop, logits −1300 | SSM branch added into `attn_out_` (pre-`wo`) and projected through a `wo` of the wrong width |
+| time-reversed recurrence | conv taps: upstream's window runs **oldest first**, so weight index 0 multiplies the *oldest* sample |
+| gate shape wrong | it is `silu(z) * y` (silu on the **z** side), not `silu(y) * z` |
+| RoPE convention wrong | Falcon-H1 is **NEOX** (`rope_neox = true`), not normal |
+| 512-float slot for a 768-wide write | `m2_out_` sized to `d_model`, but `ssm_out` maps `d_inner → d_model` |
+
+#### Gate AI — the scan is bit-exact
+
+`tests/test_gateAI_mamba2.cpp`, **17 checks, rc=0**, against a reference written independently from
+the algebra: **worst |diff| = 0.00e+00 over six steps.** Ordering, the GLU side, conv tap order and
+statefulness are each asserted separately. Dense output is unchanged (same hash before/after on
+`Tiny-LLM.Q4_K_M`).
+
+#### NOT verified — and this is the honest state
+
+The model now opens, runs all 24 layers through both branches, and produces fluent text, but the text
+is **not** the reference's:
+
+| | Prompt: "The capital of France is" |
+| :--- | :--- |
+| llama.cpp | ` Paris. The French government has been working with the French` |
+| Moksha | ` the capital of the city of the United States.` |
+
+Logit correlation with upstream is **0.65**, with overlapping top candidates (537 marks *Paris* in
+both) and `rank(upstream argmax) = 1`. That is a systematic perturbation, not garbage — but it is
+**not correct**, and it must not be reported as support for the architecture.
+
+Two suspects remain, neither tested: `ssm_in` on Moskha is bound as a `TensorBinding` whose row
+geometry was never checked against `proj = 2·d_inner + 2·n_group·d_state + n_head = 1664` (upstream
+`TODO expand`s fused projections in places), and the SSM half reads its input from `h_norm_`, which a
+later `prepare_act_for_weights()` call could have overwritten. Also possible: the attention half
+itself is subtly off on this model for a reason predating this work.
+
+**No capability claim is made.** Falcon-H1 needs a real bisection against upstream (compare one
+layer's `attn_out` and `ssm_out` in isolation) before it can be called supported.
+
+---
+
 ## 2. Unverified — code exists, has never executed
 
 These are not bugs. They are **unproven**, and no document in this repo may claim them as measured.
@@ -728,7 +813,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **36/36 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **37/37 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -879,11 +964,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 36/36 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 37/37 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 36/36 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 37/37 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

@@ -156,7 +156,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateAE_bench_honesty \
 	$(BIN_DIR)/test_gateAF_yardstick \
 	$(BIN_DIR)/test_gateAG_binder \
-	$(BIN_DIR)/test_gateAH_embed_stream
+	$(BIN_DIR)/test_gateAH_embed_stream \
+	$(BIN_DIR)/test_gateAI_mamba2
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -298,6 +299,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAE_bench_honesty
 	$(BIN_DIR)/test_gateAF_yardstick
 	$(BIN_DIR)/test_gateAG_binder
+	$(BIN_DIR)/test_gateAI_mamba2
 	$(BIN_DIR)/test_gateAH_embed_stream
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.

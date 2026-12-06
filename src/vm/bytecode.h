@@ -74,6 +74,18 @@ struct LayerBindings {
     const float*        ssm_dt_bias_f32  = nullptr; // [n_kv_heads]
     const float*        ssm_norm_f32     = nullptr; // [v_head_dim]
 
+    // Mamba-2 selective scan (Falcon-H1 parallel hybrid). Bound IN ADDITION to the
+    // attention weights above on the same layer, which is what ATTN_AND_MAMBA2 means.
+    bool                has_mamba2       = false;
+    TensorBinding       ssm_in_m2;                  // [d_inner + 2*n_group*d_state + n_head, d_model]
+    const float*        ssm_conv1d_m2    = nullptr; // [d_conv, conv_dim]
+    const float*        ssm_conv1d_b_m2  = nullptr; // [conv_dim]
+    const float*        ssm_dt_bias_m2   = nullptr; // [n_head]
+    const float*        ssm_a_m2         = nullptr; // [n_head]  (scalar decay per head)
+    const float*        ssm_d_m2         = nullptr; // [n_head]
+    const float*        ssm_norm_m2      = nullptr; // [d_inner/n_group, n_group], optional
+    TensorBinding       ssm_out_m2;                 // [d_model, d_inner]
+
     const float*        ffn_norm_f32     = nullptr;
     TensorBinding       w_gate;                     // Dense FFN or Shared Expert gate
     TensorBinding       w_up;                       // Dense FFN or Shared Expert up

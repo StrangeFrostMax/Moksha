@@ -9,6 +9,8 @@
 #include "src/kv/kv_fetch.h"
 #include "src/kv/turbo_roto_kv.h"
 
+#include <vector>
+
 namespace moksha {
 
 // ============================================================================
@@ -250,6 +252,17 @@ public:
     }
 
     // Test/debug introspection (Gate G9 slot-isolation and layout checks).
+    // One Mamba-2 scan step for a parallel-hybrid layer. Advances the persistent state and
+    // writes the SSM branch output; the caller ADDS it to the attention branch output.
+    //   h_t = exp(softplus(dt_b[h] + dt_t[h]) * A[h]) * h_{t-1} + dt * x_t (x) B_t
+    //   y_t = <h_t, C_t> + D[h] * x_t
+    // `xbc` is the fused ssm_in projection output laid out
+    //   [ z(d_inner) | x(d_inner) | B(n_group*d_state) | C(n_group*d_state) | dt(n_head) ]
+    // exactly as upstream splits it. Returns false if this layer is not a Mamba-2 layer.
+    bool mamba2_step(uint32_t layer, const float* xbc, const float* conv_w, const float* conv_b,
+                     const float* a, const float* d, const float* norm, const float* dt_bias,
+                     float* out) noexcept;
+
     uint32_t cap_debug(uint32_t l) const noexcept { return (l < n_kv_layers_) ? layer_caps_[l] : 0u; }
     size_t   off_debug(uint32_t l) const noexcept { return (l < n_kv_layers_) ? layer_pos_offsets_[l] : 0u; }
     uint32_t active_slot_debug() const noexcept { return slot_; }
@@ -323,6 +336,7 @@ private:
     moksha_kv_mode_t v_mode_            = MOKSHA_KV_ROTO4;
     bool             use_exact_islands_ = false;
     uint32_t         n_kv_layers_       = 0;
+    uint32_t         n_m2_layers_       = 0; // layers carrying a Mamba-2 scan (parallel hybrid)
     uint32_t         n_attn_layers_     = 0;
     uint32_t         n_gdn_layers_      = 0;
     uint32_t         max_seq_len_       = 0;
@@ -366,6 +380,19 @@ private:
     size_t*          layer_pos_offsets_ = nullptr; // Prefix sum of layer_caps_
     int32_t*         attn_layer_slot_   = nullptr; // Compacted index [0..n_attn_layers_-1] or -1
     int32_t*         gdn_layer_slot_    = nullptr; // Compacted index [0..n_gdn_layers_-1] or -1
+    int32_t*         mamba2_layer_slot_ = nullptr; // Compacted index for ATTN_AND_MAMBA2 layers or -1
+
+    // Mamba-2 selective-scan state, separate from the GDN matrices above. Layout per slot:
+    //   [0, ssm_floats)                     S  = {d_state, d_inner}      row-major [i1][i]
+    //   [ssm_floats, ssm_floats + conv_fl)  conv ring = {d_conv-1, conv_dim} [t][ch]
+    //   [.., + x_fl)                        last xBC (post-conv, pre-silu) for the ring
+    float*           mamba2_state_      = nullptr;
+    size_t           mamba2_ssm_floats_ = 0; // d_state * d_inner
+    size_t           mamba2_conv_floats_ = 0;
+    size_t           mamba2_x_floats_   = 0;
+    size_t           mamba2_tot_floats_ = 0;
+    uint32_t         mamba2_conv_dim_   = 0;
+    std::vector<float> scratch_m2_;         // conv output, grown on first use
 
     uint8_t*         k_pool_            = nullptr;
     uint8_t*         v_pool_            = nullptr;

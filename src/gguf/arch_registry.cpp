@@ -74,8 +74,11 @@ struct TensorContract {
 };
 
 static const char* const kAttnRequires[]   = {"attn_norm.weight"};
-static const char* const kSsmRequires[]    = {"ssm_conv1d.weight", "ssm_alpha.weight",
-                                              "ssm_a", "ssm_norm.weight", "ssm_out.weight"};
+// Deliberately excludes `ssm_alpha.weight` and `ssm_norm.weight`: both are TENSOR_NOT_REQUIRED
+// in upstream llama.cpp's falcon-h1 loader, and this exact checkpoint (which upstream runs
+// and answers with) has neither. Demanding them rejected a valid file. What remains is the
+// set without which a recurrent block genuinely cannot be evaluated at all.
+static const char* const kSsmRequires[]    = {"ssm_conv1d.weight", "ssm_a", "ssm_out.weight"};
 
 static const TensorContract kLayerContracts[] = {
     // Attention without its pre-norm cannot be computed: the residual stream entering
@@ -88,7 +91,7 @@ static const TensorContract kLayerContracts[] = {
     // NOTE: this does not by itself prove a registered architecture actually *runs* the
     // SSM path -- that is a property of the selected family. It does guarantee the file
     // is not silently half-populated.
-    {"ssm_in.weight", kSsmRequires, 5,
+    {"ssm_in.weight", kSsmRequires, 3,
      "recurrent block present but incomplete"},
 };
 
@@ -201,6 +204,18 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->family    = ArchFamily::INTELLIGENT_MOE;
         out_hp->rope_neox = true;
         if (str_eq(arch, "dots1")) out_hp->router_func = RouterFunc::SIGMOID;
+    } else if (str_eq(arch, "falcon-h1") || str_eq(arch, "falcon_h1")) {
+        // PARALLEL hybrid: every block runs full attention AND a Mamba-2 selective scan and
+        // adds the results. Verified against upstream llama.cpp, which loads this exact
+        // checkpoint and answers "The capital of France is Paris." -- so the file is valid
+        // and the earlier refusal was ours, not the file's.
+        //
+        // This is registered only because the Mamba-2 path below actually executes. A name
+        // in this chain without a working scan would be precisely the silent-wrong-answer
+        // case this function's comment warns about.
+        out_hp->family    = ArchFamily::FALCON_H1;
+        out_hp->act_kind  = ActKind::SWIGLU; // Falcon-H1 FFN is gate/up/down + SiLU
+        out_hp->rope_neox = true;  // "pairs of head values are offset by n_rot/2" (llama-model.cpp)
     } else if (str_eq(arch, "llama") || str_eq(arch, "mistral")) {
         out_hp->family = ArchFamily::LLAMA_DENSE;
     } else if (str_eq(arch, "mixtral")) {
@@ -329,6 +344,25 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
 
     make_key(key, sizeof(key), arch, "ssm.group_count");
     out_hp->ssm_n_group = get_u32_or(gguf, key, 0);
+
+    // Mamba-2 geometry, kept separate from the GDN fields above. On Falcon-H1 the same
+    // key names carry Mamba-2 meaning, and reusing the GDN accessors would silently
+    // reinterpret them (ssm_dt_rank there is a V-head count, here a scan-head count).
+    if (out_hp->family == ArchFamily::FALCON_H1) {
+        out_hp->mamba2_d_inner = out_hp->ssm_d_inner;
+        out_hp->mamba2_d_state = out_hp->ssm_d_state;
+        out_hp->mamba2_n_head  = out_hp->ssm_dt_rank;
+        out_hp->mamba2_n_group = out_hp->ssm_n_group ? out_hp->ssm_n_group : 1u;
+        out_hp->mamba2_d_conv  = out_hp->gdn_conv_kernel;
+        make_key(key, sizeof(key), arch, "ssm.norm_eps");
+        out_hp->mamba2_norm_eps = get_f32_or(gguf, key, 0.0f);
+        // The GDN path keys off ssm_dt_rank being non-zero; leaving it set would route
+        // this model into the delta-rule kernels, which compute something else entirely.
+        out_hp->ssm_dt_rank = 0;
+        out_hp->ssm_d_inner = 0;
+        out_hp->ssm_d_state = 0;
+        out_hp->gdn_layer_stride = 0;
+    }
 
     make_key(key, sizeof(key), arch, "nextn_predict_layers");
     out_hp->nextn_predict_layers = get_u32_or(gguf, key, 0);
@@ -582,6 +616,16 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
                 ls.attn_kind      = LayerAttnKind::SLIDING_WINDOW;
                 ls.sliding_window = out_hp->swa_window;
             }
+        }
+
+        // Falcon-H1: attention and Mamba-2 coexist in every block. This must be decided
+        // BEFORE the GDN test below, which would otherwise claim the layer (it triggers on
+        // ssm_in.weight) and drop attention on the floor.
+        if (out_hp->family == ArchFamily::FALCON_H1 && layer_tensor_exists(gguf, l, "ssm_in.weight")) {
+            ls.attn_kind  = LayerAttnKind::ATTN_AND_MAMBA2;
+            ls.has_mamba2 = true;
+            ls.use_rope   = true; // the attention half still uses RoPE
+            continue;
         }
 
         const bool has_gdn_tensors =
