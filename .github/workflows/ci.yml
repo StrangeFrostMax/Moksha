@@ -658,6 +658,7 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-make
             make
+            coreutils
             diffutils
             git
 
@@ -666,7 +667,12 @@ jobs:
           # Capture to a file so the summary line exists even when the build dies
           # before printing anything about itself.
           set +e
-          make -j"$(nproc)" > /tmp/mingw-build.log 2>&1
+          # nproc comes from coreutils, which msys2 does not guarantee. Without
+          # it `make -j""` exits 2 before compiling anything -- measured, 709
+          # bytes of log and rc=2. Fall back to a fixed width so a missing tool
+          # degrades the build rate instead of failing the job.
+          jobs=$(nproc 2>/dev/null || echo 4)
+          make -j"${jobs}" > /tmp/mingw-build.log 2>&1
           rc=$?
           bytes=$(wc -c < /tmp/mingw-build.log 2>/dev/null || echo 0)
           echo "::notice title=mingw-build-summary::rc=${rc} bytes=${bytes}"
