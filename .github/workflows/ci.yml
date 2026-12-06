@@ -695,7 +695,12 @@ jobs:
             # it onto one line is strictly better than tailing: the reason for the
             # failure has twice been in a line that a tail of 40 rows kept, but that
             # only reached the raw log, which is not always downloadable.
-            echo "::error title=mingw-log::$(tr -d '\r' < /tmp/mingw-build.log | tr '\n' '~' | cut -c1-6000)"
+            # Command lines are noise here and they crowd out the answer: every
+            # one contains -Werror, and a head-truncated dump of a 12 KB log kept
+            # only compile commands and cut the diagnostic off the end. Drop them,
+            # keep the TAIL, then annotate.
+            diag=$(grep -av -- ' -Werror' /tmp/mingw-build.log | tail -50 | tr -d '\r' | tr '\n' '~')
+            echo "::error title=mingw-diagnostics::${diag:0:6000}"
             exit "$rc"
           fi
           ls -la build/bin/moksha.exe
