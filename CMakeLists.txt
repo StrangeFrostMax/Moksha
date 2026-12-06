@@ -234,6 +234,7 @@ foreach(t
     test_gateAG_binder
     test_gateAH_embed_stream
     test_gateAI_mamba2
+    test_gateAJ_plan_honesty
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

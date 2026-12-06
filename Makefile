@@ -158,7 +158,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateAF_yardstick \
 	$(BIN_DIR)/test_gateAG_binder \
 	$(BIN_DIR)/test_gateAH_embed_stream \
-	$(BIN_DIR)/test_gateAI_mamba2
+	$(BIN_DIR)/test_gateAI_mamba2 \
+	$(BIN_DIR)/test_gateAJ_plan_honesty
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -302,9 +303,16 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAG_binder
 	$(BIN_DIR)/test_gateAI_mamba2
 	$(BIN_DIR)/test_gateAH_embed_stream
+	$(BIN_DIR)/test_gateAJ_plan_honesty
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
+	@# The memory-measurement harness, same principle. rss.sh exists because a REFUSED
+	@# run has a LOWER peak RSS than a working one, so an unguarded "RSS vs budget"
+	@# table silently means "the run died" -- docs/RAM_FLOOR_VS_STRATA.md published
+	@# such a table. Its guard is asserted here, not trusted: see
+	@# docs/MEMORY_ANALYSIS_10ROUNDS.md Round 11.
+	./rss.sh --selftest
 
 # -j is not a luxury here. This target rebuilds every gate binary in a separate
 # tree, and the recursive make inherited NO job control, so 35 gates compiled one

@@ -49,6 +49,14 @@ public:
     uint8_t* base() const noexcept { return base_; }
     size_t   used() const noexcept { return offset_; }
     size_t   capacity() const noexcept { return capacity_; }
+    // Free bytes left. A refused allocation is only diagnosable if the reader can see
+    // how far short it fell: "out of arena" plus "asked for N B, had M B left, capacity C"
+    // is a one-line fix, while "out of arena" alone is a bisection. See oom_detail().
+    size_t   remaining() const noexcept { return (capacity_ > offset_) ? (capacity_ - offset_) : 0; }
+    // The last allocation that failed: bytes asked for (0 if the failure was structural,
+    // e.g. an overflow check) and alignment. Populated only on failure.
+    size_t   failed_bytes() const noexcept { return fail_bytes_; }
+    size_t   failed_align() const noexcept { return fail_align_; }
 
 private:
     uint8_t* base_     = nullptr;
@@ -56,6 +64,8 @@ private:
     size_t   offset_   = 0;
     bool     frozen_   = false;
     bool     oom_      = false;
+    size_t   fail_bytes_ = 0;
+    size_t   fail_align_ = 0;
 };
 
 } // namespace moksha

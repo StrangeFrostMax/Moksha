@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 37/37,
-`make check-asan` 37/37, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 38/38,
+`make check-asan` 38/38, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -730,6 +730,34 @@ shape of `S`, so the GDN kernels could not stand in.
 | RoPE convention wrong | Falcon-H1 is **NEOX** (`rope_neox = true`), not normal |
 | 512-float slot for a 768-wide write | `m2_out_` sized to `d_model`, but `ssm_out` maps `d_inner → d_model` |
 
+#### Gate AJ — the memory plan must be honest about itself
+
+`tests/test_gateAJ_plan_honesty.cpp`, **22 checks, rc=0**. Added after one afternoon of
+measuring found five defects that were all the same defect: the plan said something the
+allocator did not do.
+
+| check | property | proved able to fail by |
+|---|---|---|
+| AJ1 | `AUTO` and explicit `RESIDENT` produce the same plan (same resolved regime) | restoring the `mapped_base != nullptr` test → 2 checks red |
+| AJ2 | a budget reported as `fits` never refuses to open | making `fits` ignore the budget → 1 red |
+| AJ3 | a budget shortfall never blames the checkpoint | removing the arena-oom branch → `Missing attn_output/ssm_out on layer 2` |
+| AJ4 | streaming weights imply the plan reports `PAGED_ASYNC` | (no fix yet; pins the regime switch) |
+| AJ5 | the published terms add up (`floor == KV + scratch`) | — |
+
+The headline fix: `plan_arena` decided whether weights were mapped from
+`gguf.file().mapped_base != nullptr`, which under the default `MOKSHA_IO_AUTO` is always
+null because the file is opened unmapped so the regime can be resolved first. The planner
+therefore budgeted a full in-arena copy of every weight tensor while `open()` mapped the
+file: **103.88 MiB resident planned vs 32.00 MiB delivered**, and the pessimistic plan was
+the default. Reports and refusals were corrected with it; **peak RSS did not change**
+(85 MiB at ctx 4096 before and after) because the arena is mapped lazily. Full write-up and
+the two rounds of this analysis that were themselves wrong:
+`docs/MEMORY_ANALYSIS_10ROUNDS.md` (Addendum).
+
+**AJ3's first version was wrong and passed with the bug present** — it probed a single
+budget under the hard floor, which always hits Gate F0, whose message was already good. It
+now sweeps the band between the floor and the requirement and requires a refusal there.
+
 #### Gate AI — the scan is bit-exact
 
 `tests/test_gateAI_mamba2.cpp`, **17 checks, rc=0**, against a reference written independently from
@@ -982,7 +1010,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **37/37 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **38/38 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -1133,11 +1161,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 37/37 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 38/38 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 37/37 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 38/38 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

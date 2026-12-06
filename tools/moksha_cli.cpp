@@ -172,6 +172,35 @@ void print_plan(const moksha_mem_plan_t& p, const char* model_path) {
                 mib(p.arena_capacity_bytes));
     std::printf("  Estimated need   : %8.2f MiB  (planner estimate, fudge factors included)\n",
                 mib(p.required_bytes));
+    // The plan's own arithmetic, printed rather than inferred. Before this existed the
+    // safety margin was the largest single term in the reservation and appeared nowhere,
+    // `required_bytes` excluded it while `arena_capacity_bytes` included it, and the fit
+    // verdict was therefore wrong across a band as wide as the margin -- a band that also
+    // appeared nowhere. Both are now on the page.
+    {
+        const double mib_u = 1.0 / (1024.0 * 1024.0);
+        std::printf("    of which      : scratch %8.2f MiB | ring %8.2f MiB (%ux %8.2f MiB)"
+                    " | safety margin %8.2f MiB\n",
+                    p.scratch_bytes * mib_u,
+                    p.ring_bytes * mib_u,
+                    p.pingpong_ring_depth,
+                    p.slot_stride_bytes * mib_u,
+                    p.safety_margin_bytes * mib_u);
+        std::printf("    hard floor    : %8.2f MiB  (KV + scratch; Gate F0 refuses below this)\n",
+                    p.min_required_bytes * mib_u);
+        // `Estimated need` is the planner's conservative sizing figure; the arena is sized
+        // from the same `need`, so the two move together and this gap is a RESERVE, not a
+        // failure threshold. It was printed as a "verdict band ... may disagree with
+        // reality" and that was wrong: after the resolved-regime fix, every budget from 66
+        // to 130 MiB on the 90M fixture opens, including both edges of the band. A warning
+        // nobody can reproduce is how the last wrong claim about this survived, so the
+        // number is stated as what it is and no prediction is attached to it.
+        if (p.fit_uncertainty_bytes > 0) {
+            std::printf("    sizing reserve: %8.2f MiB  (added above `Estimated need`; a "
+                        "reserve, not a refusal threshold)\n",
+                        p.fit_uncertainty_bytes * mib_u);
+        }
+    }
     if (p.ram_budget_bytes > 0) {
         // Three honest verdicts instead of a single bit.
         //
@@ -183,7 +212,13 @@ void print_plan(const moksha_mem_plan_t& p, const char* model_path) {
         // Do not turn this into a yes/no again without validating the estimate against the real
         // open path first. The old `fits` compared peak_budget (derived from the budget) to the
         // budget, i.e. `x <= x`, and printed FITS for a 128 MiB budget the engine then refused.
-        const bool below_floor = p.ram_budget_bytes < p.kv_cache_bytes;
+        // This used to be `p.ram_budget_bytes < p.kv_cache_bytes`, which ignored the
+        // prefill scratch the engine also reserves -- so a budget larger than the KV cache
+        // but smaller than KV+scratch printed LIKELY FITS while Gate F0 refused it. Use the
+        // floor the engine actually applies.
+        const bool below_floor = p.min_required_bytes > 0
+                                     ? (p.ram_budget_bytes < p.min_required_bytes)
+                                     : (p.ram_budget_bytes < p.kv_cache_bytes);
         const char* verdict;
         if (below_floor) {
             verdict = "WILL FAIL  (budget is below the KV cache alone; raise --ram-mb or lower --ctx)";
