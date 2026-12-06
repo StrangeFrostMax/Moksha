@@ -232,6 +232,7 @@ foreach(t
     test_gateAF_yardstick
     test_gateAG_binder
     test_gateAH_embed_stream
+    test_gateAI_mamba2
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

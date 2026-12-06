@@ -136,7 +136,149 @@ uint32_t compute_layer_kv_cap(const ModelHParams& hp, uint32_t l, uint32_t max_s
     return max_seq_len;
 }
 
+
+
 } // namespace
+
+// ---------------------------------------------------------------------------------
+// Mamba-2 selective scan (Falcon-H1 / parallel hybrid layers).
+//
+// Written against the reference implementation in llama.cpp (src/models/mamba-base.cpp
+// `build_mamba2_layer` + ggml's `ssm_scan` CPU kernel), because the GDN delta-rule
+// kernels already in this file compute something DIFFERENT:
+//   GDN:  S <- alpha*S + beta*k*(v - S^T k)        rank-1 correction toward v
+//   M2 :  S <- exp(softplus(dt)*A) * S + dt*x (x) B   decay + additive outer product
+// They agree on nothing but the shape of S. Substituting one for the other produces
+// fluent, structurally-plausible text that is simply wrong -- which is exactly what the
+// architecture-registry comment warns about, so they are kept apart deliberately.
+//
+// Per step, with g = h / (n_head / n_group):
+//   dt   = softplus(dt_h + dt_bias[h])                    [per head, one scalar]
+//   dA   = exp(dt * A[h])
+//   h[i] = dA * h[i] + dt * x[i] * B[i]                   [i over d_state, for this (head, dim)]
+//   y    = sum_i h[i] * C[i] + D[h] * x                     [D applied outside, per dim]
+// then z-gating (silu(z) * y) and an optional grouped RMS norm, then ssm_out projection.
+//
+// Convolution: the fused projection is split into z / xBC / dt. xBC carries a causal
+// depthwise conv over the previous (d_conv - 1) steps, held in a per-layer ring.
+// ---------------------------------------------------------------------------------
+bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
+                          const float* conv_b, const float* a, const float* d, const float* norm,
+                          const float* dt_bias, float* out) noexcept {
+    if (!mamba2_state_ || layer >= n_kv_layers_ || mamba2_layer_slot_[layer] < 0) return false;
+    if (!xbc || !conv_w || !a) return false;
+
+    const uint32_t n_head  = hp_.mamba2_n_head;
+    const uint32_t d_state = hp_.mamba2_d_state;
+    const uint32_t d_inner = hp_.mamba2_d_inner;
+    const uint32_t n_group = hp_.mamba2_n_group ? hp_.mamba2_n_group : 1u;
+    const uint32_t d_conv  = hp_.mamba2_d_conv ? hp_.mamba2_d_conv : 4u;
+    if (n_head == 0 || d_state == 0 || d_inner == 0 || (d_inner % n_head) != 0) return false;
+    const uint32_t head_dim = d_inner / n_head;
+    // xBC only. The z slice is NOT convolved: upstream reshapes the conv state to
+    // {d_conv-1, d_inner + 2*n_group*d_state} and drops z before it. Folding z in here
+    // read past the projection and produced NaN.
+    const uint32_t conv_dim = d_inner + 2u * n_group * d_state;
+    const uint32_t hist     = d_conv - 1u;
+    const uint32_t g_span   = n_head / n_group;
+
+    const size_t slot   = static_cast<size_t>(mamba2_layer_slot_[layer]);
+    float* const S      = mamba2_state_ + slot * mamba2_tot_floats_;
+    float* const ring   = S + mamba2_ssm_floats_;                 // [hist][conv_dim] oldest first
+
+    // Layout inside the fused projection.
+    const float* const z    = xbc;
+    const float* const xin  = xbc + d_inner;   // start of xBC (x | B | C)
+    const float* const Bp   = xin + d_inner;
+    const float* const Cp   = Bp + static_cast<size_t>(n_group) * d_state;
+    const float* const dtp  = Cp + static_cast<size_t>(n_group) * d_state;
+
+    // --- causal depthwise conv over xBC, silu applied afterwards ---------------------
+    // xbcc holds the convolved-and-activated channels, in the same fused order.
+    // The ring keeps raw (pre-conv) rows so a rewind is a ring reset, not a replay.
+    // Tap order matters and is easy to get backwards. Upstream builds
+    //   conv_x = concat(conv_state, xBC)          <- OLDEST first, current LAST
+    // and then does `sumf += s[i0] * c[i0]`, so conv1d.weight index 0 multiplies the
+    // OLDEST sample and index d_conv-1 multiplies the current one. Indexing the current
+    // row at 0 time-reverses the whole convolution -- it still produces finite, plausible
+    // numbers, so nothing crashes; the model just answers wrongly.
+    const float* taps[d_conv];
+    for (uint32_t t = 0; t < hist; ++t) taps[t] = ring + static_cast<size_t>(t) * conv_dim;
+    taps[hist] = xin;                                 // newest sample, last tap
+
+    // Recompute B and C AFTER convolution: upstream convolves the whole xBC block and
+    // then views B/C out of the result, so the conv output is what the scan consumes.
+    scratch_m2_.resize(static_cast<size_t>(conv_dim));
+    float* conv_out = scratch_m2_.data();
+    for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+        float acc = conv_b ? conv_b[ch] : 0.0f;
+        for (uint32_t t = 0; t < d_conv; ++t) {
+            acc += conv_w[static_cast<size_t>(ch) * d_conv + t] * taps[t][ch];
+        }
+        // SiLU comes AFTER the conv and BEFORE the split into x / B / C, per upstream
+        // (ggml_silu is applied to the whole xBC block). Missing it left B and C raw and
+        // the scan immediately diverged.
+        conv_out[ch] = acc / (1.0f + std::exp(-acc));
+    }
+    // Advance the ring with the CURRENT raw row (before it is overwritten next step).
+    if (hist > 0) {
+        // memmove, not memcpy: this shifts the window LEFT in place, so source and
+        // destination overlap. AddressSanitizer flagged the memcpy (memcpy-param-overlap).
+        std::memmove(ring, ring + conv_dim, static_cast<size_t>(hist - 1) * conv_dim * sizeof(float));
+        std::memcpy(ring + static_cast<size_t>(hist - 1) * conv_dim, xin,
+                    static_cast<size_t>(conv_dim) * sizeof(float));
+    }
+
+    const float* const cb_x = conv_out;                                   // x
+    const float* const cb_B = conv_out + d_inner;                         // B
+    const float* const cb_C = cb_B + static_cast<size_t>(n_group) * d_state; // C
+
+    // --- selective scan -------------------------------------------------------------
+    // h is {d_state, d_inner} indexed [dim][state]; d_inner splits as head*dim.
+    for (uint32_t h = 0; h < n_head; ++h) {
+        const float dt_raw = dtp[h] + (dt_bias ? dt_bias[h] : 0.0f);
+        // softplus, in the same form as ggml_compute_softplus_f32.
+        const float dt = (dt_raw > 20.0f) ? dt_raw : std::log1p(std::exp(dt_raw));
+        const float dA = std::exp(dt * a[h]);
+        const uint32_t g = h / g_span;
+
+        for (uint32_t j = 0; j < head_dim; ++j) {
+            const uint32_t dim = h * head_dim + j;
+            const float xv  = cb_x[dim];
+            const float xdt = xv * dt;
+            float* hs = S + static_cast<size_t>(dim) * d_state;
+            const float* Bg = cb_B + static_cast<size_t>(g) * d_state;
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < d_state; ++i) {
+                const float hv = dA * hs[i] + xdt * Bg[i];
+                hs[i] = hv;
+                acc += hv * cb_C[static_cast<size_t>(g) * d_state + i];
+            }
+            // D skip connection. Upstream adds it BEFORE the gate: y = scan + D*x.
+            const float yv = d ? (acc + d[h] * xv) : acc;
+            // Gate is a GLU against z. ggml_swiglu_split(a=z, b=y) yields
+            //     dst = silu(a) * b
+            // -- silu applies to z, NOT to the scan output. Applying it to the scan output
+            // instead is a different function and was the last discrepancy here.
+            const float zz = z[dim];
+            out[dim] = (zz / (1.0f + std::exp(-zz))) * yv;
+        }
+    }
+
+    // --- optional grouped RMS norm (no weight => no norm, per upstream) --------------
+    if (norm) {
+        const float eps = hp_.mamba2_norm_eps > 0.0f ? hp_.mamba2_norm_eps : hp_.rms_eps;
+        const uint32_t row = d_inner / n_group;
+        for (uint32_t g = 0; g < n_group; ++g) {
+            float* base = out + static_cast<size_t>(g) * row;
+            float ss = 0.0f;
+            for (uint32_t i = 0; i < row; ++i) ss += base[i] * base[i];
+            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(row) + eps);
+            for (uint32_t i = 0; i < row; ++i) base[i] = base[i] * inv * norm[i];
+        }
+    }
+    return true;
+}
 
 size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_len,
                                      moksha_kv_mode_t mode,
@@ -153,11 +295,13 @@ size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_le
     size_t   pos_slots = 0;
     uint32_t n_attn    = 0;
     uint32_t n_gdn     = 0;
+    uint32_t n_m2      = 0;
     for (uint32_t l = 0; l < n_tot; ++l) {
         const uint32_t cap = compute_layer_kv_cap(hp, l, eff_seq);
         pos_slots += cap;
         if (cap > 0) n_attn++;
         if (l < hp.n_layers && hp.layer_is_gdn(l)) n_gdn++;
+        if (l < hp.n_layers && hp.layer_is_mamba2(l)) n_m2++;
     }
 
     size_t bytes = pos_slots * hp.n_kv_heads * (kb + vb + sizeof(uint64_t));
@@ -186,6 +330,17 @@ size_t KvCache::estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_le
                                                    static_cast<size_t>(c_ch) * hist_k);
         }
         bytes += (1u + kMaxSpecSnapshots) * gdn_fl * sizeof(float);
+    }
+    if (n_m2 > 0) {
+        const uint32_t d_inner = hp.mamba2_d_inner;
+        const uint32_t d_state = hp.mamba2_d_state;
+        const uint32_t n_group = hp.mamba2_n_group ? hp.mamba2_n_group : 1u;
+        const uint32_t hist    = (hp.mamba2_d_conv > 1) ? (hp.mamba2_d_conv - 1u) : 3u;
+        const uint32_t conv_ch = d_inner + 2u * n_group * d_state;
+        const size_t per = static_cast<size_t>(d_state) * d_inner +
+                           static_cast<size_t>(hist) * conv_ch +
+                           static_cast<size_t>(conv_ch);
+        bytes += static_cast<size_t>(n_m2) * per * sizeof(float);
     }
     bytes += static_cast<size_t>(n_tot) * 64 + 4096;
     // Calibration capture buffer: one row per HEAD (see arm_capture_layer), sized for the
@@ -245,8 +400,9 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
     layer_pos_offsets_ = arena.alloc_array<size_t>(n_kv_layers_);
     attn_layer_slot_   = arena.alloc_array<int32_t>(n_kv_layers_);
     gdn_layer_slot_    = arena.alloc_array<int32_t>(n_kv_layers_);
+    mamba2_layer_slot_ = arena.alloc_array<int32_t>(n_kv_layers_);
     if (!layer_caps_ || !layer_caps_native_ || !layer_pos_offsets_ || !attn_layer_slot_ ||
-        !gdn_layer_slot_) {
+        !gdn_layer_slot_ || !mamba2_layer_slot_) {
         return false;
     }
 
@@ -260,6 +416,11 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
         attn_layer_slot_[l]    = (cap > 0) ? static_cast<int32_t>(n_attn_layers_++) : -1;
         gdn_layer_slot_[l]     = (l < hp.n_layers && hp.layer_is_gdn(l))
                                      ? static_cast<int32_t>(n_gdn_layers_++)
+                                     : -1;
+        // Counted separately from GDN: a parallel-hybrid layer has no KV rows of its own
+        // for the SSM half, but it does own scan state, and the two must not share slots.
+        mamba2_layer_slot_[l]  = (l < hp.n_layers && hp.layer_is_mamba2(l))
+                                     ? static_cast<int32_t>(n_m2_layers_++)
                                      : -1;
     }
     total_pos_slots_ = pos_cur;
@@ -343,6 +504,23 @@ bool KvCache::init(const ModelHParams& hp, uint32_t max_seq_len, moksha_kv_mode_
         kv_bytes_total_ += (1 + kMaxSpecSnapshots) * gdn_tot_floats_ * sizeof(float);
     }
 
+    if (n_m2_layers_ > 0) {
+        const uint32_t d_inner = hp.mamba2_d_inner;
+        const uint32_t d_state = hp.mamba2_d_state;
+        const uint32_t n_group = hp.mamba2_n_group ? hp.mamba2_n_group : 1u;
+        const uint32_t hist    = (hp.mamba2_d_conv > 1) ? (hp.mamba2_d_conv - 1u) : 3u;
+        const uint32_t conv_ch = d_inner + 2u * n_group * d_state;
+        mamba2_conv_dim_     = conv_ch;
+        mamba2_ssm_floats_   = static_cast<size_t>(d_state) * d_inner;
+        mamba2_conv_floats_  = static_cast<size_t>(hist) * conv_ch;
+        mamba2_x_floats_     = conv_ch;
+        mamba2_tot_floats_   = mamba2_ssm_floats_ + mamba2_conv_floats_ + mamba2_x_floats_;
+        mamba2_state_        = arena.alloc_array<float>(
+            static_cast<size_t>(n_m2_layers_) * mamba2_tot_floats_);
+        if (!mamba2_state_) return false;
+        kv_bytes_total_ += static_cast<size_t>(n_m2_layers_) * mamba2_tot_floats_ * sizeof(float);
+    }
+
     reset();
     return true;
 }
@@ -354,6 +532,10 @@ void KvCache::reset() noexcept {
     slot_            = 0;
     slot_window_end_ = 0;
     fetch_idx_.reset();
+    if (mamba2_state_ && mamba2_tot_floats_ > 0 && n_m2_layers_ > 0) {
+        std::memset(mamba2_state_, 0,
+                    static_cast<size_t>(n_m2_layers_) * mamba2_tot_floats_ * sizeof(float));
+    }
     if (gdn_state_ && gdn_tot_floats_ > 0) {
         std::memset(gdn_state_, 0, gdn_tot_floats_ * sizeof(float));
     }

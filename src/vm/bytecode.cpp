@@ -116,6 +116,10 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     lb                = LayerBindings{};
     lb.layer_idx      = l;
     lb.is_gdn         = (!force_full_attn) && hp.layer_is_gdn(l);
+    // Falcon-H1: this layer is BOTH a full-attention layer and a Mamba-2 layer. is_gdn stays
+    // false on purpose -- the delta-rule kernels implement different math and must not be
+    // selected here.
+    lb.has_mamba2     = (!force_full_attn) && hp.layer_is_mamba2(l);
     lb.is_mla         = (!force_full_attn) && hp.layer_is_mla(l);
     lb.use_rope       = force_full_attn ? true : ((l < hp.n_layers) ? hp.layers[l].use_rope : true);
 
@@ -210,6 +214,36 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             lb.k_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
             std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
             lb.v_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
+        }
+
+        if (lb.has_mamba2) {
+            // Bound ALONGSIDE attn_q/k/v/output, not instead of them. The rename fallbacks
+            // elsewhere in this function exist because GDN layers reuse the attention slot
+            // names; on a parallel hybrid that reuse would silently discard one half.
+            char m2name[96];
+            std::snprintf(m2name, sizeof(m2name), "blk.%u.ssm_in.weight", l);
+            if (!bind_resident_tensor(gguf, hp, m2name, arena, &lb.ssm_in_m2)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", m2name);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
+            lb.ssm_conv1d_m2 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.bias", l);
+            lb.ssm_conv1d_b_m2 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_dt.bias", l);
+            lb.ssm_dt_bias_m2 = bind_vec_f32(gguf, hp, kernels, name, hp.mamba2_n_head, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
+            lb.ssm_a_m2 = bind_vec_f32(gguf, hp, kernels, name, hp.mamba2_n_head, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_d", l);
+            lb.ssm_d_m2 = bind_vec_f32(gguf, hp, kernels, name, hp.mamba2_n_head, arena);
+            // Optional upstream (TENSOR_NOT_REQUIRED); absent means "ungrouped norm".
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
+            lb.ssm_norm_m2 = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
+            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_out_m2)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                return false;
+            }
         }
 
         if (lb.is_gdn) {

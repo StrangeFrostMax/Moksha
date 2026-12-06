@@ -931,6 +931,22 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     mla_kv_up_    = arena_.alloc_array<float>(static_cast<size_t>(hp_.n_kv_heads) * (hp_.qk_nope_head_dim + vd) + 64);
     gdn_conv_buf_ = arena_.alloc_array<float>(g_qdim + g_kdim + g_vdim + g_zdim + 64);
     attn_out_     = arena_.alloc_array<float>(max_ao > q_dim ? max_ao : q_dim);
+    if (hp_.mamba2_d_inner > 0) {
+        // Fused projection (z | x | B | C | dt) followed in the same buffer by the scan
+        // read-out, so one allocation carries both halves of mamba2_step.
+        const uint32_t m2_grp  = hp_.mamba2_n_group ? hp_.mamba2_n_group : 1u;
+        const uint32_t m2_proj = 2u * hp_.mamba2_d_inner + 2u * m2_grp * hp_.mamba2_d_state +
+                                 hp_.mamba2_n_head;
+        // m2_out_ must be sized to the WIDER of {d_model, mamba2_d_inner}: ssm_out maps
+        // d_inner -> d_model, so on Falcon-H1 (768 -> 512) a d_model-sized destination is
+        // 256 floats short and the GEMV writes past the end of it.
+        const uint32_t m2_out_w = (hp_.mamba2_d_inner > hp_.d_model) ? hp_.mamba2_d_inner
+                                                                     : hp_.d_model;
+        m2_buf_ = arena_.alloc_array<float>(static_cast<size_t>(m2_proj) + hp_.mamba2_d_inner +
+                                            m2_out_w + 64);
+        m2_out_ = m2_buf_ + m2_proj + hp_.mamba2_d_inner;
+        if (!m2_buf_) return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
     proj_out_     = arena_.alloc_array<float>(hp_.d_model);
     ffn_gate_     = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
     ffn_up_       = arena_.alloc_array<float>(max_ff ? max_ff : hp_.d_model);
@@ -1796,6 +1812,46 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     parallel_gemv(lb.wo, x_wo, act_q8k_, act_q80_, out_proj);
     if (lb.o_bias_f32) {
         for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += lb.o_bias_f32[i];
+    }
+
+    // ---------------------------------------------------------------------
+    // Falcon-H1 style PARALLEL hybrid: a Mamba-2 branch runs IN ADDITION to attention.
+    //
+    // The two are summed in HIDDEN space, after both projections -- reference
+    // (llama.cpp src/models/falcon-h1.cpp):
+    //     attn_out = build_attn(..., wo, ...)        <- wo applied inside
+    //     ssm_out  = ssm_out_w @ mamba2(norm(x))
+    //     cur      = attn_out + ssm_out              <- both {n_embd, n_tokens}
+    //     inpSA    = inpSA + cur
+    //
+    // An earlier version added the SSM branch into attn_out_ BEFORE wo, which mixed a
+    // {n_kv_heads*v_head_dim} read-out with a {d_model} one and fed the wrong width
+    // through wo. It produced logits in the -1300s and a degenerate loop.
+    // ---------------------------------------------------------------------
+    if (lb.has_mamba2 && m2_buf_) {
+        const uint32_t d_inner = hp_.mamba2_d_inner;
+        const uint32_t n_grp   = hp_.mamba2_n_group ? hp_.mamba2_n_group : 1u;
+        const uint32_t d_state = hp_.mamba2_d_state;
+        const uint32_t n_head  = hp_.mamba2_n_head;
+        const uint32_t proj    = 2u * d_inner + 2u * n_grp * d_state + n_head;
+
+        // Same normalised activation the attention branch used: the branches are parallel,
+        // not sequential, so neither sees the other's output.
+        const float* x_m2 = prepare_act_for_weights(
+            h_norm_, hp_.d_model, lb.ssm_in_m2.hadamard_fwd, lb.ssm_in_m2.gdn_v_grouped,
+            ggml_uses_q8_K(lb.ssm_in_m2.type), ggml_uses_q8_0(lb.ssm_in_m2.type));
+        parallel_gemv(lb.ssm_in_m2, x_m2, act_q8k_, act_q80_, m2_buf_);
+
+        float* ssm_y = m2_buf_ + proj;
+        if (kv_.mamba2_step(lb.layer_idx, m2_buf_, lb.ssm_conv1d_m2, lb.ssm_conv1d_b_m2,
+                            lb.ssm_a_m2, lb.ssm_d_m2, lb.ssm_norm_m2, lb.ssm_dt_bias_m2,
+                            ssm_y)) {
+            const float* x_so = prepare_act_for_weights(
+                ssm_y, hp_.mamba2_d_inner, lb.ssm_out_m2.hadamard_fwd, false,
+                ggml_uses_q8_K(lb.ssm_out_m2.type), ggml_uses_q8_0(lb.ssm_out_m2.type));
+            parallel_gemv(lb.ssm_out_m2, x_so, act_q8k_, act_q80_, m2_out_);
+            for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += m2_out_[i];
+        }
     }
     return true;
 }

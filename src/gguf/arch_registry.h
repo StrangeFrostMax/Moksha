@@ -37,20 +37,30 @@ enum class ArchFamily : uint8_t {
     GEMMA3_4        = 16, // Gemma 2 / 3 / 4 (Interleaved SWA + Global RoPE + GeGLU)
     INTELLIGENT_MOE = 17, // Step-3.5-Flash, Dots.llm1, Hunyuan-MoE, Ernie-4.5-MoE, MiMo-MoE, OLMoE, Granite-MoE
     QWEN35          = 18, // Qwen 3.5 Dense Hybrid (3:1 Gated DeltaNet + Full Attention + Bonsai Hadamard + NextN MTP)
-    QWEN35_MOE      = 19  // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
+    QWEN35_MOE      = 19, // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
+    FALCON_H1       = 20  // Falcon-H1 / parallel attention + Mamba-2 hybrid
 };
 
 enum class LayerAttnKind : uint8_t {
     FULL_ATTENTION = 0,
     SLIDING_WINDOW = 1,
     GATED_DELTANET = 2, // Qwen 3.8 Flash / Qwen3-Next / MiniMax / Nemotron linear delta-rule state
-    MLA_ATTENTION  = 3  // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention
+    MLA_ATTENTION  = 3, // DeepSeek V2/V3/V4/V4.1 & Kimi-K2 Multi-Head Latent Attention
+    // Falcon-H1 / Nemotron-H style PARALLEL hybrid: this layer runs full attention AND a
+    // Mamba-2 selective scan, and ADDS the two outputs before the shared FFN. Unlike
+    // GATED_DELTANET this is not alternative-to-attention -- it is in addition to it, so
+    // the layer binds both tensor sets and no tensor-name fallback between them applies.
+    ATTN_AND_MAMBA2 = 4
 };
 
 struct LayerSpec {
     LayerAttnKind attn_kind      = LayerAttnKind::FULL_ATTENTION;
     bool          is_moe         = false;
     bool          use_rope       = true; // False on GDN layers and Llama-4 iRoPE global NoPE layers
+    // Parallel hybrid companion. A layer is Mamba-2 iff attn_kind == ATTN_AND_MAMBA2; this
+    // flag exists separately so the SSM geometry can be carried without implying the
+    // layer REPLACES attention, which is what GATED_DELTANET means.
+    bool          has_mamba2     = false;
     uint32_t      sliding_window = 0;    // 0 = full causal attention
 };
 
@@ -118,6 +128,17 @@ struct ModelHParams {
     bool       gdn_tiled_kv_heads  = false; // true on Qwen 3.5 / Qwen 3.5 MoE: kv_h = v_h % n_k
     uint32_t   nextn_predict_layers = 0;    // Native Qwen 3.5 / DeepSeek NextN MTP block count
 
+    // Mamba-2 selective scan (Falcon-H1, Nemotron-H). Distinct from the GDN delta rule
+    // above: this is S_t = exp(softplus(dt_t) * A) * S_{t-1} + dt_t * x_t (x) B_t with a
+    // read-out y_t = <S_t, C_t> + D * x_t -- a decay/add model, not a rank-1 correction.
+    // The GDN kernels cannot stand in for it, which is why it has its own state.
+    uint32_t   mamba2_d_inner       = 0; // <arch>.ssm.inner_size
+    uint32_t   mamba2_d_state       = 0; // <arch>.ssm.state_size
+    uint32_t   mamba2_n_head        = 0; // <arch>.ssm.time_step_rank
+    uint32_t   mamba2_n_group       = 0; // <arch>.ssm.group_count
+    uint32_t   mamba2_d_conv        = 4; // <arch>.ssm.conv_kernel
+    float      mamba2_norm_eps      = 0.0f; // <arch>.ssm.norm_eps (0 = use rms_eps)
+
     // MoE geometry & next-gen intelligent routing
     uint32_t   n_experts           = 0; // Real routed experts per MoE layer (0 for dense)
     uint32_t   n_experts_used      = 0; // Max top_k routed experts per token
@@ -161,6 +182,9 @@ struct ModelHParams {
     }
     bool layer_is_gdn(uint32_t l) const noexcept {
         return (l < n_layers) && (layers[l].attn_kind == LayerAttnKind::GATED_DELTANET);
+    }
+    bool layer_is_mamba2(uint32_t l) const noexcept {
+        return (l < n_layers) && layers[l].has_mamba2;
     }
     bool layer_is_mla(uint32_t l) const noexcept {
         return (l < n_layers) && (layers[l].attn_kind == LayerAttnKind::MLA_ATTENTION);

@@ -459,6 +459,8 @@ private:
     float*            mla_kv_up_    = nullptr;
     float*            gdn_conv_buf_ = nullptr;
     float*            attn_out_     = nullptr;
+    float*            m2_buf_       = nullptr; // fused ssm_in projection + scan output
+    float*            m2_out_       = nullptr; // ssm_out read-out, summed with attn_out_
     float*            proj_out_     = nullptr;
     float*            ffn_gate_     = nullptr;
     float*            ffn_up_       = nullptr;
