@@ -2713,7 +2713,6 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
         const uint32_t pass = bindings_.layer_pass[ei];
         const uint32_t l    = bindings_.layer_order[ei];
         loop_pass_ = pass;
-        loop_pass_ = pass;
         ++stats_.layer_passes_executed;   // counted, not inferred from loop_count_
         const LayerBindings& lb = bindings_.layers[l];
         if (dense_store_.enabled()) {
@@ -2953,7 +2952,6 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
     for (uint32_t ei = 0; ei < n_exec; ++ei) {
         const uint32_t pass = bindings_.layer_pass[ei];
         const uint32_t l    = bindings_.layer_order[ei];
-        loop_pass_ = pass;
         loop_pass_ = pass;
         ++stats_.layer_passes_executed;   // counted, not inferred from loop_count_
         const LayerBindings& lb = bindings_.layers[l];
