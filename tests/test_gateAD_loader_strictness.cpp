@@ -396,15 +396,19 @@ int main() {
         check(ok && size > 0, "AD7 measured the fixture size");
         bool truncated = false;
         if (ok && size > 0) {
-            // Cut 1 MiB off the end (or half the file if it is smaller). The index
-            // still points past the new end, so this is a container-level corruption
-            // rather than a semantic one -- a different rejection layer from AD2..AD9.
-            const long keep = (size > (1L << 20)) ? (size - (1L << 20)) : (size / 2);
 #if defined(_WIN32)
             // Win32 has no truncate(2). Skip rather than pretend: a check that cannot
             // run must never look like a check that passed.
             std::printf("  [skip] AD7 truncation is POSIX-only\n");
 #else
+            // Cut 1 MiB off the end (or half the file if it is smaller). The index
+            // still points past the new end, so this is a container-level corruption
+            // rather than a semantic one -- a different rejection layer from AD2..AD9.
+            //
+            // Declared INSIDE the POSIX branch. It was above the #if, so on Win32 it
+            // was computed and never used: MSVC tolerates that, MinGW does not
+            // (-Werror=unused-variable), and the MinGW job is how it was found.
+            const long keep = (size > (1L << 20)) ? (size - (1L << 20)) : (size / 2);
             // The return value is CHECKED, not discarded. This is the whole subject of
             // the bug this gate exists for, so discarding it here would have been
             // doubly wrong: the assertion below would then test a file that was never
