@@ -77,6 +77,7 @@ set(MOKSHA_SRCS
     src/ard/ard_directory.cpp
     src/vm/drafter_capture.cpp
     src/vm/bytecode.cpp
+    src/vm/tensor_accounting.cpp
     src/vm/binding_spec.cpp
     src/vm/engine.cpp
     src/vm/layer_trace.cpp
@@ -238,6 +239,7 @@ foreach(t
     test_gateAK_zero_centered_rmsnorm
     test_gateAL_qwen_family
     test_gateAM_qwen_fused_layout
+    test_gateAN_tensor_accounting
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

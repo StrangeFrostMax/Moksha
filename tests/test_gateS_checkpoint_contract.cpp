@@ -408,6 +408,87 @@ int main() {
         std::remove(p5.c_str());
     }
 
+    // ---------------------------------------------------------------- S7
+    //
+    // DeepSeek-V3.2-Exp (`deepseek32`) and V4.1 (`deepseek41`) are MLA + MoE whose
+    // attention is SPARSE by construction: a lightning indexer (`blk.N.indexer_*`)
+    // scores every past position and only the top-k are attended to. This engine has no
+    // indexer, so it computes full attention.
+    //
+    // Until v1.11 neither tag had a case, so BOTH matched the `deepseek2` PREFIX and ran
+    // as an ordinary MLA model -- with every indexer tensor bound into the arena and read
+    // by nothing. That is a different function, not a slower one: the model attends to
+    // positions it was trained to ignore.
+    //
+    // Both must now be REFUSED, and the refusal must say which mechanism is missing. The
+    // file here is the llama fixture with its architecture string swapped, which is a
+    // stand-in for the tag rather than a real checkpoint -- what is under test is the
+    // registry's decision, which is made before any tensor is touched.
+    {
+        struct Case { const char* from; const char* to; };
+        // Both replacements are length-preserving so the header is patched in place;
+        // "deepseek32" and "deepseek41" are 10 characters, like "tiny-llama" below.
+        static const Case cases[] = {
+            {"llama", "deepseek32"},
+            {"llama", "deepseek41"},
+        };
+        for (const Case& c : cases) {
+            std::string p = temp_file_path((std::string("gateS_sparse_") + c.to + ".gguf").c_str());
+            std::FILE* f = std::fopen(base.c_str(), "rb");
+            CHECK(f != nullptr, "S7 cannot read fixture");
+            if (!f) continue;
+            std::fseek(f, 0, SEEK_END);
+            const long n = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> d((size_t)n);
+            CHECK(std::fread(d.data(), 1, d.size(), f) == d.size(), "S7 short read");
+            std::fclose(f);
+
+            bool patched = false;
+            for (size_t i = 0; i + 5 <= d.size(); ++i) {
+                if (std::memcmp(d.data() + i, "llama", 5) == 0) {
+                    // The value is length-prefixed, so the replacement must be wrapped:
+                    // rewrite the 5-byte value into a 10-byte one is NOT possible in
+                    // place. Instead append the tail of the new tag over the bytes that
+                    // follow, and fix the length prefix.
+                    const uint64_t new_len = std::strlen(c.to);
+                    // length prefix is the 8 bytes immediately before the string
+                    if (i < 8) break;
+                    std::memcpy(d.data() + i - 8, &new_len, 8);
+                    const size_t tail = i + 5;
+                    if (tail + (new_len - 5) > d.size()) break;
+                    // shift everything after the value by (new_len - 5)
+                    const size_t grow = new_len - 5;
+                    const size_t old_size = d.size();
+                    d.resize(old_size + grow);
+                    std::memmove(d.data() + tail + grow, d.data() + tail, old_size - tail);
+                    std::memcpy(d.data() + i, c.to, new_len);
+                    patched = true;
+                    break;
+                }
+            }
+            CHECK(patched, "S7 could not find the architecture string");
+            std::FILE* o = std::fopen(p.c_str(), "wb");
+            CHECK(o != nullptr, "S7 cannot write");
+            if (o) {
+                std::fwrite(d.data(), 1, d.size(), o);
+                std::fclose(o);
+            }
+
+            std::string err;
+            const moksha_status_t st = try_open(p.c_str(), &err);
+            char label[128];
+            std::snprintf(label, sizeof(label),
+                          "S7 '%s' is REFUSED, not run as full attention", c.to);
+            CHECK(st == MOKSHA_ERR_UNSUPPORTED_ARCH, label);
+            std::snprintf(label, sizeof(label),
+                          "S7 the '%s' refusal names the indexer", c.to);
+            CHECK(err.find("indexer") != std::string::npos, label);
+            std::printf("[PASS] S7 %s refused: \"%s\"\n", c.to, err.c_str());
+            std::remove(p.c_str());
+        }
+    }
+
     std::remove(base.c_str());
     std::printf("\nGate S: no checkpoint is silently half-run.\n");
     return 0;

@@ -67,6 +67,13 @@ static std::string write_case(const ArchCase& c) {
     s.gdn_stride       = c.hybrid_gdn ? 4u : 0u;
     s.include_qk_norm  = c.hybrid_gdn;
     s.include_full_gdn = c.hybrid_gdn;
+    // Qwen v1 ships ONE fused [q|k|v] matrix and one bias for all three bands; it has no
+    // split form, so writing the split names would describe a file no converter emits.
+    if (std::string(c.arch) == "qwen") s.fused_qkv_layout = true;
+    // Qwen3-VL carries per-head QK norms. The dense Qwen3 file has them too, but the
+    // Qwen3 branch does not set has_qk_norm by arch, so the fixture says so directly --
+    // this gate asserts the flag, not the label.
+    if (std::string(c.arch).rfind("qwen3vl", 0) == 0) s.include_qk_norm = true;
     const std::string leaf = std::string("gateAL_") + c.arch + ".gguf";
     return moksha::test::temp_file_path(leaf.c_str());
 }
@@ -79,7 +86,11 @@ int main(int argc, char** argv) {
     // included deliberately: they are separate strings that take the same branch, and a
     // typo in one is invisible until someone loads a checkpoint declaring it.
     static const ArchCase cases[] = {
+        {"qwen",          false, false},   // v1: fused [q|k|v], one bias
         {"qwen2",         false, false},
+        {"qwen2vl",       false, false},   // Qwen2.5-VL text tower
+        {"qwen3vl",       false, false},   // Qwen3-VL text tower
+        {"qwen3vlmoe",    true,  false},
         {"qwen2moe",      true,  false},
         {"qwen3",         false, false},
         {"qwen3moe",      true,  false},
@@ -200,6 +211,93 @@ int main(int argc, char** argv) {
         check(zc("qwen3")         == 0, "AL3 qwen3 is NOT zero-centered (flag is not ambient)");
         check(zc("qwen2")         == 0, "AL3 qwen2 is NOT zero-centered");
     }
+
+
+    // ------------------------------------------------------------------ AL4 --
+    // Qwen v1's fused [q|k|v] must not merely be ACCEPTED: it has to compute the same
+    // model as the split names, because they are the same arithmetic written two ways.
+    // The bands are built from the same deterministic weights, so the logits must be
+    // identical rather than close. Acceptance alone would pass a slice taken at the
+    // wrong row boundary -- a split at the k width has exactly the right shape.
+    {
+        struct Run { bool ok = false; std::vector<float> logits; };
+        auto run_it = [](const std::string& path) -> Run {
+            Run r{};
+            moksha_config_t cfg;
+            moksha_default_config(&cfg);
+            cfg.io_regime = MOKSHA_IO_RESIDENT;
+            cfg.max_seq_len = 128;
+            cfg.n_compute_threads = 1;
+            cfg.enable_speculative = false;
+            moksha_context_t* ctx = nullptr;
+            if (moksha_open(path.c_str(), &cfg, &ctx) != MOKSHA_OK || !ctx) return r;
+            const int32_t ids[4] = {1, 42, 87, 7};
+            r.logits.assign(moksha_vocab_size(ctx), 0.0f);
+            r.ok = moksha_prefill(ctx, ids, 4, r.logits.data()) == MOKSHA_OK;
+            moksha_close(ctx);
+            return r;
+        };
+        auto write_one = [](const char* leaf, bool fused) {
+            moksha::test::SynthModelSpec s{};
+            s.arch = "qwen"; s.n_vocab = 320; s.n_layers = 3; s.d_model = 128;
+            s.n_heads = 4; s.n_kv_heads = 2; s.n_ff = 256;
+            s.n_experts = 0; s.n_experts_used = 0; s.n_shared_experts = 0;
+            s.fused_qkv_layout = fused;
+            s.qkv_bias         = true;   // Qwen v1 ships biases; both layouts carry them
+            const std::string p = moksha::test::temp_file_path(leaf);
+            if (!moksha::test::write_synthetic_model_gguf(p.c_str(), s)) return std::string();
+            return p;
+        };
+
+        const std::string pf = write_one("gateAL_qwen_fused.gguf", true);
+        const std::string ps = write_one("gateAL_qwen_split.gguf", false);
+        check(!pf.empty() && !ps.empty(), "AL4 qwen fixtures written (fused and split)");
+        const Run rf = run_it(pf);
+        const Run rs = run_it(ps);
+        check(rf.ok, "AL4 the fused [q|k|v] file opens and prefills");
+        check(rs.ok, "AL4 the split-name file opens and prefills");
+        if (rf.ok && rs.ok) {
+            float maxd = 0.0f;
+            for (size_t i = 0; i < rf.logits.size() && i < rs.logits.size(); ++i) {
+                const float d = std::fabs(rf.logits[i] - rs.logits[i]);
+                if (d > maxd) maxd = d;
+            }
+            std::printf("  --- AL4 max |dlogit| fused vs split = %.6g\n", maxd);
+            check(maxd < 1e-5f, "AL4 fused and split are the same model at the logits");
+        }
+    }
+
+    // ------------------------------------------------------------------ AL5 --
+    // The split point is DERIVED and CHECKED, not assumed. A fused tensor whose row count
+    // is not [q|k|v] at the declared geometry is refused with both counts in the message,
+    // instead of being sliced at whatever offset happens to fit.
+    {
+        moksha::test::SynthModelSpec s{};
+        s.arch = "qwen"; s.n_vocab = 320; s.n_layers = 2; s.d_model = 128;
+        s.n_heads = 4; s.n_kv_heads = 2; s.n_ff = 256;
+        s.n_experts = 0; s.n_experts_used = 0; s.n_shared_experts = 0;
+        s.fused_qkv_layout = true;
+        moksha::test::SynthModelSpec::Fault f{};
+        f.kind = moksha::test::SynthModelSpec::Fault::Kind::SHRINK_ROWS;
+        f.name = "blk.0.attn_qkv.weight";
+        f.rows = 4;
+        s.faults.push_back(f);
+        const std::string p = moksha::test::temp_file_path("gateAL_qwen_badqkv.gguf");
+        check(moksha::test::write_synthetic_model_gguf(p.c_str(), s), "AL5 fixture written");
+        moksha_config_t cfg;
+        moksha_default_config(&cfg);
+        cfg.io_regime = MOKSHA_IO_RESIDENT;
+        cfg.max_seq_len = 128;
+        cfg.n_compute_threads = 1;
+        moksha_context_t* ctx = nullptr;
+        const moksha_status_t st = moksha_open(p.c_str(), &cfg, &ctx);
+        const std::string err = moksha_last_error(nullptr);
+        if (ctx) moksha_close(ctx);
+        check(st != MOKSHA_OK, "AL5 a fused QKV whose rows are not [q|k|v] is refused");
+        check(err.find("attn_qkv") != std::string::npos,
+              "AL5 ... and the refusal names the tensor");
+    }
+
 
     std::printf("\nGate AL: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

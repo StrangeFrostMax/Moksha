@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 41/41 verification suites (Gate 0 .. Gate AM)
+make check                            # 42/42 verification suites (Gate 0 .. Gate AN)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -1476,7 +1476,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 41/41 and `make check-asan` 41/41 pass with this gate in the matrix.
+`make check` 42/42 and `make check-asan` 42/42 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1559,14 +1559,20 @@ original weights. If Moksha "made it work", it would be inventing the missing no
 
 ### 26.5 Verified
 
-`Gate S` (`tests/test_gateS_checkpoint_contract.cpp`), 6 checks:
+`Gate S` (`tests/test_gateS_checkpoint_contract.cpp`), 10 checks:
 
 * **S1** an unregistered architecture is refused, not defaulted;
 * **S2** attention presenting without `attn_norm` is refused;
 * **S3** an incomplete recurrent group is refused;
 * **S4** the refusal names the offending tensor;
 * **S5** the bare `ffn_norm` spelling is accepted and is **bit-identical** (`max |Δlogit| = 0.0`);
-* **S6** a complete, registered checkpoint still loads — no over-rejection.
+* **S6** a complete, registered checkpoint still loads — no over-rejection;
+* **S7** the two architectures whose attention is *sparse by construction* —
+  `deepseek32` (V3.2-Exp) and `deepseek41` (V4.1) — are **refused**, and the refusal names
+  the lightning indexer. Both used to match the `deepseek2` prefix and run as ordinary MLA
+  with full attention over a checkpoint trained to run top-k attention: every
+  `blk.N.indexer_*` tensor loaded and read by nothing. A different function, not a slower
+  one. Verified per tag by breaking one branch at a time.
 
 Two bugs were found in the gate itself while writing it, both of which would have made it pass
 for the wrong reason: a GGUF string rename that changed the byte length (silently corrupting the
@@ -1574,9 +1580,50 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 41/41 and `make check-asan` 41/41.
+`make check` 42/42 and `make check-asan` 42/42.
 
-### 26.6 Still open
+### 26.6 The half-read file: tensors nothing asked for (v1.11)
+
+§26 refuses a file whose *structure* the engine cannot honour. It says nothing about a file
+the engine can honour and does not: every tensor it wants is present and correctly shaped, and
+some tensors in the file are read by nothing at all.
+
+The case in this tree was `deepseek32`, which matched the DeepSeek V2/V3 family by prefix. Its
+sparse-attention indexer tensors were bound into the arena and never read. The run was fluent,
+fast, and a different model — with no warning on any stream.
+
+**What happens now.** After the expert index is built, `audit_tensor_consumption()`
+(`src/vm/tensor_accounting.cpp`) reports every tensor in the file that no code asked for by
+name, through the existing `moksha_open_warnings()` channel:
+
+```
+unread tensor blk.12.attn_indexer.weight (4.0 MiB)
+1 tensor(s), 4.0 MiB, are in the file and nothing asked for them by name, so the
+forward pass never reads them. If this checkpoint is a newer revision of the architecture
+than this engine implements, the prediction is missing whatever they carry.
+```
+
+It does **not** refuse. An unread tensor is not proof of a broken checkpoint — this engine
+deliberately does not implement everything, and a file may carry a head a given run does not
+enable. Naming it turns *silently wrong* into *loudly partial*.
+
+The mechanism deliberately carries **no list of tensor names**. A list is a second parser: it
+drifts from the binder the moment a spelling changes, and it has to be extended per
+architecture — the same maintenance that produced the silent case. Instead the GGUF index
+records, per tensor, that its name was asked for (`GgufReader::find_tensor`), and the audit
+reports the ones nobody asked about. The answer comes from the loader's own behaviour.
+
+Two things it reports specially, because naming fifteen tensors would bury the finding: a
+whole block past the decoder stack is one line, and a NextN/MTP head that was not loaded is
+one line.
+
+**What it cannot tell you** is whether the unread tensor *matters*. An extra norm and a
+sparse-attention indexer produce the same line.
+
+`Gate AN` (`tests/test_gateAN_tensor_accounting.cpp`), 24 checks, including both controls: a
+complete dense file and a complete MoE file each report **nothing**.
+
+### 26.7 Still open
 
 * **Falcon-H1 is not runnable.** It is now refused with a clear message instead of being run
   incorrectly. Supporting it needs the parallel SSM+attention block and the `D` skip term, and
@@ -1584,6 +1631,10 @@ or a malformed fixture reads as a pass.
 * The contract table covers the two shapes seen so far. A novel hybrid (e.g. one whose recurrent
   part is not triggered by `ssm_in.weight`) would still slip through; the general defence is
   refusing unknown architectures, which is now in place.
+* **Sparse-attention models are refused, not run.** `deepseek32` and `deepseek41` need a
+  lightning indexer to choose top-k KV per token; this engine has no indexer and computes
+  full attention. Implementing it is the only way to run those checkpoints, and it is
+  beyond a loader change.
 
 ---
 

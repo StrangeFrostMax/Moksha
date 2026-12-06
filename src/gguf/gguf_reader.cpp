@@ -201,10 +201,17 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
     // Allocate compact VM block sized to exact_meta_bytes + descriptor tables + aligned array slab
     const size_t aligned_arr_slab_bytes = max_hdr;
     tensor_ht_cap_ = next_pow2(n_tensors_ * 2 + 16);
+    // One byte per tensor records whether anything in the forward pass asked the index
+    // for that name. The alternative -- a second parser walking the tensor list and
+    // re-deriving which names "should" be bound -- drifts from the binder the moment a
+    // spelling changes, and the whole point of the accounting is to be right about the
+    // file in front of it. See src/vm/tensor_accounting.h.
+    tensor_used_bytes_ = align_up(n_tensors_, 64);
     const size_t meta_aligned = align_up(exact_meta_bytes, kSectorSize);
     const size_t tables_bytes = align_up(n_kv_ * sizeof(GgufKvEntry), 64) +
                                 align_up(n_tensors_ * sizeof(GgufTensorInfo), 64) +
                                 align_up(tensor_ht_cap_ * sizeof(uint32_t), 64) +
+                                tensor_used_bytes_ +
                                 aligned_arr_slab_bytes;
 
     uint8_t* combined = static_cast<uint8_t*>(pal::vm_alloc(meta_aligned + tables_bytes));
@@ -226,8 +233,11 @@ bool GgufReader::open(const char* path, bool enable_mmap, bool try_direct_io) no
     tbl_base += align_up(n_tensors_ * sizeof(GgufTensorInfo), 64);
     tensor_ht_ = reinterpret_cast<uint32_t*>(tbl_base);
     tbl_base += align_up(tensor_ht_cap_ * sizeof(uint32_t), 64);
+    tensor_used_ = tbl_base;
+    tbl_base += tensor_used_bytes_;
     uint8_t* arr_slab = tbl_base;
     std::memset(tensor_ht_, 0xFF, tensor_ht_cap_ * sizeof(uint32_t));
+    std::memset(tensor_used_, 0, tensor_used_bytes_);
 
     alignment_ = 32;
     uint64_t mhash = 0xCBF29CE484222325ULL;
@@ -436,10 +446,12 @@ void GgufReader::close() noexcept {
         meta_buf_     = nullptr;
         meta_buf_cap_ = 0;
     }
-    kvs_           = nullptr;
-    tensors_       = nullptr;
-    tensor_ht_     = nullptr;
-    tensor_ht_cap_ = 0;
+    kvs_               = nullptr;
+    tensors_           = nullptr;
+    tensor_ht_         = nullptr;
+    tensor_ht_cap_     = 0;
+    tensor_used_       = nullptr;
+    tensor_used_bytes_ = 0;
     pal::file_close(&fh_);
 }
 
@@ -466,6 +478,10 @@ const GgufTensorInfo* GgufReader::find_tensor(const char* name) const noexcept {
         const uint32_t idx = tensor_ht_[slot];
         if (idx == 0xFFFFFFFFu) return nullptr;
         if (tensors_[idx].name_hash == nh && std::strcmp(tensors_[idx].name, name) == 0) {
+            // Record the question, not the answer: a name that is probed and absent was
+            // still "wanted", and an accounting that counted it as unread would report a
+            // requirement failure as an unaccounted tensor.
+            if (tensor_used_) tensor_used_[idx] = 1u;
             return &tensors_[idx];
         }
         slot = (slot + 1) & mask;

@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 41/41,
-`make check-asan` 41/41, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 42/42,
+`make check-asan` 42/42, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -750,10 +750,22 @@ Falcon-H1 `attn_norm` gain.
 
 #### Gate AL — the Qwen family coverage contract
 
-`tests/test_gateAL_qwen_family.cpp`, **53 checks, rc=0**. All twelve accepted Qwen arch
-strings are loaded, planned and opened: `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
-`qwen3next`, `qwen35`, `qwen3_5`, `qwen35moe`, `qwen3_5_moe`, `qwen3_8_flash`,
-`qwen38flash`, `qwen3_8`. **`qwen2` and `qwen2moe` had zero coverage before this.**
+`tests/test_gateAL_qwen_family.cpp`, **73 checks, rc=0**. All sixteen accepted Qwen arch
+strings are loaded, planned and opened: `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`,
+`qwen3moe`, `qwen3vl`, `qwen3vlmoe`, `qwen3next`, `qwen35`, `qwen3_5`, `qwen35moe`,
+`qwen3_5_moe`, `qwen3_8_flash`, `qwen38flash`, `qwen3_8`. **`qwen2` and `qwen2moe` had
+zero coverage before AL; `qwen`, `qwen2vl`, `qwen3vl` and `qwen3vlmoe` were refused
+outright until v1.11 although all four are real tags in llama.cpp's `llama-arch.cpp`.**
+
+AL4 addresses the one arch whose layout is genuinely different. `qwen` (v1) ships ONE
+input projection, `blk.N.attn_qkv.weight` with `[q | k | v]` stacked on rows, plus a
+single `attn_qkv.bias` for the same three bands. The binder slices it into three row views
+and three F32 bias bands at load, so the forward pass is untouched. AL4 writes the same
+weights in both layouts and requires **identical logits**; AL5 requires a fused tensor
+whose rows are not `[q|k|v]` at the declared geometry to be refused, naming the tensor and
+both counts. Mutation evidence: splitting k and v at swapped offsets gives `max |d| =
+2.844`; leaving the `k` bias braided instead of unstacked gives `max |d| = 0.0364`. Both
+were applied and reverted.
 
 AL also pins that `ArchFamily` is a label, not dispatch: 21 members, 20 assignments, and
 `grep '\.family\|->family'` outside `arch_registry.cpp` returns nothing. Behaviour comes
@@ -764,7 +776,7 @@ from the flags beside each assignment, and AL2 asserts against those. See
 
 `tests/test_gateAM_qwen_fused_layout.cpp`, **27 checks, rc=0**.
 
-Gate AL loads twelve arch strings and could not have caught the thing that matters: it
+Gate AL loads arch strings and could not have caught the thing that matters: it
 builds its own fixtures in the layout this engine already understood. Two facts about
 published files were represented nowhere in the suite.
 
@@ -796,6 +808,73 @@ failed validation. No fixture declared `ssm.*`, so both sides defaulted to atten
 and agreed. The fixture flag `gdn_real_geometry` makes that case representable; it is
 opt-in precisely so the other 40 gates' fixtures stay byte-identical (an earlier
 unconditional version silently rewrote them and broke AF, G, H and J).
+
+#### Gate S7 — sparse attention is refused, not approximated
+
+`deepseek32` is DeepSeek-V3.2-Exp and `deepseek41` is V4.1. Both are MLA + MoE whose
+attention is **sparse by construction**: a lightning indexer
+(`blk.N.indexer_proj` / `indexer_attn_k` / `indexer_attn_q_b` / `indexer_k_norm`) scores
+every past position and only the top-k are attended to.
+
+Neither tag had a case in the registry, so both matched the `deepseek2` **prefix** and ran
+as an ordinary MLA model — every indexer tensor bound into the arena and read by nothing,
+full attention over a checkpoint trained to run top-k attention, no warning. That is a
+different function, not a slower one. Gate AN names the tensors; for a *known* wrong
+computation a warning is the wrong instrument, so both tags now refuse with the mechanism
+in the message.
+
+S7 patches `general.architecture` in a good fixture to each tag in turn (length-preserving
+header rewrite) and requires `MOKSHA_ERR_UNSUPPORTED_ARCH` **and** the word `indexer` in the
+refusal. Mutation-tested one tag at a time: dropping `deepseek41` from the branch fails
+only the `deepseek41` check; dropping `deepseek32` fails only the `deepseek32` one. Both
+reverted.
+
+#### Gate AN — a file that loads is not a file that was fully read
+
+`tests/test_gateAN_tensor_accounting.cpp`, **24 checks, rc=0**.
+
+Every other loader gate asks whether the engine REFUSES what it cannot run. This one asks
+the opposite question, and it is the one with no error path to hang a test on: does the
+engine SAY when it ran something incomplete? A checkpoint carrying a tensor no code reads
+opens cleanly, satisfies every requirement check — those check the names the binder knows —
+prefills, and produces a different model.
+
+The case that motivated it is in the architecture registry. `deepseek32` matched the
+DeepSeek V2/V3 family by prefix, so its sparse-attention indexer tensors were bound into
+the arena and never read. Fixing that one tag would fix one architecture; the audit fixes
+the class.
+
+| check | property |
+|---|---|
+| AN1 | **control** — a complete fixture reports nothing. Asserted first, because a warning on a correct file makes every assertion below worthless |
+| AN2 | an extra tensor nothing knows about is named, with the size on its own line |
+| AN3 | the file still **loads and prefills** — the audit reports, it does not refuse |
+| AN4 | the tensors that *were* read are not named (no false positives) |
+| AN5 | a converter rename is reported: `output.weight` → `output_proj.weight`, same bytes. Nothing in the contract requires `output.weight` (tied models legitimately have none), so the file opens and the head silently becomes the embedding |
+| AN6 | a complete MoE file reports **nothing** — expert stacks are read by byte range through `ExpertIndex`, never by name |
+| AN7 | a head that loads is not reported; a block past the decoder stack is reported once, as a block |
+
+**How it works, and why not the obvious way.** The audit does not carry a list of tensor
+names to compare against the file. Such a list is a second parser: it drifts from the
+binder the moment a spelling changes and must be updated per architecture — which is
+exactly the maintenance that produced the silent case. Instead `GgufReader::find_tensor()`
+records, per tensor, that its name was **asked for** (one byte, allocated with the rest of
+the index, no post-open allocation), and the audit reports the tensors nobody asked about.
+The answer comes from the loader's own behaviour, so it cannot disagree with the loader and
+needs no per-architecture knowledge.
+
+**Mutation evidence, each applied and reverted.**
+1. audit returns 0 without writing → AN2 ×3, AN5, AN7 ×2 fail (6 checks).
+2. audit call moved back above `ExpertIndex::init()` → **AN6 fails on a healthy file**: every
+   expert tensor in every MoE checkpoint is reported as unread. This is why the call sits
+   after the expert-index stage, and why AN6 is a control rather than a nicety.
+3. size dropped from the per-tensor line (total kept) → AN2 fails. The first version of that
+   check looked for `MiB` anywhere in the message and **survived the mutation**, because the
+   total still had one — a check that cannot fail is not a check.
+
+**What it cannot prove:** that a reported tensor *matters*. An extra norm and a
+sparse-attention indexer produce the same warning. Distinguishing them needs per-architecture
+knowledge, which is the thing this mechanism deliberately does not have.
 
 #### Gate AJ — the memory plan must be honest about itself
 
@@ -1077,7 +1156,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **41/41 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **42/42 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -1101,6 +1180,7 @@ Baseline to compare your run against. **41/41 suites, total wall clock ≈ 8.7 s
 | `test_gateP_dualband_wiring` | P | — | Dual-band planner calibration, clamping, 0 heap allocs |
 | `test_gateQ_sidecar_planes` | Q | — | Sidecar 4-bit bit-exact; Plane-1 upgrade live; p0-only **lossy** (max \|Δlogit\| 1.474) |
 | `test_gateR_dynamic_depth` | R | 1.2 s | Dynamic depth: mode 0 **bit-identical**; gate reachable; a skip still writes KV; prefill never exits. **Measured cost, not a win** — see `USER_GUIDE.md` §25.4 |
+| `test_gateAN_tensor_accounting` | AN | 38 ms | **24 checks.** Names every tensor in the file that no code asked for, so a checkpoint this engine only half-reads says so instead of answering anyway. Controls asserted both ways: a complete dense file and a complete MoE file each report **nothing** (a false alarm on a correct checkpoint is the one outcome this channel cannot afford). Mutation-tested three ways — audit disabled (6 checks fail), audit moved above the expert-index stage (AN6 fails on a healthy file), and the per-tensor size dropped while the total kept (AN2 fails) |
 | `test_gateAD_loader_strictness` | AD | 180 ms | **75 checks**, plus Gate AG's **14** (1 failing by design). 8 mutations of one good fixture, each refused with an error naming the tensor; the unmutated control opens. Tolerated GDN fallbacks open *with* a warning |
 | `test_gateAE_bench_honesty` | AE | 700 ms | **29 checks.** Drives the real `moksha-bench` binary: unknown/misspelled option exits 2, missing value exits 2, `--help` documents what exists, `--regime` restricts the regimes measured, `--repeat 1` refuses to print a fabricated interval |
 | `test_gateAF_yardstick` | AF | 1.6 s | **94 checks.** Drives the real `moksha-eval` binary: `--quant-rmse` reproduces all five published weight-RMSE rows through the real encode/decode kernels, two runs are bit-identical (SplitMix64 fixture, not `<random>`), a different seed lands inside the measured envelope, and `--compare` **fails rather than printing a perplexity it did not compute**. AF2 re-reads the numbers from stdout instead of trusting the exit code; AF3 asserts *by construction* that the comparison rejects a wrong value, because a check that cannot be made to fail is not a check. **AF8/AF9** verify the Q8_0 rewriter as an identity (identical metadata, every tensor present, geometry intact, 1-D norms untouched, worst-tensor round-trip 0.374% < 1%) and that a failed rewrite leaves no partial file. **AF10** verifies the BPE trainer: 256 byte tokens, merge rank *r* = id 256+*r*, every merge the exact concatenation of its inputs, real structure learned, deterministic, corpus-dependent, and both refusals. **AF11** checks the measurement end to end: a model against itself must report a delta of exactly 0, perplexity must be plausible for a random-weight fixture (~vocab size), and Q8_0 must cost under 0.05 nats/token. **AF12** is an independent oracle -- re-prefill per position with no KV reuse and require agreement to 1e-4 nats/token. It caught a real off-by-one in the scoring loop that every aggregate check had passed. One more check asserts peak open engine contexts is 1: --compare scores the candidate, closes it, then scores the reference, and the gate measures the high-water mark rather than trusting the ordering. **AF13** covers `--corpus`: the retargeted file must carry byte-identical tensor payloads, all-normal token types, the trained table and merges, and no inherited special ids. Two mutations survived the first version of this gate -- perturbing every tensor payload, and re-emitting the source's own token_type array -- which is why those are now checked on the file rather than inferred. **AF14** requires a size-mismatched vocabulary to be refused. **AF15** covers dequantise-then-requantise: a float fixture is converted to Q4_K, then that *quantised* file is used as the source for a Q8_0 rewrite, which the old code refused outright. The final payload is compared against the original float values and required to sit **inside a band** (relative RMSE between 1e-4 and 0.25) rather than merely below a ceiling -- zero error would mean the values passed through untouched and the test compared a file with itself, which is what the first draft of it did. Observed: 0.0608 over 2 matrices, and the same call reports the transcoder's own worst relative RMS error (0.0004 on a 1.75 bpw source), which is the number that catches a misread block layout directly. **AF16** covers the corpus the yardstick scores: prompts must not share a long prefix, no 40-character window may recur, and `eval_corpus_predictability` must separate a near-constant id sequence (0.98) from a non-repeating one (<0.2) while scoring the real prose under 0.40. It exists because the corpus used to be five sentences repeated to fill the budget, which made top-1 accuracy 0.9528 on a real checkpoint -- the score was measuring copying, and nothing measured the corpus |

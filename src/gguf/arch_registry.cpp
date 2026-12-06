@@ -219,11 +219,48 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->has_qk_norm      = true;
         out_hp->gdn_layer_stride = 4;
         out_hp->rope_freq_base   = 1000000.0f;
+    } else if (str_eq(arch, "qwen2vl")) {
+        // The TEXT tower of the Qwen2-VL / Qwen2.5-VL checkpoint. The vision encoder is a
+        // separate mmproj file, so what this engine evaluates is an ordinary Qwen2 stack:
+        // same tensors, same rope. Refusing it made every published Qwen2.5-VL text
+        // conversion unusable for no reason.
+        out_hp->family         = ArchFamily::QWEN2_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "qwen3vl") || str_eq(arch, "qwen3vlmoe")) {
+        // Qwen3-VL text tower, dense and MoE. Qwen3's attention with per-head QK norms;
+        // the MoE variant routes experts exactly like qwen3moe.
+        //
+        // `deepstack` is the one thing here with no counterpart in the dense Qwen3 file:
+        // the image embeddings are injected into the residual stream at the first N
+        // layers. Those tensors live in the mmproj file, not this one, so their absence
+        // costs nothing for text -- and any `deepstack` tensor that IS present in this
+        // file would be reported by the tensor audit rather than silently dropped.
+        out_hp->family         = ArchFamily::QWEN3_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->has_qk_norm    = true;
+        out_hp->rope_freq_base = 1000000.0f;
     } else if (str_eq(arch, "qwen3moe") || str_eq(arch, "qwen3")) {
         out_hp->family         = ArchFamily::QWEN3_MOE;
         out_hp->rope_neox      = true;
         out_hp->has_qk_norm    = true;
         out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "qwen")) {
+        // Qwen v1. The tag is REAL (`LLM_ARCH_QWEN` in llama-arch.cpp) and was missing
+        // here, so every Qwen1 checkpoint -- Qwen-7B/14B, the first llama.cpp conversion
+        // this project would ever be handed -- was REFUSED as an unknown architecture.
+        //
+        // What it needs that no other Qwen does: ONE projection, blk.N.attn_qkv.weight,
+        // with [q | k | v] stacked on rows and a matching single bias vector. The binder
+        // slices it into three row views at load (bytecode.cpp, wq_is_fused_qkv), so the
+        // forward pass is the ordinary attention path.
+        //
+        // Deliberately NOT sharing the qwen2 branch: qwen2 sets rope_freq_base = 1e6,
+        // which is a Qwen2 property. Qwen v1 uses the 10000 default, and silently
+        // importing the neighbour's value would rotate every position differently.
+        out_hp->family         = ArchFamily::QWEN2_MOE;  // plain attention + dense FFN
+        out_hp->rope_neox      = true;
+        out_hp->rope_freq_base = 10000.0f;
     } else if (str_eq(arch, "qwen2moe") || str_eq(arch, "qwen2")) {
         out_hp->family         = ArchFamily::QWEN2_MOE;
         out_hp->rope_neox      = true;
@@ -232,7 +269,48 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
                (str_starts(arch, "deepseek") && (str_contains(model_name, "V4") || str_contains(model_name, "v4")))) {
         out_hp->family      = ArchFamily::DEEPSEEK_V4;
         out_hp->router_func = RouterFunc::SIGMOID;
-    } else if (str_starts(arch, "deepseek2") || str_starts(arch, "deepseek3") || str_eq(arch, "deepseek")) {
+    } else if (str_eq(arch, "deepseek32") || str_eq(arch, "deepseek41")) {
+        // ------------------------------------------------------------------
+        // LASER / sparse attention: REFUSE, do not approximate.
+        //
+        // `deepseek32` is DeepSeek-V3.2-Exp, and `deepseek41` is V4.1. Both are
+        // MLA + MoE whose attention is *sparse by construction*: a lightning indexer
+        // scores every past position and only the top-k are attended to. The tensors
+        // that implement it are NOT optional decoration:
+        //
+        //   blk.N.indexer_proj.weight       [n_embd,   indexer_n_head]
+        //   blk.N.indexer_attn_k.weight     [n_embd,   indexer_head_size]
+        //   blk.N.indexer_attn_q_b.weight   [q_lora,   indexer_n_head*head_size]
+        //   blk.N.indexer_k_norm.weight     [indexer_head_size]
+        //   blk.N.indexer_k_norm.bias       [indexer_head_size]
+        //
+        // This engine has no indexer and no sparse KV selection. Before this branch it
+        // also had no case for either tag, so BOTH fell into the `deepseek2` prefix
+        // match, loaded as an ordinary MLA model, and ran FULL attention over a
+        // checkpoint trained to run top-k attention. That is not a slower answer, it is
+        // a different function: the model would attend to positions it has learned to
+        // ignore, using a KV cache the indexer was supposed to prune.
+        //
+        // The tensor audit (Gate AN) would name those five tensors per layer, which is
+        // why this is visible at all -- but a warning is the wrong instrument for a
+        // known-wrong computation. A refused load is recoverable; a confident wrong
+        // answer is not. This is the same judgement as `falcon-h1`, made before the file
+        // runs rather than after.
+        //
+        // V4 (no `.1`) is a different architecture and is handled above, not here.
+        std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
+                      "architecture '%s' uses a lightning indexer to select sparse KV "
+                      "(blk.N.indexer_*); this engine computes full attention only, so "
+                      "running it would attend to positions the model was trained to "
+                      "ignore. Refused rather than approximated -- use llama.cpp for this "
+                      "checkpoint", arch);
+        return false;
+    } else if (str_starts(arch, "deepseek2") || str_starts(arch, "deepseek3") ||
+               str_eq(arch, "deepseek")) {
+        // V2, V3 and the (invented but harmless) `deepseek3` alias: MLA with FULL
+        // attention. V3.2 drops the full attention for an indexer, which is why the two
+        // tags that do are refused by the branch above instead of being matched here by
+        // prefix -- the prefix match is exactly how `deepseek32` used to run wrong.
         out_hp->family = ArchFamily::DEEPSEEK_V2_3;
         if (str_starts(arch, "deepseek3")) out_hp->router_func = RouterFunc::SIGMOID;
     } else if (str_eq(arch, "flint") || str_eq(arch, "flint_moe") || str_starts(arch, "flint")) {

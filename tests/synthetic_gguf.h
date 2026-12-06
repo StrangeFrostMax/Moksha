@@ -521,11 +521,40 @@ struct SynthModelSpec {
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
 
+    // Test-only: extra tensors that are NOT part of any contract, written on top of a
+    // complete, loadable model. They model the real case Gate AN exists for -- a newer
+    // architecture revision, or a converter that emits a projection this engine has
+    // never heard of. A file like this is not corrupt: every tensor the engine wants is
+    // present and correctly shaped, so every requirement check passes and the run
+    // silently computes without whatever the extra tensors carry.
+    struct ExtraTensor {
+        const char* name = nullptr;
+        uint64_t    rows = 0;   // rows of length d_model
+    };
+    std::vector<ExtraTensor> extra_tensors;
+
+    // Qwen v1's layout: ONE blk.N.attn_qkv.weight with [q | k | v] stacked on rows and a
+    // single blk.N.attn_qkv.bias covering the same three bands, instead of attn_q/k/v and
+    // their separate biases. The bands are built from the SAME deterministic weights the
+    // split layout writes, so the two files describe the same function and a bit-exact
+    // comparison between them is meaningful.
+    bool        fused_qkv_layout   = false;
+    // Qwen v1's attention projections carry biases. `fused_qkv_layout` writes them as ONE
+    // braided blk.N.attn_qkv.bias; setting this with the split layout writes the same
+    // values as three per-band vectors, so the two files still describe one function and
+    // a bit-exact comparison between them is a test of the unstacking, not of a
+    // difference in the fixtures.
+    bool        qkv_bias           = false;
+
+    // Qwen3-VL's text tower carries per-head QK norms; folding that into `arch` would
+    // change the mapping for every existing fixture.
+    bool        qwen3vl_stack      = false;
+
     // Test-only corruption, applied to the builder immediately before the file is
     // written. Empty for every pre-existing gate, so their fixtures are unchanged --
     // this is additive and cannot perturb a passing test.
     struct Fault {
-        enum class Kind : uint8_t { DROP, RENAME, SHRINK_ROWS };
+        enum class Kind : uint8_t { DROP, RENAME, SHRINK_ROWS, RENAME_TENSOR };
         Kind        kind     = Kind::DROP;
         const char* name     = nullptr;
         const char* new_name = nullptr;   // RENAME only
@@ -739,7 +768,41 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 b.add_tensor_2d(tname, s.d_model, rows_total, s.weight_type, fw.data());
             }
 
-            if (!fuse_this) {
+            if (s.fused_qkv_layout && !layer_is_gdn) {
+                // [q | k | v] on rows, one tensor. Same per-band weights as the split
+                // layout below, in the same order the binder slices them back out.
+                const size_t rows_total = static_cast<size_t>(q_dim) + k_dim + v_dim;
+                std::vector<float> fw(rows_total * s.d_model);
+                std::vector<float> hb(static_cast<size_t>(q_dim) * s.d_model);
+                fill_deterministic_weights(hb, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data(), hb.data(), hb.size() * sizeof(float));
+                fill_deterministic_weights(hb, static_cast<size_t>(k_dim) * s.d_model, 0x3000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data() + static_cast<size_t>(q_dim) * s.d_model, hb.data(), hb.size() * sizeof(float));
+                fill_deterministic_weights(hb, static_cast<size_t>(v_dim) * s.d_model, 0x4000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data() + static_cast<size_t>(q_dim + k_dim) * s.d_model, hb.data(), hb.size() * sizeof(float));
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_qkv.weight", l);
+                b.add_tensor_2d(tname, s.d_model, rows_total, s.weight_type, fw.data());
+
+                if (s.qkv_bias) {
+                std::vector<float> qkv_bias(rows_total);
+                {
+                    std::vector<float> bq(q_dim), bk(k_dim), bv(v_dim);
+                    fill_deterministic_weights(bq, q_dim, 0x2100ULL + l, 0.10f);
+                    fill_deterministic_weights(bk, k_dim, 0x3100ULL + l, 0.10f);
+                    fill_deterministic_weights(bv, v_dim, 0x4100ULL + l, 0.10f);
+                    std::memcpy(qkv_bias.data(), bq.data(), bq.size() * sizeof(float));
+                    std::memcpy(qkv_bias.data() + q_dim, bk.data(), bk.size() * sizeof(float));
+                    std::memcpy(qkv_bias.data() + q_dim + k_dim, bv.data(), bv.size() * sizeof(float));
+                }
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_qkv.bias", l);
+                b.add_tensor_1d_f32(tname, rows_total, qkv_bias.data());
+                }
+                // The per-band biases the split layout writes would make this file say
+                // two different things about the same projection, so they are replaced
+                // by the braided vector above, exactly as a Qwen1 converter emits.
+            }
+
+            if (!fuse_this && !(s.fused_qkv_layout && !layer_is_gdn)) {
                 // On a GDN layer the engine slices q/k/v in GDN geometry (group_count x
                 // state_size and time_step_rank x value dim), because the delta rule
                 // wants its own head split -- NOT the attention head count. Emitting the
@@ -757,6 +820,21 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
                 fill_deterministic_weights(w, static_cast<size_t>(g_v_rows) * s.d_model, 0x4000ULL + l * 31, 0.08f);
                 b.add_tensor_2d(tname, s.d_model, g_v_rows, s.weight_type, w.data());
+
+                if (s.qkv_bias && !layer_is_gdn) {
+                    // Same values the fused layout braids into one vector, so a file in
+                    // either layout describes the same model.
+                    std::vector<float> bq(q_dim), bk(k_dim), bv(v_dim);
+                    fill_deterministic_weights(bq, q_dim, 0x2100ULL + l, 0.10f);
+                    fill_deterministic_weights(bk, k_dim, 0x3100ULL + l, 0.10f);
+                    fill_deterministic_weights(bv, v_dim, 0x4100ULL + l, 0.10f);
+                    std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.bias", l);
+                    b.add_tensor_1d_f32(tname, q_dim, bq.data());
+                    std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.bias", l);
+                    b.add_tensor_1d_f32(tname, k_dim, bk.data());
+                    std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.bias", l);
+                    b.add_tensor_1d_f32(tname, v_dim, bv.data());
+                }
             }
 
             if (layer_is_gdn && s.include_full_gdn) {
@@ -912,6 +990,13 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         }
     }
 
+    for (const auto& x : s.extra_tensors) {
+        if (!x.name || x.rows == 0) continue;
+        std::vector<float> xw(static_cast<size_t>(x.rows) * s.d_model);
+        fill_deterministic_weights(xw, xw.size(), 0x7F00ULL, 0.05f);
+        b.add_tensor_2d(x.name, s.d_model, x.rows, GgmlType::F32, xw.data());
+    }
+
     using FaultKind = SynthModelSpec::Fault::Kind;
     for (const auto& f : s.faults) {
         bool ok = false;
@@ -919,6 +1004,11 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             case FaultKind::DROP:        ok = b.drop_tensor(f.name); break;
             case FaultKind::RENAME:      ok = b.rename_tensor(f.name, f.new_name); break;
             case FaultKind::SHRINK_ROWS: ok = b.set_tensor_rows(f.name, f.rows); break;
+            // RENAME is a bound name moved away from the binder; RENAME_TENSOR is the
+            // same operation used to model a CONVERTER rename -- a tensor that the file
+            // has and the engine never asks about. They are the same mutation; the two
+            // names exist so a gate can say which failure it is testing.
+            case FaultKind::RENAME_TENSOR: ok = b.rename_tensor(f.name, f.new_name); break;
         }
         // A fault naming a tensor the fixture does not contain would make the gate
         // test nothing while reporting a pass. Refuse to write instead.

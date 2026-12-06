@@ -78,6 +78,16 @@ public:
     const GgufKvEntry&    kv_at(uint32_t i) const noexcept { return kvs_[i]; }
     const GgufTensorInfo* find_tensor(const char* name) const noexcept;
 
+    // Did anything ask the index for tensor i? find_tensor() sets this on every hit.
+    //
+    // This is the honest form of "is this tensor used": it records what the LOADER did,
+    // so it cannot drift from the loader. A tensor that is present and never asked for
+    // is one the forward pass will not read, whatever its name looks like -- including
+    // the fused/split aliases and the tensors a converter renamed underneath us.
+    bool tensor_was_asked(uint32_t i) const noexcept {
+        return tensor_used_ != nullptr && i < n_tensors_ && tensor_used_[i] != 0u;
+    }
+
     bool get_u32(const char* key, uint32_t* out) const noexcept;
     bool get_i32(const char* key, int32_t* out) const noexcept;
     bool get_f32(const char* key, float* out) const noexcept;
@@ -106,6 +116,8 @@ private:
     GgufTensorInfo* tensors_       = nullptr;
     uint32_t*       tensor_ht_     = nullptr; // Open-addressed hash table (0xFFFFFFFF = empty)
     uint32_t        tensor_ht_cap_ = 0;
+    uint8_t*        tensor_used_       = nullptr; // 1 byte per tensor: asked for by name
+    size_t          tensor_used_bytes_ = 0;
 };
 
 } // namespace moksha
