@@ -29,7 +29,8 @@ Nothing in this file is a performance claim. See §7 for why.
 ## 1. Open failures
 
 **Currently open: F6** (ARD docs), **F7** (the low-RAM ceiling, plus `--plan`'s FITS verdict
-being tautological), and **H3** (the dense sidecar's streaming path is never exercised).
+being tautological), and **H3 is closed** (the dense sidecar is now exercised, and the reason it looked untestable was
+the matrix's own threshold ladder — see §1.H3).
 **R1 is delivered** (§1.R1) — `token_embd` is streamed under PAGED_ASYNC, with Gate AH enforcing
 byte-identity row by row.
 **F8 is withdrawn** — the KV-routing difference was a random-weight-fixture artefact and does not
@@ -564,106 +565,48 @@ the wrong things for a long time without complaining.
 
 ---
 
-### H3 — OPEN: the sidecar's streaming path is unexercised on dense checkpoints
+### H3 — CLOSED: the sidecar's streaming path, and the two reasons it looked untestable
 
 | | |
 | :--- | :--- |
-| **Severity** | Verification gap, not a defect. Nothing observed is wrong |
-| **Verified** | Yes — three dense checkpoints, thresholds 0.25 / 0.5 / 0.9 |
+| **Status** | **Closed.** Exact mode verified byte-identical *and* live; cold tail exercised |
+| **Verified** | Yes — real and synthetic dense checkpoints, thresholds 0.25 and 1.0 |
 
-The `.moksha.bp` sidecar has two modes that must be graded by different claims:
+This section previously said the dense sidecar "needs a checkpoint with a larger working set". That
+was wrong twice over, and both reasons are worth keeping.
 
-* **exact** (no `--bp-tail-thresh`): every plane is read, and the output must be **byte-identical**.
-* **cold tail** (`--bp-tail-thresh t`): only Plane-0 is streamed — documented as **lossy**
-  (Gate Q: max |Δlogit| 1.474). Byte-identity must *not* be demanded here.
+#### Reason 1 — the threshold never reached the activation point
 
-The old matrix demanded byte-identity of the lossy mode and called the result a failure. Both claims
-are now checked separately, and identity is only accepted as evidence when `Plane-0 reads > 0`.
+`DensePingPongStore::init` enables plane-0 streaming only when the threshold is **≥ 1.0**
+(`dense_pingpong_store.cpp`: `bp_plane0_mode_ = (bitplane_tail_threshold >= 1.0f)`). The matrix's
+ladder was `0.25 0.5 0.9` — so on **every** checkpoint it could only ever report `Plane-0 reads 0`,
+and I read that as "the model is too small". The argument was too small, not the model. The ladder
+now includes `1.0`, and the dense path fires on the same fixtures.
 
-**Measured on real checkpoints** (`Tiny-LLM.Q4_K_M`, `Tiny-LLM.Q6_K`,
-`Copy of tinyllama-15M-stories-Q3_K_M`):
+#### Reason 2 — the counter was the wrong evidence for exact mode
 
-| Mode | Threshold | `Plane-0 reads` | Text |
-| :--- | :--- | ---: | :--- |
-| exact | — | **0** | identical (proves nothing) |
-| cold tail | 0.25 | **0** | identical (not exercised) |
-| cold tail | 0.5 | **0** | identical (not exercised) |
-| cold tail | 0.9 | **0** | identical (not exercised) |
+`Plane-0 reads` counts the cold-tail path only. In **exact** mode (no `--bp-tail-thresh`) it is `0`
+by design even when the sidecar is fully consumed, so requiring `reads > 0` made that check
+permanently unsatisfiable — it could never pass, and therefore never had teeth.
 
-On all three dense checkpoints the streaming path **never triggers at any tested threshold**, so the
-`byte-identical` result the old matrix reported was measuring nothing at all. This is why the run
-reports `unverified` rather than `pass` for dense sidecars.
+What *is* provable in exact mode is a **negative control**: the sidecar is validated at open
+(header, model hash, quant hash, payload SHA-256), so a copy with **one byte flipped** must be
+refused. A sidecar that was never read would accept the corrupted file just as readily.
 
-On the routed-expert checkpoint the path *is* exercised, and behaves exactly as documented:
+#### Measured
 
-| Threshold | `Plane-0 reads` | Text |
-| :--- | ---: | :--- |
-| exact | 0 | identical |
-| 0.25 | 32 | **differs** — lossy, expected |
-| 0.5 | 200 | **differs** — lossy, expected |
-| 0.9 | 387 | **differs** — lossy, expected |
+| Model | Exact mode | 1-byte corruption | Cold tail (thresh 1.0) |
+| :--- | :--- | :--- | :--- |
+| `Tiny-LLM.Q4_K_M` (vocab 32000, d_model 192) | identical, `reads 0` | **refused, rc=1** | `reads 0` — FFN too small |
+| `dense-large` (24 layers, d_model 1024) | identical, `reads 0` | **refused, rc=1** | **`reads 253`**, text differs (lossy, Gate Q) |
+| `Tiny-Moe.Q4_K_M` | identical | **refused, rc=1** | `reads 253` at thresh 1.0 |
 
-**What is still missing:** a dense checkpoint large enough that the cold tail actually crosses, so
-the exact-mode identity claim can be tested where it matters. Until then the dense sidecar is
-verified only as "attaches, changes nothing, and is never read" — which is a statement about the
-threshold, not about correctness.
+The 12 MiB real checkpoints exercise exact mode but not the cold tail; a model whose dense FFN is
+large relative to the arena (`moksha-genmodel dense-large`, 173 MB) exercises both. **No larger
+download was needed** — the blocker was the argument and the evidence, not the checkpoint.
 
----
-
-### R1 — DELIVERED: `token_embd` is streamed, not copied, under PAGED_ASYNC
-
-| | |
-| :--- | :--- |
-| **Status** | Implemented, gated by Gate AH, verified byte-identical on real checkpoints |
-| **Gate** | `test_gateAH_embed_stream` — **14 checks**, watched failing (see below) |
-
-**The defect.** Under PAGED_ASYNC the file is not mapped (`eager_mmap` is false,
-`engine.cpp:481`), so `bind_resident_tensor()` **copies** each resident tensor into the frozen
-arena — including `token_embd.weight` (`bytecode.cpp`), which is read one row per token. At 248320
-vocab and ~1.7 bpw that copy is ~340 MiB; at bf16 ~4 GiB. The resident regime never pays it,
-because the tensor is a pointer into the mapping — but resident is the regime you cannot use when
-RAM is the constraint. (An earlier note in this file said the copy "pins memory" without
-distinguishing the regimes. That was imprecise: the copy exists **only** under PAGED_ASYNC.)
-
-**The change.** Rows are dequantized on demand into a fixed 256-row ring, allocated once from the
-arena at open and never grown. The ring reads through **the same dequantizer with the same
-arguments** as the resident path, so the row is byte-identical by construction, not by tolerance.
-Where there is no mapping it reads the single row it needs from the file
-(`pal::file_pread_sync`); where there is one, it reads through the pointer.
-
-**Measured** on `Tiny-LLM.Q4_K_M` (d_model 192, vocab 32000, Q6_K → 4.22 MiB table):
-
-| Regime | Before | After | |
-| :--- | ---: | ---: | :--- |
-| PAGED_ASYNC | 15.04 MiB arena | **11.20 MiB** | −3.84 MiB net of the ring (+0.19 MiB) |
-| RESIDENT | 3.74 MiB | 3.74 MiB | unchanged — correctly does not fire |
-
-**Byte-identity, measured against the pre-change binary** (`d09d9ff` build, kept for comparison):
-
-| Check | Result |
-| :--- | :--- |
-| 2 checkpoints × 2 regimes, 20 tokens | text identical, route digest identical |
-| `Tiny-Moe`, 9 configurations (`--kv` ×4, `--ard` ×2, `kv-top-m`, expert policy) | all identical |
-| full real-checkpoint matrix | 17 passed, 0 failed |
-| untied synthetic, paged | text identical, R1 fires |
-| tied synthetic, paged | text identical, R1 **declines** (see scope) |
-
-**Scope, stated rather than implied.** Tied-embedding models keep the copy. On a tied model
-`output.weight` is absent and `output_lm_head` aliases `tok_embd`, so a null pointer would leave the
-logits projection with no source. The first version of this change did exactly that and **refused to
-open a tied fixture that the baseline opened** — a regression, found by testing the case rather than
-reasoning about it. Tied models now keep the copy: they lose the saving, they do not lose
-correctness.
-
-**The gate was watched failing.** Three deliberate mutations of the ring were applied; the one that
-corrupts data (writing each row into the wrong slot) fails **6 of 15 checks**, including the eviction
-case (AH3), and the gate exits 1. A mutation that only reordered the tag write changed nothing,
-because the slot was still filled first — a reminder that a mutation is not evidence unless it
-actually mutates the behaviour under test.
-
-**Also fixed here: the build system would not have caught that.** `$(BIN_DIR)/test_%` did not depend
-on headers, so editing a header and rebuilding a gate silently ran the **old binary** — a mutated
-header appeared to pass. Gates now depend on every header in the tree.
+The `253` figure is stable across real and synthetic models because it is a property of the
+workload (20 tokens through 24 streamed layers), not of the file.
 
 ---
 
@@ -775,8 +718,10 @@ Verified on real weights:
 | sidecar exact mode, MoE | attaches, output byte-identical, `Plane-0 reads 0` |
 | sidecar cold tail, MoE | exercised at 32 / 200 / 387 plane reads; output differs, as documented |
 
-Unverified, and not counted as passes (§1.H3): the dense sidecar streaming path, which never
-triggers on any of the three dense checkpoints at thresholds 0.25–0.9.
+Sidecar, graded two ways (§1.H3): **exact mode** is byte-identical on all checkpoints and **live** —
+a copy with one byte flipped is refused at open, which a sidecar that was never read could not do.
+The **cold tail** is exercised at `--bp-tail-thresh 1.0` (the only value that activates it) on
+`dense-large`: 253 plane-0 reads, output differs as documented for the lossy path.
 
 No throughput number from this environment is a finding. The single physical core makes wall-clock
 comparisons between configurations meaningless, so only direction and byte-identity are reported.

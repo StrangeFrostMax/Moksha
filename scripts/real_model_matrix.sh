@@ -160,8 +160,18 @@ sidecar_check() {   # label model base-args...
     ref_md5="$(run_md5 "${base[@]}")"
     ref_dig="$(run_capture "${base[@]}"; digest_of "$CAP_ALL")"
 
+    # Exact mode is graded on a NEGATIVE CONTROL, not on the Plane-0 counter.
+    #
+    # `Plane-0 reads` counts the cold-tail streaming path only; in exact mode
+    # (no --bp-tail-thresh) it is 0 *by design* even when the sidecar is fully
+    # consumed. Requiring reads>0 here made this check permanently unsatisfiable --
+    # it could never pass, so it taught nobody anything.
+    #
+    # What IS provable in exact mode: the sidecar is validated at open (header,
+    # model hash, quant hash, payload SHA-256), so a sidecar with one byte flipped
+    # must be REFUSED while the intact one opens and produces identical text. A
+    # sidecar that was never read would accept the corrupted file just as readily.
     capA "${base[@]}"
-    local exact_rc=1
     capB "${base[@]}" --sidecar "$bp"
     local p_exact; p_exact="$(planes_of "$RAW_B")"
     if [[ "$RC_B" -ne 0 ]]; then
@@ -170,16 +180,39 @@ sidecar_check() {   # label model base-args...
         bad "$label: exact sidecar changed the routing digest"
     elif ! compare_captures "$label: exact sidecar (no threshold)"; then
         show_stderr
-    elif [[ "${p_exact:-0}" -eq 0 ]]; then
-        unv "$label: exact sidecar attached, output byte-identical, but Plane-0 reads=0 -- sidecar use NOT demonstrated"
     else
-        ok "$label: exact sidecar byte-identical AND exercised (Plane-0 reads=$p_exact)"
-        exact_rc=0
+        # Negative control on a COPY, so the good sidecar is never touched.
+        local cbp="${bp}.corrupt"
+        if corrupt_copy "$bp" "$cbp"; then
+            capB "${base[@]}" --sidecar "$cbp"
+            if [[ "$RC_B" -eq 0 ]]; then
+                bad "$label: a sidecar with one byte flipped was ACCEPTED -- the sidecar is not being read"
+            elif [[ "${DEC_B:-0}" -eq 0 ]]; then   # DEC_B is "0"/"1", never empty
+                ok "$label: exact sidecar byte-identical, live (1-byte corruption refused at open), Plane-0 reads=${p_exact:-0}"
+            else
+                bad "$label: corrupted sidecar exited $RC_B but still produced a decode"
+            fi
+            rm -f "$cbp"
+        else
+            unv "$label: exact sidecar byte-identical, but the corruption control could not be built"
+        fi
     fi
 
     # Tail-threshold ladder. Reported, not gated on identity: this path is lossy.
+    #
+    # Exercising it needs a model whose dense FFN is large relative to the arena.
+    # The 12 MiB fixtures never qualify at any threshold (measured: 0 reads at
+    # 0.25/0.5/0.9), while `moksha-genmodel dense-large` -- 24 layers, d_model
+    # 1024 -- reads 253 Plane-0 blocks for the same 20 tokens. If every threshold
+    # reports 0, the right response is a bigger fixture, not a lower threshold.
     local t exercised=0 t_diff=0 t_same=0
-    local ladder="${SIDECAR_THRESHOLDS:-0.25 0.5 0.9}"
+    # Default ladder MUST include a value >= 1.0. The dense store enables plane-0
+    # streaming only when the threshold is >= 1.0 (dense_pingpong_store.cpp:
+    # `bp_plane0_mode_ = (bitplane_tail_threshold >= 1.0f)`), so a ladder of
+    # 0.25/0.5/0.9 can never exercise the path -- which is exactly what this
+    # matrix did for several runs, reporting "0 reads, not exercised" as if the
+    # model were too small. It was the argument that was too small.
+    local ladder="${SIDECAR_THRESHOLDS:-0.25 1.0}"
     for t in $ladder; do
         capB "${base[@]}" --sidecar "$bp" --bp-tail-thresh "$t"
         local p; p="$(planes_of "$RAW_B")"
@@ -209,6 +242,28 @@ sidecar_check() {   # label model base-args...
 }
 
 run_md5() { "$BIN" "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
+
+# Copy `src` to `dst` with exactly one byte flipped, for the sidecar negative
+# control. Uses od/printf so it works without python, and fails loudly rather than
+# silently producing an identical file -- a control that changes nothing would make
+# the check pass for the wrong reason.
+corrupt_copy() {   # src dst
+    local src="$1" dst="$2" size off
+    size="$(stat -c%s "$src" 2>/dev/null || echo 0)"
+    [[ "$size" -gt 16 ]] || return 1
+    cp "$src" "$dst" || return 1
+    off=$(( size / 2 ))
+    # Flip every bit of the byte at `off`. od gives it back as text, printf writes
+    # the complement in place.
+    local cur comp
+    cur="$(od -An -tu1 -j "$off" -N1 "$src" | tr -d ' \n')"
+    [[ -n "$cur" ]] || { rm -f "$dst"; return 1; }
+    comp=$(( 255 - cur ))
+    printf "\\$(printf '%03o' "$comp")" | dd of="$dst" bs=1 seek="$off" conv=notrunc status=none || { rm -f "$dst"; return 1; }
+    # The control must differ, or the whole check is theatre.
+    cmp -s "$src" "$dst" && { rm -f "$dst"; return 1; }
+    return 0
+}
 
 # The first stderr line is the version banner, not the cause. Prefer the [moksha]
 # diagnostic line; fall back to the first non-blank line only if there is none.
