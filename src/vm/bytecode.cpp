@@ -1,4 +1,6 @@
 #include "src/vm/bytecode.h"
+
+#include <new>
 #include "src/pal/pal.h"
 #include <cstdio>
 #include <cstring>
@@ -40,8 +42,14 @@ bool bind_streamed_tensor_meta(const GgufReader& gguf, const ModelHParams& hp,
     return true;
 }
 
+// R1: when `defer_copy` is non-null, a tensor that would be COPIED into the arena is
+// instead left unbound and recorded in `*defer_copy`. The caller decides later
+// whether it can be served row-by-row; this function only reports the opportunity,
+// so a caller that declines leaves behaviour byte-identical.
 bool bind_resident_tensor(const GgufReader& gguf, const ModelHParams& hp, const char* name,
-                          StaticArena& arena, TensorBinding* out) noexcept {
+                          StaticArena& arena, TensorBinding* out,
+                          const char* defer_name = nullptr,
+                          TensorBinding* defer_copy = nullptr) noexcept {
     const GgufTensorInfo* ti = gguf.find_tensor(name);
     if (!ti || ti->byte_size == 0) return false;
 
@@ -53,6 +61,15 @@ bool bind_resident_tensor(const GgufReader& gguf, const ModelHParams& hp, const 
 
     if (gguf.file().mapped_base != nullptr) {
         out->ptr = static_cast<const uint8_t*>(gguf.file().mapped_base) + ti->abs_offset;
+        return true;
+    }
+
+    // A copy is about to be made. If the caller named this tensor as one it may be
+    // able to stream, hand back the metadata and let it decide. `abs_offset` is
+    // recorded in cols/rows' place? No -- the caller re-reads it from the index.
+    if (defer_name != nullptr && defer_copy != nullptr && std::strcmp(name, defer_name) == 0) {
+        *defer_copy = *out;
+        out->ptr = nullptr;
         return true;
     }
 
@@ -476,11 +493,57 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
                             const LoopConfig* loop_cfg,
                             char* warn_buf, size_t warn_cap) noexcept {
     if (!out_bindings) return false;
-    *out_bindings = ModelBindings{};
+    // Construct in place rather than assigning a fresh ModelBindings: the struct
+    // now owns an EmbedRowStream, which is deliberately non-copyable AND
+    // non-movable so an arena-backed ring cannot be duplicated by accident.
+    out_bindings->~ModelBindings();
+    new (out_bindings) ModelBindings{};
 
-    if (!bind_resident_tensor(gguf, hp, "token_embd.weight", arena, &out_bindings->tok_embd)) {
+    // token_embd is the one tensor worth streaming: it is looked up one row at a
+    // time and its size scales with the vocabulary, not with the model. Ask the
+    // binder to defer its arena copy and decide below.
+    // Deferring the copy is only safe when the embedding has no second reader. On a
+    // TIED model `output.weight` is absent and output_lm_head aliases tok_embd, so a
+    // null ptr would leave the logits projection with no source at all -- measured:
+    // a tied fixture crashed open with "output projection does not have its own
+    // binding". Tied models therefore keep the copy. That is a scope limit, not a
+    // silent failure: they lose the saving, they do not lose correctness.
+    const bool embd_tied = gguf.find_tensor("output.weight") == nullptr;
+    TensorBinding deferred_embd{};
+    const char* defer_name = embd_tied ? nullptr : "token_embd.weight";
+    TensorBinding* defer_out = embd_tied ? nullptr : &deferred_embd;
+    if (!bind_resident_tensor(gguf, hp, "token_embd.weight", arena, &out_bindings->tok_embd,
+                              defer_name, defer_out)) {
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing token_embd.weight");
         return false;
+    }
+    if (out_bindings->tok_embd.ptr == nullptr) {
+        // The copy was deferred. Try to serve rows from the ring; if that is not
+        // possible, pay for the copy as before, so a declined opportunity is
+        // indistinguishable from the old behaviour rather than a broken model.
+        const GgufTensorInfo* embd_ti = gguf.find_tensor("token_embd.weight");
+        const size_t row_bytes = embd_ti ? ggml_row_bytes(deferred_embd.type, deferred_embd.cols)
+                                         : 0;
+        const size_t table_bytes = row_bytes * static_cast<size_t>(deferred_embd.rows);
+        const size_t ring_bytes =
+            static_cast<size_t>(EmbedRowStream::kDefaultRows) * hp.d_model * sizeof(float);
+        // Only where the copy is worth avoiding: a table several times the ring.
+        if (embd_ti && row_bytes > 0 && table_bytes > 2u * ring_bytes &&
+            out_bindings->emb_stream.init(arena, hp.d_model, EmbedRowStream::kDefaultRows,
+                                          deferred_embd.type)) {
+            out_bindings->emb_stream.set_file_source(&gguf.file(), embd_ti->abs_offset);
+            out_bindings->emb_streamed = true;
+            out_bindings->emb_stream_bytes = table_bytes;
+            out_bindings->tok_embd = deferred_embd;   // metadata only; ptr stays null
+        } else {
+            void* buf = arena.alloc(table_bytes, kCacheLine);
+            if (!buf || !gguf.read_tensor_bytes(embd_ti, buf)) {
+                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "token_embd copy failed");
+                return false;
+            }
+            out_bindings->tok_embd = deferred_embd;
+            out_bindings->tok_embd.ptr = buf;
+        }
     }
     out_bindings->tok_embd_hadamard_inv =
         hp.hadamard.enabled &&

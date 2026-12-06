@@ -610,6 +610,46 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                 open_warn_, sizeof(open_warn_))) {
         return MOKSHA_ERR_BAD_GGUF;
     }
+    // ------------------------------------------------------------------------
+    // R1: token_embd rows on demand, instead of a whole resident copy.
+    //
+    // Under PAGED_ASYNC the file is not mapped (eager_mmap is false above), so
+    // bind_resident_tensor COPIES token_embd.weight into the arena. That copy is
+    // touched one row per token. For a 248k-vocab table at ~1.7 bpw it is
+    // hundreds of MiB of frozen arena bought for a sequential read of a few rows.
+    //
+    // What is dropped is the ARENA copy. The rows themselves are still read
+    // through the SAME handle and the SAME dequantizer as before, so the values
+    // are bit-identical by construction (Gate AH checks that against the resident
+    // path row by row). What is added is a fixed ring of dequantized rows, whose
+    // size does not depend on the vocabulary.
+    //
+    // Three conditions, all required: a mapped file (otherwise there is no
+    // "source without a copy" to read from), an enabled ring, and a table big
+    // enough to be worth it. Below the threshold the copy is cheaper than the
+    // ring, and a change that loses on small models for no reason is not a change
+    // worth making.
+    // ------------------------------------------------------------------------
+    // R1: the binding decided whether token_embd is streamed (bytecode.cpp); adopt
+    // that verdict here rather than re-deciding it, so there is one place that can
+    // be wrong instead of two that can disagree.
+    if (bindings_.emb_streamed) {
+        tok_embd_streamed_ = true;
+        std::snprintf(open_warn_, sizeof(open_warn_),
+                      "R1: token_embd rows streamed through a %u-row ring "
+                      "(%llu MiB resident copy avoided)",
+                      static_cast<unsigned>(bindings_.emb_stream.depth()),
+                      static_cast<unsigned long long>(bindings_.emb_stream_bytes >> 20));
+        // The output projection aliases token_embd on TIED models, and that alias
+        // is a pointer INTO the mapping. Losing the arena copy must not disturb it.
+        if (bindings_.output_lm_head.ptr == nullptr) {
+            std::snprintf(last_err_, sizeof(last_err_),
+                          "R1: token_embd is streamed but the output projection does not "
+                          "have its own binding");
+            return MOKSHA_ERR_BAD_GGUF;
+        }
+    }
+
     loop_count_  = bindings_.loop_count ? bindings_.loop_count : 1u;
     loop_span_   = bindings_.loop_span ? bindings_.loop_span : hp_.n_layers;
     loop_first_  = bindings_.loop_first;
@@ -1025,6 +1065,22 @@ void MokshaEngine::lookup_token_embd(const TensorBinding& emb, bool had_inv, int
     const uint32_t u_tok = (token >= 0 && static_cast<uint32_t>(token) < hp_.n_vocab)
                                ? static_cast<uint32_t>(token)
                                : 0u;
+    // R1: when the binding streams this tensor, take the row from its ring. The
+    // ring dequantizes through the same kernel with the same arguments, so the row
+    // is byte-identical to the resident path below (Gate AH proves that for every
+    // row of a fixture). A failed read returns nullptr and falls through to the
+    // resident path, which can only happen when that path is still valid.
+    if (bindings_.emb_streamed && &emb == &bindings_.tok_embd) {
+        if (const float* r = bindings_.emb_stream.lookup(emb.type, emb.rows, emb.ptr, u_tok,
+                                                         kernels_)) {
+            std::memcpy(dst, r, static_cast<size_t>(hp_.d_model) * sizeof(float));
+            if (had_inv && hp_.hadamard.enabled) {
+                prism_fwht_inverse_inplace(dst, hp_.d_model, hp_.hadamard.block_size,
+                                           hp_.hadamard.find_signs(hp_.d_model));
+            }
+            return;
+        }
+    }
     const size_t rb  = ggml_row_bytes(emb.type, hp_.d_model);
     const void*  row = static_cast<const uint8_t*>(emb.ptr) + static_cast<size_t>(u_tok) * rb;
     kernels_.dequant_row(emb.type, row, dst, hp_.d_model);

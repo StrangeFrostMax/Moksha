@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `56d8c58`, CI 5/5, `make check` 35/35,
-`make check-asan` 35/35, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 36/36,
+`make check-asan` 36/36, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -30,6 +30,8 @@ Nothing in this file is a performance claim. See §7 for why.
 
 **Currently open: F6** (ARD docs), **F7** (the low-RAM ceiling, plus `--plan`'s FITS verdict
 being tautological), and **H3** (the dense sidecar's streaming path is never exercised).
+**R1 is delivered** (§1.R1) — `token_embd` is streamed under PAGED_ASYNC, with Gate AH enforcing
+byte-identity row by row.
 **F8 is withdrawn** — the KV-routing difference was a random-weight-fixture artefact and does not
 reproduce on real checkpoints; §1.F8 explains why. **H2** is a fixed harness defect kept here
 because its reproducer is worth keeping. **F5 is fixed and gated.** **F1 is closed as "does not
@@ -608,6 +610,63 @@ threshold, not about correctness.
 
 ---
 
+### R1 — DELIVERED: `token_embd` is streamed, not copied, under PAGED_ASYNC
+
+| | |
+| :--- | :--- |
+| **Status** | Implemented, gated by Gate AH, verified byte-identical on real checkpoints |
+| **Gate** | `test_gateAH_embed_stream` — **14 checks**, watched failing (see below) |
+
+**The defect.** Under PAGED_ASYNC the file is not mapped (`eager_mmap` is false,
+`engine.cpp:481`), so `bind_resident_tensor()` **copies** each resident tensor into the frozen
+arena — including `token_embd.weight` (`bytecode.cpp`), which is read one row per token. At 248320
+vocab and ~1.7 bpw that copy is ~340 MiB; at bf16 ~4 GiB. The resident regime never pays it,
+because the tensor is a pointer into the mapping — but resident is the regime you cannot use when
+RAM is the constraint. (An earlier note in this file said the copy "pins memory" without
+distinguishing the regimes. That was imprecise: the copy exists **only** under PAGED_ASYNC.)
+
+**The change.** Rows are dequantized on demand into a fixed 256-row ring, allocated once from the
+arena at open and never grown. The ring reads through **the same dequantizer with the same
+arguments** as the resident path, so the row is byte-identical by construction, not by tolerance.
+Where there is no mapping it reads the single row it needs from the file
+(`pal::file_pread_sync`); where there is one, it reads through the pointer.
+
+**Measured** on `Tiny-LLM.Q4_K_M` (d_model 192, vocab 32000, Q6_K → 4.22 MiB table):
+
+| Regime | Before | After | |
+| :--- | ---: | ---: | :--- |
+| PAGED_ASYNC | 15.04 MiB arena | **11.20 MiB** | −3.84 MiB net of the ring (+0.19 MiB) |
+| RESIDENT | 3.74 MiB | 3.74 MiB | unchanged — correctly does not fire |
+
+**Byte-identity, measured against the pre-change binary** (`d09d9ff` build, kept for comparison):
+
+| Check | Result |
+| :--- | :--- |
+| 2 checkpoints × 2 regimes, 20 tokens | text identical, route digest identical |
+| `Tiny-Moe`, 9 configurations (`--kv` ×4, `--ard` ×2, `kv-top-m`, expert policy) | all identical |
+| full real-checkpoint matrix | 17 passed, 0 failed |
+| untied synthetic, paged | text identical, R1 fires |
+| tied synthetic, paged | text identical, R1 **declines** (see scope) |
+
+**Scope, stated rather than implied.** Tied-embedding models keep the copy. On a tied model
+`output.weight` is absent and `output_lm_head` aliases `tok_embd`, so a null pointer would leave the
+logits projection with no source. The first version of this change did exactly that and **refused to
+open a tied fixture that the baseline opened** — a regression, found by testing the case rather than
+reasoning about it. Tied models now keep the copy: they lose the saving, they do not lose
+correctness.
+
+**The gate was watched failing.** Three deliberate mutations of the ring were applied; the one that
+corrupts data (writing each row into the wrong slot) fails **6 of 15 checks**, including the eviction
+case (AH3), and the gate exits 1. A mutation that only reordered the tag write changed nothing,
+because the slot was still filled first — a reminder that a mutation is not evidence unless it
+actually mutates the behaviour under test.
+
+**Also fixed here: the build system would not have caught that.** `$(BIN_DIR)/test_%` did not depend
+on headers, so editing a header and rebuilding a gate silently ran the **old binary** — a mutated
+header appeared to pass. Gates now depend on every header in the tree.
+
+---
+
 ## 2. Unverified — code exists, has never executed
 
 These are not bugs. They are **unproven**, and no document in this repo may claim them as measured.
@@ -659,7 +718,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **35/35 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **36/36 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -687,6 +746,7 @@ Baseline to compare your run against. **35/35 suites, total wall clock ≈ 8.7 s
 | `test_gateAE_bench_honesty` | AE | 700 ms | **29 checks.** Drives the real `moksha-bench` binary: unknown/misspelled option exits 2, missing value exits 2, `--help` documents what exists, `--regime` restricts the regimes measured, `--repeat 1` refuses to print a fabricated interval |
 | `test_gateAF_yardstick` | AF | 1.6 s | **94 checks.** Drives the real `moksha-eval` binary: `--quant-rmse` reproduces all five published weight-RMSE rows through the real encode/decode kernels, two runs are bit-identical (SplitMix64 fixture, not `<random>`), a different seed lands inside the measured envelope, and `--compare` **fails rather than printing a perplexity it did not compute**. AF2 re-reads the numbers from stdout instead of trusting the exit code; AF3 asserts *by construction* that the comparison rejects a wrong value, because a check that cannot be made to fail is not a check. **AF8/AF9** verify the Q8_0 rewriter as an identity (identical metadata, every tensor present, geometry intact, 1-D norms untouched, worst-tensor round-trip 0.374% < 1%) and that a failed rewrite leaves no partial file. **AF10** verifies the BPE trainer: 256 byte tokens, merge rank *r* = id 256+*r*, every merge the exact concatenation of its inputs, real structure learned, deterministic, corpus-dependent, and both refusals. **AF11** checks the measurement end to end: a model against itself must report a delta of exactly 0, perplexity must be plausible for a random-weight fixture (~vocab size), and Q8_0 must cost under 0.05 nats/token. **AF12** is an independent oracle -- re-prefill per position with no KV reuse and require agreement to 1e-4 nats/token. It caught a real off-by-one in the scoring loop that every aggregate check had passed. One more check asserts peak open engine contexts is 1: --compare scores the candidate, closes it, then scores the reference, and the gate measures the high-water mark rather than trusting the ordering. **AF13** covers `--corpus`: the retargeted file must carry byte-identical tensor payloads, all-normal token types, the trained table and merges, and no inherited special ids. Two mutations survived the first version of this gate -- perturbing every tensor payload, and re-emitting the source's own token_type array -- which is why those are now checked on the file rather than inferred. **AF14** requires a size-mismatched vocabulary to be refused. **AF15** covers dequantise-then-requantise: a float fixture is converted to Q4_K, then that *quantised* file is used as the source for a Q8_0 rewrite, which the old code refused outright. The final payload is compared against the original float values and required to sit **inside a band** (relative RMSE between 1e-4 and 0.25) rather than merely below a ceiling -- zero error would mean the values passed through untouched and the test compared a file with itself, which is what the first draft of it did. Observed: 0.0608 over 2 matrices, and the same call reports the transcoder's own worst relative RMS error (0.0004 on a 1.75 bpw source), which is the number that catches a misread block layout directly. **AF16** covers the corpus the yardstick scores: prompts must not share a long prefix, no 40-character window may recur, and `eval_corpus_predictability` must separate a near-constant id sequence (0.98) from a non-repeating one (<0.2) while scoring the real prose under 0.40. It exists because the corpus used to be five sentences repeated to fill the budget, which made top-1 accuracy 0.9528 on a real checkpoint -- the score was measuring copying, and nothing measured the corpus |
 | `test_gateAG_binder` | Executable | **14 checks.** The Binder manifest must name every `moksha_config_t` field, every post-open mutator, and explain every knob that is not reachable from both entry points. AG3 reads the struct out of `include/moksha.h` and fails on a field that ships without declaring itself; AG5 reads `tools/moksha-cli.cpp` and `tools/moksha-serve.cpp` and fails on a declared reachability the source does not have. AG7 is a DEBT BUDGET, not an aspiration: sixteen knobs are reachable from the CLI and not the server, that list is written into the check, and a seventeenth fails the build. It was a plain failure first; a permanently-red gate gets turned off within a week, and the finding recurred three times precisely because nothing ever said "no more" Mutation-tested: adding an undeclared field, claiming server reach for a CLI-only knob, and dropping a rationale are each caught by the intended check |
+| `test_gateAH_embed_stream` | Executable | **14 checks.** R1: `token_embd` rows are streamed through a fixed ring instead of a whole-table arena copy. AH1 compares **every** streamed row against the resident row with `memcmp` -- not a sample, not a tolerance; AH2 requires a repeated lookup to return the same bytes, which is what catches a slot filled lazily; AH3 cycles more rows than the ring holds, three passes, forward and backward, which is the eviction case; AH4 requires a refused or out-of-range request to return nothing rather than clamping to row 0; AH5 requires a failed file read to return nullptr rather than the stale contents of the slot. Mutation-tested: writing each row into the wrong slot fails 6 of 15 checks and exits 1. **The first mutation tried changed nothing** -- it reordered the tag write but still filled the slot first, so it was not a mutation of the behaviour under test |
 
 **Real-checkpoint results — re-measured.** `main` @ `d09d9ff`, this environment
 (2 logical / 1 physical core, §7.1 applies to every timing below and none is a finding).
@@ -807,11 +867,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 35/35 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 36/36 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 35/35 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 36/36 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

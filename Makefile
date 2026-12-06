@@ -101,6 +101,8 @@ endif
 
 CORE_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 CORE_DEPS := $(CORE_OBJS:.o=.d)
+# Every shipped header, so a header edit rebuilds the gates that include it.
+HEADER_DEPS := $(shell find src include tests -name '*.h' -o -name '*.hpp' 2>/dev/null)
 
 TOOLS := \
 	$(BIN_DIR)/moksha \
@@ -153,7 +155,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateAD_loader_strictness \
 	$(BIN_DIR)/test_gateAE_bench_honesty \
 	$(BIN_DIR)/test_gateAF_yardstick \
-	$(BIN_DIR)/test_gateAG_binder
+	$(BIN_DIR)/test_gateAG_binder \
+	$(BIN_DIR)/test_gateAH_embed_stream
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -246,7 +249,12 @@ $(BIN_DIR)/moksha-serve: tools/moksha_serve.cpp $(LIB_MOKSHA)
 # Every gate also carries an absolute repo root. Gate AG compares the Binder
 # manifest against tools/*.cpp and include/moksha.h, and it must work no matter
 # which directory it is launched from or which build tree produced it.
-$(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(LIB_MOKSHA)
+# $(HEADER_DEPS) is every header in the tree. A gate linking libmoksha.a does not
+# otherwise recompile when a header it includes changes -- the .d files belong to
+# libmoksha's objects, not to the gate. That cost a mutated-header run in Gate AH:
+# the build reported success and the OLD binary ran, which is how a gate can look
+# green while its subject is broken.
+$(BIN_DIR)/test_%: tests/test_%.cpp tests/synthetic_gguf.h $(HEADER_DEPS) $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -DMOKSHA_REPO_ROOT='"$(CURDIR)"' $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
 
@@ -290,6 +298,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAE_bench_honesty
 	$(BIN_DIR)/test_gateAF_yardstick
 	$(BIN_DIR)/test_gateAG_binder
+	$(BIN_DIR)/test_gateAH_embed_stream
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
