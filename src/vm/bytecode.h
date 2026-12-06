@@ -37,6 +37,10 @@ struct LayerBindings {
     bool                use_rope                = true;
     bool                wq_has_interleaved_gate = false;
     bool                ssm_in_is_qkv_only      = false;
+    // attn_qkvz: the z half is INSIDE ssm_in, so an absent attn_gate is correct rather
+    // than a missing tensor -- the engine slices z from ssm_in's output and must not
+    // also run a gate GEMV (which would overwrite it with zero).
+    bool                ssm_in_has_z_inside     = false;
     bool                gdn_a_is_neg_exp        = false;
     bool                ffn_exps_in_hadamard    = false;
     bool                ffn_exps_down_hadamard  = false;

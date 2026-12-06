@@ -28,6 +28,8 @@ void warn_layer(char* buf, size_t cap, uint32_t layer, const char* what) noexcep
     std::snprintf(buf + used, cap - used, "layer %u: %s\n", layer, what);
 }
 
+} // namespace
+
 bool bind_streamed_tensor_meta(const GgufReader& gguf, const ModelHParams& hp,
                                const char* name, TensorBinding* out) noexcept {
     const GgufTensorInfo* ti = gguf.find_tensor(name);
@@ -79,6 +81,45 @@ bool bind_resident_tensor(const GgufReader& gguf, const ModelHParams& hp, const 
     out->ptr = buf;
     return true;
 }
+
+// Take `n_rows` rows starting at `first_row` out of an already-bound tensor, as a view.
+//
+// No copy, no dequantisation, no arena: GGUF stores a 2-D tensor as
+// [ne[1]] contiguous rows of ggml_row_bytes(ne[0]) each, so a row range is a byte range
+// and a fused tensor's halves are two views of one buffer. That property is why the
+// fused layouts cost nothing at load time -- only bookkeeping.
+//
+// Guards, in order of what actually goes wrong:
+//   - out of range: the split point came from a wrong derivation, refuse rather than
+//     read past the tensor into the next one (which is resident and valid-owned memory,
+//     so an over-read would NOT fault -- it would quietly compute from another tensor).
+//   - type mismatch: the fused tensor is quantised as one block row, so both halves
+//     share one type. A caller expecting a different type means the layout is not what
+//     we think it is.
+// Returns false and leaves `out` untouched when the range is not satisfiable.
+bool split_rows(const TensorBinding& src, uint32_t first_row, uint32_t n_rows,
+                TensorBinding* out) noexcept {
+    if (out == nullptr) return false;
+    if (src.ptr == nullptr) return false;
+    if (n_rows == 0) return false;
+    if (first_row >= src.rows) return false;
+    if (n_rows > src.rows - first_row) return false;
+
+    TensorBinding v         = src;
+    const size_t   row_bytes = ggml_row_bytes(src.type, src.cols);
+    if (row_bytes == 0) return false;
+    v.ptr  = static_cast<const uint8_t*>(src.ptr) + static_cast<size_t>(first_row) * row_bytes;
+    v.rows = n_rows;
+    // A row-range view is a plain matrix: the per-tensor Hadamard/permutation metadata
+    // belongs to the whole fused tensor, not to one half, and applying it twice (once on
+    // each half) is not the transform the checkpoint describes.
+    v.hadamard_fwd  = false;
+    v.gdn_v_grouped = false;
+    *out = v;
+    return true;
+}
+
+namespace {
 
 const float* bind_vec_f32(const GgufReader& gguf, const ModelHParams& hp, const KernelTable& kernels,
                           const char* name, uint32_t expected_elems, StaticArena& arena) noexcept {
@@ -213,11 +254,48 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     } else {
         std::snprintf(name, sizeof(name), "blk.%u.ssm_in.weight", l);
         bool has_fused_ssm = lb.is_gdn && bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in);
+
+        // Qwen3-Next spelling: attn_qkvz is [q | k | v | z] in one tensor. Bound
+        // straight into ssm_in, because the fused-projection path already slices
+        // q/k/v/z out of it -- the gate is not separate here and must NOT be looked up.
+        if (!has_fused_ssm && lb.is_gdn) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_qkvz.weight", l);
+            if (bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in)) {
+                has_fused_ssm         = true;
+                lb.ssm_in_has_z_inside = true;
+            }
+        }
+
         if (!has_fused_ssm && lb.is_gdn) {
             std::snprintf(name, sizeof(name), "blk.%u.attn_qkv.weight", l);
             if (bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in)) {
                 has_fused_ssm          = true;
                 lb.ssm_in_is_qkv_only  = true;
+            }
+        }
+
+        // qwen35 / qwen35moe spelling: attn_qkv_gate is [attn_qkv | attn_gate] stacked
+        // on rows. Two views of one buffer; the split point was derived and validated
+        // in parse_model_hparams (hp.gdn_fused_qkv_split()), so a 0 here means the
+        // geometry did not confirm the split and the split names must be used instead.
+        if (!has_fused_ssm && lb.is_gdn && hp.gdn_fused_qkv_rows > 0) {
+            const uint32_t split = hp.gdn_fused_qkv_split();
+            TensorBinding  fused;
+            std::snprintf(name, sizeof(name), "blk.%u.attn_qkv_gate.weight", l);
+            if (split > 0 && bind_resident_tensor(gguf, hp, name, arena, &fused)) {
+                // The gate half must be exactly the v-side width, or the row range
+                // covers the wrong heads. split_rows() re-checks bounds; this check is
+                // the semantic one.
+                const uint32_t z_rows = hp.gdn_n_v_heads() * hp.gdn_v_head_dim();
+                if (fused.rows == split + z_rows &&
+                    split_rows(fused, 0, split, &lb.ssm_in) &&
+                    split_rows(fused, split, z_rows, &lb.attn_gate)) {
+                    has_fused_ssm         = true;
+                    lb.ssm_in_is_qkv_only = true; // q/k/v only; z came from the gate view
+                } else {
+                    warn_layer(warn_buf, warn_cap, l,
+                               "attn_qkv_gate.weight has unexpected row count; using split names");
+                }
             }
         }
 
@@ -288,22 +366,67 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             // export missing its decay projections from one that omits them by design.
             // Warnings are collected in kv_include and surfaced by
             // moksha_open_warnings().
-            std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
-                std::snprintf(name, sizeof(name), "blk.%u.ssm_z.weight", l);
+            // Already bound when this layer came from a fused attn_qkv_gate (or when
+            // attn_qkvz carried z inside ssm_in, where there is correctly no gate
+            // tensor at all). Re-probing would log a missing-gate warning for a file
+            // that has one.
+            if (lb.ssm_in_has_z_inside) {
+                // z is inside ssm_in: no attn_gate on disk by construction.
+            } else if (lb.attn_gate.ptr == nullptr) {
+                std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
                 if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
-                    warn_layer(warn_buf, warn_cap, l,
-                               "no attn_gate.weight or ssm_z.weight; the output gate "
-                               "is omitted (ungated DeltaNet)");
+                    std::snprintf(name, sizeof(name), "blk.%u.ssm_z.weight", l);
+                    if (!bind_resident_tensor(gguf, hp, name, arena, &lb.attn_gate)) {
+                        warn_layer(warn_buf, warn_cap, l,
+                                   "no attn_gate.weight or ssm_z.weight; the output gate "
+                                   "is omitted (ungated DeltaNet)");
+                    }
                 }
             }
             std::snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_alpha)) {
+            bool bound_alpha = bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_alpha);
+            std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
+            bool bound_beta = bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_beta);
+
+            // Fused beta/alpha, two different layouts, neither interchangeable:
+            //
+            //   ssm_beta_alpha  [ssm_beta | ssm_alpha]  contiguous HALVES.
+            //   ssm_ba          [beta_0..beta_g | alpha_0..alpha_g | beta_g.. | ...]
+            //                   interleaved per K GROUP (Qwen3-Next).
+            //
+            // Reading the interleaved one as halves would give each gate head the decay
+            // of a different head -- shaped right, numerically wrong, no error. So the
+            // two are separate branches and the interleaved layout is refused (with a
+            // warning) rather than approximated when the geometry does not divide.
+            if ((!bound_alpha || !bound_beta) && hp.gdn_fused_ba_rows > 0) {
+                TensorBinding fused;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_beta_alpha.weight", l);
+                if (bind_resident_tensor(gguf, hp, name, arena, &fused)) {
+                    const uint32_t half = fused.rows / 2;
+                    if ((fused.rows % 2) == 0 && half > 0 &&
+                        split_rows(fused, 0, half, &lb.ssm_beta) &&
+                        split_rows(fused, half, half, &lb.ssm_alpha)) {
+                        bound_beta  = true;
+                        bound_alpha = true;
+                    } else {
+                        warn_layer(warn_buf, warn_cap, l,
+                                   "ssm_beta_alpha.weight has an odd row count; not split");
+                    }
+                }
+            }
+            if ((!bound_alpha || !bound_beta) && hp.gdn_ba_interleaved_rows > 0) {
+                // Refused deliberately: see the paragraph above. The exact layout needs
+                // per-K-group strides, and a wrong split here is invisible in the output
+                // shape. Better a warning naming the tensor than a silently wrong decay.
+                warn_layer(warn_buf, warn_cap, l,
+                           "ssm_ba.weight is group-interleaved and not yet split; "
+                           "beta/alpha fall back to the constant defaults");
+            }
+            if (!bound_alpha) {
                 warn_layer(warn_buf, warn_cap, l,
                            "no ssm_alpha.weight; decay falls back to the constant default");
             }
-            std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_beta)) {
+            if (!bound_beta) {
                 warn_layer(warn_buf, warn_cap, l,
                            "no ssm_beta.weight; write rate falls back to the constant default");
             }
@@ -652,18 +775,25 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     //   loop_mid_layers > 0   legacy prefix spelling (window = [0, N-1], which is all it
     //                         could ever express: the trailing layers always ran once)
     //   neither               whole stack
-    uint32_t w0 = 0, w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u;
+    // The decoder stack is n_main_layers, which equals n_layers unless the file counts
+    // an inline NextN/MTP block in block_count. Using n_layers here would plan block N
+    // as a decoder layer: it has no attn_* / ffn_* tensors, and the bind failure looked
+    // exactly like a corrupt checkpoint.
+    const uint32_t n_main = (hp.n_main_layers > 0 && hp.n_main_layers <= hp.n_layers)
+                                ? hp.n_main_layers : hp.n_layers;
+    uint32_t w0 = 0, w1 = n_main ? (n_main - 1u) : 0u;
     if (loop_cfg && (loop_cfg->loop_start > 0u || loop_cfg->loop_end > 0u)) {
         w0 = loop_cfg->loop_start;
         w1 = (loop_cfg->loop_end > 0u) ? (loop_cfg->loop_end - 1u)   // end is inclusive
-                                       : (hp.n_layers ? (hp.n_layers - 1u) : 0u);
+                                       : (n_main ? (n_main - 1u) : 0u);
     } else if (loop_cfg && loop_cfg->loop_mid_layers > 0u) {
         w0 = 0;
-        w1 = (loop_cfg->loop_mid_layers >= hp.n_layers) ? (hp.n_layers ? hp.n_layers - 1u : 0u)
-                                                        : (loop_cfg->loop_mid_layers - 1u);
+        w1 = (loop_cfg->loop_mid_layers >= n_main) ? (n_main ? n_main - 1u : 0u)
+                                                   : (loop_cfg->loop_mid_layers - 1u);
     }
-    if (w1 >= hp.n_layers) w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u;
-    if (w0 > w1) { w0 = 0; w1 = hp.n_layers ? (hp.n_layers - 1u) : 0u; }
+    if (w1 >= n_main) w1 = n_main ? (n_main - 1u) : 0u;
+    if (w0 > w1) { w0 = 0; w1 = n_main ? (n_main - 1u) : 0u; }
+    if (w0 >= n_main) { w0 = 0; w1 = n_main ? (n_main - 1u) : 0u; }
     const uint32_t loop_span = (w1 - w0) + 1u;
     if (loop_span == 0) {
         loop_count = 1;
@@ -748,7 +878,7 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
     // crash: the consumers walk this list by index, so an inflated count silently
     // re-executes the first layers of the model and every non-looped run changes its
     // numbers. Gate V's V1b exists to catch exactly that.)
-    out_bindings->n_layer_order = n_win * loop_count + (hp.n_layers - loop_span);
+    out_bindings->n_layer_order = n_win * loop_count + (n_main - loop_span);
     // Program: 2 instructions per execution, plus EMBED_LOOKUP, FINAL_LOGITS, HALT.
     // (The NextN tail is appended below and was always covered by the "+ 1" slack.)
     const uint32_t max_insts = 4 + out_bindings->n_layer_order * 2;
@@ -836,13 +966,17 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
         }
     }
     // Suffix: layers after the window run exactly once, on the looped output.
-    for (uint32_t l = w1 + 1u; l < hp.n_layers; ++l) {
+    for (uint32_t l = w1 + 1u; l < n_main; ++l) {
         if (!emit(l, 0, 0)) return false;
     }
 
     // Optional Qwen 3.5 / DeepSeek V3 / GLM-5 NextN Multi-Token Prediction (MTP) decoder layer (il = n_layers)
     if (hp.nextn_predict_layers > 0) {
-        const uint32_t il = hp.n_layers;
+        // The MTP head occupies block n_main. Two spellings are published: as a separate
+        // mtp-*.gguf with block_count = N (head at blk.N), and inline with
+        // block_count = N + 1 (head at blk.N but N counted as the head itself). Both
+        // place the tensors at n_main, because n_main is the decoder count in both.
+        const uint32_t il = n_main;
         char name[128];
         NextNBindings& nx = out_bindings->nextn;
         nx.layer_idx      = il;

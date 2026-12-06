@@ -143,7 +143,8 @@ struct ResolvedRequirement {
 // chain, which made a dense layer with a wrong-sized Q projection pass. The lesson is
 // that "optional" has to be scoped to the case that actually makes it optional.
 struct AnyOfGroup {
-    char     name[4][96] = {};
+    static constexpr uint8_t kMaxMembers = 6;
+    char     name[kMaxMembers][96] = {};
     // Each member carries its own extents: the three spellings of the GDN input
     // projection are not the same matrix (a fused ssm_in and a separate attn_q have
     // different row counts), so a group cannot have one shared shape. Carrying them
@@ -151,9 +152,9 @@ struct AnyOfGroup {
     // the flat array the array-form checker uses -- and that distinction is load
     // bearing: a group that accepted mere presence let a wrongly-sized Q projection
     // through, which is exactly what Gate AD6 caught.
-    uint32_t cols[4]     = {};
-    uint32_t rows[4]     = {};
-    uint32_t rows_alt[4] = {};
+    uint32_t cols[kMaxMembers]     = {};
+    uint32_t rows[kMaxMembers]     = {};
+    uint32_t rows_alt[kMaxMembers] = {};
     uint8_t  n           = 0;
     uint8_t  layer       = 0xFF;
     Severity severity    = Severity::REQUIRED;

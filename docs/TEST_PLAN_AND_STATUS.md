@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 40/40,
-`make check-asan` 40/40, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 41/41,
+`make check-asan` 41/41, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -760,6 +760,43 @@ AL also pins that `ArchFamily` is a label, not dispatch: 21 members, 20 assignme
 from the flags beside each assignment, and AL2 asserts against those. See
 `docs/QWEN_SUPPORT.md` for the full status and the stated gaps.
 
+#### Gate AM — the tensor layouts that current Qwen checkpoints ship in
+
+`tests/test_gateAM_qwen_fused_layout.cpp`, **27 checks, rc=0**.
+
+Gate AL loads twelve arch strings and could not have caught the thing that matters: it
+builds its own fixtures in the layout this engine already understood. Two facts about
+published files were represented nowhere in the suite.
+
+1. Current converters stack same-input projections on **rows**:
+   `attn_qkv_gate = [attn_qkv | attn_gate]`, `ssm_beta_alpha = [ssm_beta | ssm_alpha]`
+   (and Qwen3-Next's `attn_qkvz`, group-interleaved `ssm_ba`). Files converted before
+   that change keep the split names, so both layouts are in circulation.
+2. Files that inline the NextN/MTP head declare `block_count = N + 1` with
+   `nextn_predict_layers = 1`, so the last declared block is not a decoder layer.
+
+| check | property |
+|---|---|
+| AM2 | the fused names are **discovered** at parse, per file |
+| AM3 | both layouts classify the same layers as GDN (a fused file used to read as all-attention) |
+| AM4 | the split point is derived (256) and the remainder is exactly the gate width (384 total) |
+| AM5 | **same weights in both layouts produce bit-identical logits** — the assertion, not "it opens" |
+| AM6 | `block_count = 5` + `nextn = 1` exposes 4 decoder layers, and still runs |
+| AM7 | `qwen35` — the string real Qwen3.8-27B files declare — takes the zero-centered path |
+| AM8 | `moksha.zero_centered_rmsnorm` overrides the arch default both ways; absent ≠ 0 |
+
+AM5 and AM4 were proved able to fail by mutation: swapping the `ssm_beta_alpha` halves
+gives max \|d\| = 5.21 and a different argmax; moving the split off by one row fails the
+split-point check and then refuses to open.
+
+The work also exposed a **pre-existing false refusal**: `binding_spec.cpp` demanded
+attention geometry for `attn_q`/`attn_k`/`attn_v` on GDN layers, where the forward pass
+reads delta-rule geometry — so any split-name GDN file declaring its `ssm.*` metadata
+failed validation. No fixture declared `ssm.*`, so both sides defaulted to attention widths
+and agreed. The fixture flag `gdn_real_geometry` makes that case representable; it is
+opt-in precisely so the other 40 gates' fixtures stay byte-identical (an earlier
+unconditional version silently rewrote them and broke AF, G, H and J).
+
 #### Gate AJ — the memory plan must be honest about itself
 
 `tests/test_gateAJ_plan_honesty.cpp`, **22 checks, rc=0**. Added after one afternoon of
@@ -1040,7 +1077,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **40/40 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **41/41 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |

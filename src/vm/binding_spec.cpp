@@ -215,8 +215,27 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
     const uint32_t v_dim = hp.n_kv_heads * hp.eff_v_head_dim();
     const uint32_t ao_dim = hp.n_heads * hp.eff_v_head_dim();
 
+    // GDN layers do not have attention geometry. Their q/k/v projections are sized by
+    // the delta-rule head split -- group_count x state_size for q and k, time_step_rank
+    // x (inner_size / time_step_rank) for v -- and the forward pass slices them that way
+    // (src/vm/engine.cpp, g_qdim/g_kdim/g_vdim). Declaring the ATTENTION widths here was
+    // a live false refusal: a split-name GDN file that declares its ssm.* geometry
+    // (which is what every real converter writes) failed the shape check on every
+    // linear-attention layer. It escaped notice because no fixture declared ssm
+    // geometry at all, so both sides defaulted to attention widths and agreed.
+    //
+    // Same fallback as the engine when a GDN file declares no ssm geometry: attention
+    // widths. That is a real, supported layout, not a guess.
+    const bool     gdn_geo  = hp.ssm_dt_rank > 0;
+    const uint32_t g_qk_dim = gdn_geo ? (hp.gdn_n_k_heads() * hp.gdn_k_head_dim()) : q_dim;
+    const uint32_t g_v_dim  = gdn_geo ? (hp.gdn_n_v_heads() * hp.gdn_v_head_dim()) : v_dim;
+    const uint32_t g_z_dim  = gdn_geo ? (hp.gdn_n_v_heads() * hp.gdn_v_head_dim()) : ao_dim;
+
     char name[96];
-    for (uint32_t l = 0; l < hp.n_layers && l < ModelHParams::kMaxLayers; ++l) {
+    // n_main_layers, not n_layers: an inline MTP block is declared inside block_count
+    // and holds no decoder tensors. Requiring attn_qkv on it rejects every file that
+    // ships its MTP head inline (unsloth / bartowski / lmstudio-community all do).
+    for (uint32_t l = 0; l < hp.n_main_layers && l < ModelHParams::kMaxLayers; ++l) {
         const bool is_gdn = hp.layer_is_gdn(l);
         const bool is_mla = hp.layer_is_mla(l);
         const uint8_t li  = static_cast<uint8_t>(l);
@@ -227,9 +246,14 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
             add(name, role, sev, cols, rows, li);
         };
         // Same, but with the alternates a gated-attention Q projection may have.
-        auto ladd_q = [&](const char* suffix, Severity sev) noexcept {
+        // `want_q_rows` defaults to the attention width and is overridden on a GDN
+        // layer, where attn_q is the delta-rule Q projection (group_count x state_size)
+        // rather than n_heads x head_dim. The doubled-row alternate below stays tied to
+        // the same width, because a gated Q packs its gate beside its own projection.
+        auto ladd_q = [&](const char* suffix, Severity sev,
+                          uint32_t want_q_rows) noexcept {
             std::snprintf(name, sizeof(name), "blk.%u.%s", l, suffix);
-            add(name, TensorRole::Q_PROJ, sev, dm, q_dim, li);
+            add(name, TensorRole::Q_PROJ, sev, dm, want_q_rows, li);
             // Gated-attention architectures (Qwen 3.5 / Next) pack the output gate
             // into the same matrix, doubling its row count. The binder already
             // detects this (`wq_has_interleaved_gate`); the declaration has to allow
@@ -245,8 +269,8 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
                 r.role = TensorRole::Q_PROJ;
                 r.severity = sev;
                 r.want_cols = dm;
-                r.want_rows = q_dim;
-                r.want_rows_alt = 2u * q_dim;
+                r.want_rows = want_q_rows;
+                r.want_rows_alt = 2u * want_q_rows;
                 r.layer = li;
                 sink.on_tensor(sink.ctx, r);
             }
@@ -267,7 +291,7 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
                 ladd("attn_q_b.weight", TensorRole::Q_B_PROJ, Severity::REQUIRED,
                      hp.q_lora_rank, q_dim);
             } else {
-                ladd_q("attn_q.weight", Severity::REQUIRED);
+                ladd_q("attn_q.weight", Severity::REQUIRED, q_dim);
             }
             ladd("attn_kv_a_mqa.weight", TensorRole::KV_A_PROJ, Severity::REQUIRED,
                  dm, hp.kv_lora_rank + hp.qk_rope_head_dim);
@@ -284,19 +308,38 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
             // requires that at least one spelling is actually there.
             ladd("ssm_in.weight", TensorRole::GDN_IN, Severity::OPTIONAL, dm, 0);
             ladd("attn_qkv.weight", TensorRole::QKV_PROJ, Severity::OPTIONAL, dm, 0);
-            ladd_q("attn_q.weight", Severity::OPTIONAL);
-            ladd("attn_k.weight", TensorRole::K_PROJ, Severity::OPTIONAL, dm, k_dim);
-            ladd("attn_v.weight", TensorRole::V_PROJ, Severity::OPTIONAL, dm, v_dim);
+            ladd_q("attn_q.weight", Severity::OPTIONAL, is_gdn ? g_qk_dim : q_dim);
+            // Fused layouts: current converters write these INSTEAD of the split names.
+            // They are members of the same any-of group -- declaring them outside it
+            // would make a fused file fail the group ("no ssm_in, no attn_qkv, no
+            // attn_q") even though its fused tensor supplies all of them. Extent 0 in
+            // both columns because the two layouts have different row counts
+            // (q+k+v+z for qkvz, q+k+v and a separate gate for qkv_gate) and this
+            // declaration does not know which arch it is looking at.
+            ladd("attn_qkvz.weight", TensorRole::QKV_PROJ, Severity::OPTIONAL, 0, 0);
+            ladd("attn_qkv_gate.weight", TensorRole::QKV_PROJ, Severity::OPTIONAL, 0, 0);
+            // GDN layers carry delta-rule geometry here, attention layers carry attention
+            // geometry. See the note on g_qk_dim above: declaring the attention widths
+            // for both was a live false refusal on every split-name GDN file that
+            // declares its ssm.* metadata, which is what real converters write.
+            ladd("attn_k.weight", TensorRole::K_PROJ, Severity::OPTIONAL, dm,
+                 is_gdn ? g_qk_dim : k_dim);
+            ladd("attn_v.weight", TensorRole::V_PROJ, Severity::OPTIONAL, dm,
+                 is_gdn ? g_v_dim : v_dim);
             if (sink.on_group) {
                 AnyOfGroup g{};
                 std::snprintf(g.name[0], sizeof(g.name[0]), "blk.%u.ssm_in.weight", l);
                 std::snprintf(g.name[1], sizeof(g.name[1]), "blk.%u.attn_qkv.weight", l);
                 std::snprintf(g.name[2], sizeof(g.name[2]), "blk.%u.attn_q.weight", l);
+                std::snprintf(g.name[3], sizeof(g.name[3]), "blk.%u.attn_qkvz.weight", l);
+                std::snprintf(g.name[4], sizeof(g.name[4]), "blk.%u.attn_qkv_gate.weight", l);
                 g.cols[0] = dm;     g.rows[0] = 0;          // fused width unknown here
                 g.cols[1] = dm;     g.rows[1] = 0;
-                g.cols[2] = dm;     g.rows[2] = q_dim;
-                g.rows_alt[2] = 2u * q_dim;
-                g.n = 3;
+                g.cols[2] = dm;     g.rows[2] = is_gdn ? g_qk_dim : q_dim;
+                g.cols[3] = dm;     g.rows[3] = 0;
+                g.cols[4] = dm;     g.rows[4] = 0;
+                g.rows_alt[2] = 2u * (is_gdn ? g_qk_dim : q_dim);
+                g.n = 5;
                 g.layer = li;
                 g.severity = Severity::REQUIRED;
                 sink.on_group(sink.ctx, g);
@@ -313,7 +356,13 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
                 ladd("ssm_conv1d.weight", TensorRole::GDN_CONV_W, Severity::TOLERATED, 0, 0);
                 ladd("ssm_a", TensorRole::GDN_A_LOG, Severity::TOLERATED, 0, 0);
                 ladd("ssm_norm.weight", TensorRole::GDN_NORM, Severity::TOLERATED, 0, 0);
-                ladd("attn_gate.weight", TensorRole::GDN_GATE, Severity::TOLERATED, dm, ao_dim);
+                // The output gate, at the width the forward pass consumes (g_zdim), and
+                // in each of the three layouts a converter can write: a separate
+                // attn_gate, a row range of attn_qkv_gate, or the z band of attn_qkvz.
+                // Declaring only the first made a fused checkpoint look incomplete.
+                ladd("attn_gate.weight", TensorRole::GDN_GATE, Severity::TOLERATED, dm, g_z_dim);
+                ladd("ssm_beta_alpha.weight", TensorRole::GDN_BETA, Severity::TOLERATED, dm, 0);
+                ladd("ssm_ba.weight", TensorRole::GDN_BETA, Severity::TOLERATED, dm, 0);
             }
             // O projection: attn_output, or ssm_out on a GDN-only stack.
             ladd("attn_output.weight", TensorRole::O_PROJ, Severity::OPTIONAL, ao_dim, dm);

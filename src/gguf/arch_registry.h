@@ -74,6 +74,12 @@ struct LayerSpec {
     // layer REPLACES attention, which is what GATED_DELTANET means.
     bool          has_mamba2     = false;
     uint32_t      sliding_window = 0;    // 0 = full causal attention
+    // Row count of this layer's attn_qkv (q+k+v) projection, as declared by
+    // <arch>.attention.key_length / value_length or the head counts. Populated by every
+    // arch that publishes those keys and used ONLY to cross-check the split point of a
+    // fused attn_qkv_gate tensor -- 0 means "not declared", and code that only needs
+    // the split then refuses rather than assumes. See gdn_fused_qkv_split().
+    uint32_t      qkv_rows       = 0;
 };
 
 // PrismML Bonsai online Sylvester Walsh-Hadamard rotation metadata (v1 / v2)
@@ -149,6 +155,37 @@ struct ModelHParams {
     uint32_t   ssm_n_group         = 0; // <arch>.ssm.group_count (QK-head count in Qwen 3.5 / Qwen3-Next)
     bool       gdn_tiled_kv_heads  = false; // true on Qwen 3.5 / Qwen 3.5 MoE: kv_h = v_h % n_k
     uint32_t   nextn_predict_layers = 0;    // Native Qwen 3.5 / DeepSeek NextN MTP block count
+    // Decoder layers, EXCLUDING any NextN/MTP block that block_count counts in. Equal
+    // to n_layers unless the file declares nextn_predict_layers, in which case
+    // block_count is N + nextn and only this many blocks carry decoder weights.
+    // Everything that iterates layers wants n_layers; anything that must not plan a
+    // layer for the MTP head wants this.
+    uint32_t   n_main_layers        = 0;
+
+    // ------------------------------------------------------------------------
+    // FUSED (row-stacked) GDN projections.
+    //
+    // llama.cpp's convert_hf_to_gguf.py merges same-input matmuls on every linear
+    // attention layer before writing (_SHARED_INPUT_MERGES in conversion/qwen.py):
+    //
+    //   blk.N.attn_qkv_gate.weight = [attn_qkv | attn_gate]   rows = q+k+v+z
+    //   blk.N.ssm_beta_alpha.weight = [ssm_beta | ssm_alpha]  rows = 2 x n_v
+    //   blk.N.attn_qkvz.weight      = [q | k | v | z]         (Qwen3-Next)
+    //   blk.N.ssm_ba.weight         = [beta | alpha]          (Qwen3-Next, per-K-group)
+    //
+    // A converter merge, not a format feature: GGUF blocks never straddle a row, so
+    // each fused tensor is exactly its halves concatenated and can be taken apart as
+    // row ranges of ONE buffer with no copy and no dequantisation. Files converted
+    // before the merge, and re-quantisations of them, keep the split names -- so both
+    // layouts must load, and neither is "the newer one".
+    //
+    // These hold the ROW COUNT of each half; 0 means the tensor was not found and the
+    // split names are expected instead. attn_qkv_gate splits at gdn_fused_qkv_rows;
+    // ssm_beta_alpha is half each.
+    uint32_t   gdn_fused_qkv_rows  = 0; // [0, n) is attn_qkv, [n, end) is attn_gate
+    uint32_t   gdn_fused_ba_rows   = 0; // beta then alpha, half each -- contiguous
+    uint32_t   gdn_ba_interleaved_rows = 0; // ssm_ba: beta/alpha interleaved per K group
+    bool       gdn_has_fused_ssm_in = false; // ssm_in already spans q|k|v|z in one tensor
 
     // Zero-centered RMSNorm: the stored weight is a RESIDUAL, so the effective gain is
     // (1 + w) rather than w. Qwen3.8-Next states this is used on every RMSNorm in the
@@ -236,6 +273,34 @@ struct ModelHParams {
     uint32_t gdn_v_head_dim() const noexcept {
         if (ssm_d_inner && ssm_dt_rank) return ssm_d_inner / ssm_dt_rank;
         return ssm_d_state ? ssm_d_state : eff_v_head_dim();
+    }
+
+    // End of the attn_qkv half inside a fused attn_qkv_gate tensor, in ROWS.
+    //
+    // This has to be derived rather than assumed: the fused row count alone does not
+    // say where the boundary is. q+k+v+z and (q+k+v)+z are both self-consistent
+    // readings of the same number, and they differ -- picking the wrong one gives a
+    // correctly-shaped gate built from q rows. So the declaration is cross-checked:
+    // llm.cpp knows the q/k/v widths of its own attention layers, and every one of
+    // them must agree. Returns 0 when they do not, which makes the caller fall back
+    // to the split names instead of guessing.
+    uint32_t gdn_fused_qkv_split() const noexcept {
+        if (gdn_fused_qkv_rows == 0) return 0;
+        uint32_t qkv = 0;
+        bool seen = false;
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            if (!layer_is_gdn(l)) continue;
+            const uint32_t width = layers[l].qkv_rows;
+            if (width == 0) return 0;              // undeclared -> cannot confirm
+            if (seen && width != qkv) return 0;    // layers disagree -> heterogeneous
+            qkv  = width;
+            seen = true;
+        }
+        if (!seen) return 0;
+        if (qkv >= gdn_fused_qkv_rows) return 0;
+        // The remainder must be exactly the gate width, or this is not that layout.
+        if (gdn_fused_qkv_rows - qkv != gdn_n_v_heads() * gdn_v_head_dim()) return 0;
+        return qkv;
     }
 };
 
