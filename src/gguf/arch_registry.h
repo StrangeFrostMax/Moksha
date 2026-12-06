@@ -102,6 +102,13 @@ struct ModelHParams {
     char       model_name[96]      = {0};  // <general.name>, for refuse-message detail
     uint32_t   n_vocab             = 0;
     uint32_t   n_ctx_train         = 4096;
+    // <tokenizer.ggml.add_bos_token>. Defaults TRUE because that is what every
+    // checkpoint that omits the key has meant historically. It is NOT always true:
+    // Bitnet-SmolLM-135M declares false, and its bos_token_id is 1 = <|im_start|>, a
+    // CHAT marker. Prepending that to a raw completion prompt conditions the model on
+    // a conversational turn it was not asked for, and it changed the output completely.
+    // Nothing read this key before, so the CLI always prepended.
+    bool       add_bos_token       = true;
     uint32_t   n_layers            = 0;
     uint32_t   d_model             = 0;
     uint32_t   n_heads             = 0;

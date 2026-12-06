@@ -520,7 +520,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const int32_t n_prompt = moksha_tokenize(ctx, prompt, plen, true, prompt_ids, tok_cap);
+    // Honour the checkpoint's own declaration instead of prepending unconditionally.
+    // This file class (Bitnet-SmolLM-135M) declares add_bos_token=false; forcing a BOS
+    // prepended token 1, which in its vocabulary is <|im_start|>. A raw completion prompt
+    // was therefore being opened with a chat marker, and that alone changed the output.
+    const int32_t n_prompt = moksha_tokenize(ctx, prompt, plen,
+                                             moksha_add_bos_token(ctx), prompt_ids, tok_cap);
     if (n_prompt <= 0 || static_cast<uint32_t>(n_prompt) >= max_seq) {
         std::fprintf(stderr, "[moksha] Tokenization failed or prompt (%d tokens) exceeds --ctx %u\n",
                      n_prompt, max_seq);

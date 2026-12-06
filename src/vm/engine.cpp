@@ -597,13 +597,24 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             // Name the tensor, the role, and the consequence. "Missing
             // blk.0.ffn_up_shexp.weight" alone does not tell a user why the engine
             // refuses a file other runtimes load.
+            // Say WHY the file cannot be used, not just which tensor is absent. Most
+            // refusals land here rather than in the structural contract, and the plain
+            // "required and it is missing" sentence reads as a loader limitation -- it
+            // sent a diagnosis hunting a loader bug for three rounds when the checkpoint
+            // was the problem. The file's own declared identity goes in the same
+            // sentence, because a mismatch between name and geometry is often visible
+            // on its own.
             std::snprintf(last_err_, sizeof(last_err_),
                           "%s is required (%s) and %s; %u required tensor(s) failed "
-                          "validation",
+                          "validation. The file cannot be evaluated as declared -- this is "
+                          "a fault in the checkpoint or its conversion, not a loader "
+                          "limitation -- file declares '%s' (%u layers, d_model %u)",
                           bad.name, role_name(bad.role),
                           bad.present ? "its shape does not match the declared geometry"
                                       : "it is missing from the file",
-                          n_bad);
+                          n_bad,
+                          hp_.model_name[0] ? hp_.model_name : "unnamed",
+                          hp_.n_layers, hp_.d_model);
             return MOKSHA_ERR_BAD_GGUF;
         }
     }
@@ -5140,6 +5151,11 @@ int32_t moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t te
                         bool add_bos, int32_t* out_tokens, uint32_t max_tokens) {
     if (!ctx || !text) return MOKSHA_ERR_INVALID_ARG;
     return ctx->impl.tokenizer().encode(text, text_len, add_bos, out_tokens, max_tokens);
+}
+
+bool moksha_add_bos_token(const moksha_context_t* ctx) {
+    if (!ctx) return true;
+    return ctx->impl.hparams().add_bos_token;
 }
 
 int32_t moksha_detokenize_one(const moksha_context_t* ctx, int32_t token_id,

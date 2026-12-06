@@ -46,8 +46,11 @@
 //   AD9  a file with a 2-row expert stack where 8 are declared is refused
 //  AD13  a refusal names the ARCHITECTURE as well as the tensor, on both refusal
 //        paths (tensor contract, and unknown architecture)
-//  AD14  a structurally incomplete file is reported as incomplete (with a re-download
-//        hint and the file's own declared identity), not as an unsupported architecture
+//  AD14  a structurally incomplete file is reported as incomplete (with the file's own
+//        declared identity), not as an unsupported architecture
+//  AD15  an absent pre-attention gain is reconstructed as 1.0 with a warning, and the
+//        softening is SCOPED -- an absent attn_output is still refused
+//  AD16  <tokenizer.ggml.add_bos_token> is honoured rather than assumed true
 //  AD10  the refusal happens before any tensor bytes are read: an open on a corrupted
 //        file must not populate the arena, which is checked by timing? No -- timing is
 //        not a contract. Checked instead by asserting the error text names the tensor,
@@ -143,6 +146,7 @@ struct OpenResult {
     std::string     err;
     std::string     warn;
     bool opened = false;
+    bool add_bos = true;   // what the file declared, captured before the context closes
 };
 
 // Open, capture the error and the warnings, and close. Nothing here asserts; the
@@ -157,6 +161,7 @@ OpenResult try_open(const char* path) {
         const char* w = moksha_open_warnings(ctx);
         r.warn = (w && w[0]) ? w : "";
         r.opened = true;
+        r.add_bos = moksha_add_bos_token(ctx);
         // A file that opens must also be usable: a validator that passes something
         // the forward pass then faults on has moved the bug rather than fixed it.
         std::vector<int32_t> ids = {moksha_bos_token(ctx), 20, 35};
@@ -551,16 +556,19 @@ int main() {
     // accept -- both leave the reader to guess. So this asserts the arch name is
     // present in BOTH refusal paths, and that each still refuses.
     {
-        // (a) the tensor-contract path: a dense llama file missing its attention norm
+        // (a) the tensor-contract path. This used to drop blk.0.attn_norm.weight, which
+        // is no longer refusable (AD15 reconstructs it), so the trigger is now the
+        // structural one that still holds: a recurrent block with no output projection.
+        // Kept on a llama-shaped file so the arch name is still what is being asserted.
         std::string p;
-        check(write_faulted("gateAD_ad13_nonorm.gguf", dense_spec(), Kind::DROP,
-                            "blk.0.attn_norm.weight", nullptr, 0, &p),
-              "AD13 fixture written (llama, blk.0.attn_norm.weight dropped)");
+        check(write_faulted("gateAD_ad13_noout.gguf", dense_spec(), Kind::DROP,
+                            "blk.0.attn_output.weight", nullptr, 0, &p),
+              "AD13 fixture written (llama, blk.0.attn_output.weight dropped)");
         const OpenResult r = try_open(p.c_str());
-        check(!r.opened, "AD13 a llama file with no attn_norm is refused");
+        check(!r.opened, "AD13 a llama file with no attention output projection is refused");
         check(r.err.find("llama") != std::string::npos,
               "AD13 ... and the error names the architecture ('llama')");
-        check(r.err.find("attn_norm") != std::string::npos,
+        check(r.err.find("attn_output") != std::string::npos,
               "AD13 ... and still names the missing tensor");
     }
     {
@@ -586,23 +594,80 @@ int main() {
     // the loader for three rounds when the artifact was 288 bytes short of the published
     // one. A refusal that names the tensor but not the *class* of fault is a false lead.
     //
-    // This asserts the message says the file is internally incomplete and repeats what the
-    // file declares about itself, which is often enough on its own to spot a mismatch
-    // (a file calling itself "SmolLM 135M Instruct" that declares 6 layers x 768 is not
-    // SmolLM-135M, which is 30 x 576).
+    // AD14 used to drop attn_norm, which is no longer refusable (see AD15). A missing
+    // FFN stack is still unevaluable, so the message contract is pinned on that instead:
+    // the wording must survive, whichever tensor triggers it.
     {
         std::string p;
-        check(write_faulted("gateAD_ad14_nonorm.gguf", dense_spec(), Kind::DROP,
-                            "blk.0.attn_norm.weight", nullptr, 0, &p),
-              "AD14 fixture written (dense llama file with blk.0.attn_norm.weight dropped)");
+        check(write_faulted("gateAD_ad14_nodown.gguf", dense_spec(), Kind::DROP,
+                            "blk.0.ffn_down.weight", nullptr, 0, &p),
+              "AD14 fixture written (dense llama file with blk.0.ffn_down.weight dropped)");
         const OpenResult r = try_open(p.c_str());
         check(!r.opened, "AD14 the incomplete file is refused");
-        check(r.err.find("internally incomplete") != std::string::npos,
-              "AD14 ... and says the FILE is incomplete, not that the architecture is unsupported");
+        check(r.err.find("cannot be evaluated as declared") != std::string::npos ||
+              r.err.find("internally incomplete") != std::string::npos,
+              "AD14 ... and says the FILE cannot be evaluated, not that the architecture is unsupported");
         check(r.err.find("not a loader limitation") != std::string::npos,
               "AD14 ... and says it is not a loader limitation");
         check(r.err.find("declares") != std::string::npos,
               "AD14 ... and reports what the file declares about itself");
+    }
+
+    // ----------------------------------------------------------------- AD15
+    section("AD15 the absent pre-attention gain is reconstructed, loudly");
+    // This is the Bitnet-SmolLM-135M case, and the reasoning is in kAttnRequires. The
+    // important part for a future reader: this is NOT a "tolerate anything" softening.
+    // attn_v and attn_output are still refused when absent (AD2/AD3 prove the general
+    // machinery); only the one tensor whose trained value is demonstrably 1.0 is rebuilt.
+    {
+        moksha::test::SynthModelSpec s = dense_spec();
+        s.include_attn_norm = false;
+        const std::string p = moksha::test::temp_file_path("gateAD_ad15_nonorm.gguf");
+        check(moksha::test::write_synthetic_model_gguf(p.c_str(), s), "AD15 fixture written");
+        const OpenResult r = try_open(p.c_str());
+        check_accepts("AD15 a file with no attn_norm at all still opens", r);
+        check(!r.warn.empty(), "AD15 ... but it is NOT a silent success");
+        check(r.warn.find("attn_norm") != std::string::npos,
+              "AD15 ... the warning names attn_norm");
+        check(r.warn.find("1.0") != std::string::npos,
+              "AD15 ... and says the reconstructed value is 1.0");
+        check(r.warn.find("layer ") != std::string::npos,
+              "AD15 ... and names the layer");
+
+        // The contraction is real, not a blanket: a file whose EVERY attention block is
+        // missing its output projection must still be refused.
+        std::string q;
+        check(write_faulted("gateAD_ad15_noout.gguf", dense_spec(), Kind::DROP,
+                            "blk.0.attn_output.weight", nullptr, 0, &q),
+              "AD15 second fixture written");
+        check(!try_open(q.c_str()).opened,
+              "AD15 an absent attn_output is still refused -- the softening is scoped, not blanket");
+    }
+
+    // ----------------------------------------------------------------- AD16
+    section("AD16 add_bos_token is honoured, not assumed");
+    // Nothing read <tokenizer.ggml.add_bos_token> before this. The CLI passed `true`
+    // unconditionally, and for Bitnet-SmolLM-135M -- bos_token_id 1 == <|im_start|> --
+    // that opened a raw completion prompt with a CHAT marker. It changed the output from
+    // the reference's "a major state of the United States" to unrelated text.
+    {
+        moksha::test::SynthModelSpec s = dense_spec();
+        s.add_bos_token = false;
+        const std::string p = moksha::test::temp_file_path("gateAD_ad16_nobos.gguf");
+        check(moksha::test::write_synthetic_model_gguf(p.c_str(), s), "AD16 fixture written");
+        OpenResult r = try_open(p.c_str());
+        check_accepts("AD16 a file declaring add_bos_token=false opens", r);
+        check(r.opened && !r.add_bos,
+              "AD16 ... and moksha_add_bos_token reports false");
+
+        moksha::test::SynthModelSpec d = dense_spec();
+        d.add_bos_token = true;
+        const std::string q = moksha::test::temp_file_path("gateAD_ad16_bos.gguf");
+        check(moksha::test::write_synthetic_model_gguf(q.c_str(), d), "AD16 default fixture written");
+        OpenResult r2 = try_open(q.c_str());
+        check_accepts("AD16 a file declaring add_bos_token=true opens", r2);
+        check(r2.opened && r2.add_bos,
+              "AD16 ... and moksha_add_bos_token reports true");
     }
 
     // Print the failure count BEFORE returning either way, and flush. A gate that

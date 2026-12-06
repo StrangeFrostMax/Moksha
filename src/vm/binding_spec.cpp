@@ -252,7 +252,13 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
             }
         };
 
-        ladd("attn_norm.weight", TensorRole::ATTN_NORM, Severity::REQUIRED, dm, 1);
+        // TOLERATED, not required. See the long note on kAttnRequires in
+        // gguf/arch_registry.cpp: published checkpoints exist whose parameter count leaves
+        // no room for a trained pre-attention gain (ighoshsubho/Bitnet-SmolLM-135M carries
+        // 7 norm vectors -- 6 ffn_norm + 1 output_norm -- and nothing else). The binder
+        // reconstructs the gain as the constant 1.0, which is exact for RMSNorm, and warns.
+        // Promoting this back to REQUIRED rejects files the publisher shipped complete.
+        ladd("attn_norm.weight", TensorRole::ATTN_NORM, Severity::OPTIONAL, dm, 1);
         ladd("ffn_norm.weight", TensorRole::FFN_NORM, Severity::OPTIONAL, dm, 1);
 
         if (is_mla) {
