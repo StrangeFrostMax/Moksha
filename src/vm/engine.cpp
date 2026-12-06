@@ -1,5 +1,6 @@
 #include "src/vm/engine.h"
 #include "src/vm/binding_spec.h"
+#include "src/vm/tensor_accounting.h"
 #include "src/core/route_digest.h"
 #include "src/pal/pal.h"
 
@@ -1009,6 +1010,43 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         moe_ws_.x_q80       = arena_.alloc_array<block_q8_0>(static_cast<size_t>(kPrefillChunk) * ((hp_.d_model + 31) / 32 + 1));
         if (!moe_ws_.exp_mid || !moe_ws_.exp_down || !moe_ws_.x_q80) {
             return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Tensor accounting: name anything in the file that nothing read.
+    //
+    // Everything above proves the tensors the engine WANTED were present and shaped
+    // right. None of it notices a tensor the engine never asked for. A checkpoint that
+    // carries an attention indexer, a renamed projection or an extra norm loads
+    // cleanly, runs, and computes a different model -- and `deepseek32` is a live
+    // example: its tag binds the V2/V3 path and its sparse-attention tensors are
+    // silently inert.
+    //
+    // This does not refuse the file: an unread tensor is not proof of a broken
+    // checkpoint (quantisers leave metadata tensors behind, and this engine
+    // deliberately does not implement everything). Naming them turns "silently
+    // wrong" into "loudly partial", which is the difference between a bug report and
+    // a wrong answer. Appended to the existing warning buffer so there is one channel.
+    //
+    // Placed AFTER expert-index construction, because that stage is the last thing in
+    // open() that asks the index for a name: an expert stack is read through
+    // ExpertIndex, by byte range, never through find_tensor(). Running the audit before
+    // it reported every healthy MoE file's expert tensors as unread -- a false alarm on
+    // a correct checkpoint is the one outcome a warning like this cannot afford, and
+    // Gate AD1 caught it.
+    //
+    // The test is "asked, not bound", and that is deliberate: find_tensor records the
+    // question. A tensor that was asked for and then refused is the business of the
+    // error path; a tensor nobody asked for is the business of this audit, and only the
+    // second one can be a spelling this engine does not know.
+    // ------------------------------------------------------------------------
+    {
+        const size_t used_now = std::strlen(open_warn_);
+        if (used_now + 1 < sizeof(open_warn_)) {
+            audit_tensor_consumption(gguf_, hp_, last_err_,
+                                     open_warn_ + used_now,
+                                     sizeof(open_warn_) - used_now);
         }
     }
 

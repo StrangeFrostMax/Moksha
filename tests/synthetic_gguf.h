@@ -521,11 +521,23 @@ struct SynthModelSpec {
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
 
+    // Test-only: extra tensors that are NOT part of any contract, written on top of a
+    // complete, loadable model. They model the real case Gate AN exists for -- a newer
+    // architecture revision, or a converter that emits a projection this engine has
+    // never heard of. A file like this is not corrupt: every tensor the engine wants is
+    // present and correctly shaped, so every requirement check passes and the run
+    // silently computes without whatever the extra tensors carry.
+    struct ExtraTensor {
+        const char* name = nullptr;
+        uint64_t    rows = 0;   // rows of length d_model
+    };
+    std::vector<ExtraTensor> extra_tensors;
+
     // Test-only corruption, applied to the builder immediately before the file is
     // written. Empty for every pre-existing gate, so their fixtures are unchanged --
     // this is additive and cannot perturb a passing test.
     struct Fault {
-        enum class Kind : uint8_t { DROP, RENAME, SHRINK_ROWS };
+        enum class Kind : uint8_t { DROP, RENAME, SHRINK_ROWS, RENAME_TENSOR };
         Kind        kind     = Kind::DROP;
         const char* name     = nullptr;
         const char* new_name = nullptr;   // RENAME only
@@ -912,6 +924,13 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         }
     }
 
+    for (const auto& x : s.extra_tensors) {
+        if (!x.name || x.rows == 0) continue;
+        std::vector<float> xw(static_cast<size_t>(x.rows) * s.d_model);
+        fill_deterministic_weights(xw, xw.size(), 0x7F00ULL, 0.05f);
+        b.add_tensor_2d(x.name, s.d_model, x.rows, GgmlType::F32, xw.data());
+    }
+
     using FaultKind = SynthModelSpec::Fault::Kind;
     for (const auto& f : s.faults) {
         bool ok = false;
@@ -919,6 +938,11 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
             case FaultKind::DROP:        ok = b.drop_tensor(f.name); break;
             case FaultKind::RENAME:      ok = b.rename_tensor(f.name, f.new_name); break;
             case FaultKind::SHRINK_ROWS: ok = b.set_tensor_rows(f.name, f.rows); break;
+            // RENAME is a bound name moved away from the binder; RENAME_TENSOR is the
+            // same operation used to model a CONVERTER rename -- a tensor that the file
+            // has and the engine never asks about. They are the same mutation; the two
+            // names exist so a gate can say which failure it is testing.
+            case FaultKind::RENAME_TENSOR: ok = b.rename_tensor(f.name, f.new_name); break;
         }
         // A fault naming a tensor the fixture does not contain would make the gate
         // test nothing while reporting a pass. Refuse to write instead.
