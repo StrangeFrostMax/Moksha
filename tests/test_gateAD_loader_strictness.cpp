@@ -46,6 +46,8 @@
 //   AD9  a file with a 2-row expert stack where 8 are declared is refused
 //  AD13  a refusal names the ARCHITECTURE as well as the tensor, on both refusal
 //        paths (tensor contract, and unknown architecture)
+//  AD14  a structurally incomplete file is reported as incomplete (with a re-download
+//        hint and the file's own declared identity), not as an unsupported architecture
 //  AD10  the refusal happens before any tensor bytes are read: an open on a corrupted
 //        file must not populate the arena, which is checked by timing? No -- timing is
 //        not a contract. Checked instead by asserting the error text names the tensor,
@@ -574,6 +576,33 @@ int main() {
               "AD13 ... and the error names the architecture it refused");
         check(r.err.find("not implemented") != std::string::npos,
               "AD13 ... and says the layout was never reached, not that the file is corrupt");
+    }
+
+    // ----------------------------------------------------------------- AD14
+    section("AD14 an incomplete file is named as incomplete, not as unsupported");
+    // Measured cost: a 46,639,104-byte copy of a file published at 46,639,392 bytes was
+    // refused with only "attention present without attn_norm.weight". That reads as "this
+    // loader wants a tensor that checkpoint does not use", and it sent a diagnosis after
+    // the loader for three rounds when the artifact was 288 bytes short of the published
+    // one. A refusal that names the tensor but not the *class* of fault is a false lead.
+    //
+    // This asserts the message says the file is internally incomplete and repeats what the
+    // file declares about itself, which is often enough on its own to spot a mismatch
+    // (a file calling itself "SmolLM 135M Instruct" that declares 6 layers x 768 is not
+    // SmolLM-135M, which is 30 x 576).
+    {
+        std::string p;
+        check(write_faulted("gateAD_ad14_nonorm.gguf", dense_spec(), Kind::DROP,
+                            "blk.0.attn_norm.weight", nullptr, 0, &p),
+              "AD14 fixture written (dense llama file with blk.0.attn_norm.weight dropped)");
+        const OpenResult r = try_open(p.c_str());
+        check(!r.opened, "AD14 the incomplete file is refused");
+        check(r.err.find("internally incomplete") != std::string::npos,
+              "AD14 ... and says the FILE is incomplete, not that the architecture is unsupported");
+        check(r.err.find("not a loader limitation") != std::string::npos,
+              "AD14 ... and says it is not a loader limitation");
+        check(r.err.find("declares") != std::string::npos,
+              "AD14 ... and reports what the file declares about itself");
     }
 
     // Print the failure count BEFORE returning either way, and flush. A gate that

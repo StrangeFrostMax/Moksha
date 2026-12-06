@@ -490,7 +490,11 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         // plain unknown-architecture, and names the tensor that is missing. Losing that
         // detail would turn a one-line diagnosis back into a guessing game.
         if (hp_.contract_error[0] != '\0') {
-            std::snprintf(last_err_, sizeof(last_err_), "%s", hp_.contract_error);
+            // The declared model name goes in front: it is what lets a reader notice that
+            // the file does not describe the checkpoint it claims to be.
+            std::snprintf(last_err_, sizeof(last_err_), "%s -- file declares '%s' (%u layers, d_model %u)",
+                          hp_.contract_error, hp_.model_name[0] ? hp_.model_name : "unnamed",
+                          hp_.n_layers, hp_.d_model);
         } else {
             std::snprintf(last_err_, sizeof(last_err_), "Unsupported GGUF architecture");
         }
@@ -4882,7 +4886,7 @@ bool MokshaEngine::ee_should_exit(uint32_t layers_done, uint32_t total_layers) n
 // Public C99 / C++20 Embedding ABI Implementation (include/moksha.h)
 // ============================================================================
 namespace {
-thread_local char g_tls_last_open_err[256] = "";
+thread_local char g_tls_last_open_err[512] = "";
 } // namespace
 
 extern "C" {

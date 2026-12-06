@@ -98,7 +98,8 @@ struct ModelHParams {
     // (a half-populated block, or an architecture this engine does not implement).
     // Empty on success. The engine copies this into its own last_error so the caller
     // learns *which* tensor is missing instead of just "unsupported".
-    char       contract_error[192] = {0};
+    char       contract_error[352] = {0};
+    char       model_name[96]      = {0};  // <general.name>, for refuse-message detail
     uint32_t   n_vocab             = 0;
     uint32_t   n_ctx_train         = 4096;
     uint32_t   n_layers            = 0;
