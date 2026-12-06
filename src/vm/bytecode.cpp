@@ -147,6 +147,31 @@ const float* bind_vec_f32(const GgufReader& gguf, const ModelHParams& hp, const 
     return dst;
 }
 
+// Qwen v1's one bias vector for [q | k | v]. The forward pass adds a bias to each of
+// the three projections separately, so the bands are unstacked into separate F32 copies
+// at load time rather than teaching three loops about a braided layout. F32 because a
+// bias is a vector: there is nothing to quantise and the arena cost is one d_model.
+//
+// `total` is the whole vector as the file declares it; each band must fit inside it or
+// this refuses (returns false) rather than reading a neighbour's values.
+bool split_bias3(const float* src, uint32_t total, uint32_t nq, uint32_t nk, uint32_t nv,
+                 StaticArena& arena, const float** out_q, const float** out_k,
+                 const float** out_v) noexcept {
+    if (src == nullptr || nq == 0 || nk == 0 || nv == 0) return false;
+    if (static_cast<uint64_t>(nq) + nk + nv > total) return false;
+    float* q = arena.alloc_array<float>(nq);
+    float* k = arena.alloc_array<float>(nk);
+    float* v = arena.alloc_array<float>(nv);
+    if (!q || !k || !v) return false;
+    std::memcpy(q, src, sizeof(float) * nq);
+    std::memcpy(k, src + nq, sizeof(float) * nk);
+    std::memcpy(v, src + nq + nk, sizeof(float) * nv);
+    *out_q = q;
+    *out_k = k;
+    *out_v = v;
+    return true;
+}
+
 bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ffn,
                           const GgufReader& gguf, const ModelHParams& hp,
                           const KernelTable& kernels, moksha_ard_mode_t ard_mode,
@@ -266,9 +291,17 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             }
         }
 
+        // Fused [q | k | v] with the gate SEPARATE: Qwen v1 on an attention layer, and
+        // any GDN file that keeps its z-gate in attn_gate. The three q/k/v bands are
+        // sliced off here rather than being handed to the forward pass whole, because a
+        // whole fused tensor stored in `ssm_in` would be read as Qwen3-Next's qkvz and
+        // its trailing rows taken for a gate that does not exist in this file.
+        TensorBinding qkv_fused;
+        bool           qkv_fused_ok = false;
         if (!has_fused_ssm && lb.is_gdn) {
             std::snprintf(name, sizeof(name), "blk.%u.attn_qkv.weight", l);
-            if (bind_resident_tensor(gguf, hp, name, arena, &lb.ssm_in)) {
+            if (bind_resident_tensor(gguf, hp, name, arena, &qkv_fused)) {
+                qkv_fused_ok           = true;
                 has_fused_ssm          = true;
                 lb.ssm_in_is_qkv_only  = true;
             }
@@ -299,31 +332,112 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             }
         }
 
+        // A fused [q|k|v] whose gate is a SEPARATE tensor. The gate is bound later (in
+        // the GDN block below, from attn_gate/ssm_z), so slicing is unconditional here:
+        // the widths come from the same GDN geometry the forward pass reads, and the
+        // alternative -- leaving the fused tensor in ssm_in -- is the reading that would
+        // silently treat q/k/v rows as a gate. If the geometry does not confirm the
+        // split, fall back to the whole-tensor reading, which is the previous behaviour.
+        if (qkv_fused_ok) {
+            const uint32_t nq   = lb.is_gdn ? (hp.ssm_dt_rank > 0 ? hp.gdn_n_k_heads() * hp.gdn_k_head_dim()
+                                                                  : hp.n_heads * hp.head_dim)
+                                            : hp.n_heads * hp.head_dim;
+            const uint32_t nk   = lb.is_gdn ? (hp.ssm_dt_rank > 0 ? hp.gdn_n_k_heads() * hp.gdn_k_head_dim()
+                                                                  : hp.n_kv_heads * hp.head_dim)
+                                            : hp.n_kv_heads * hp.head_dim;
+            const uint32_t nv   = lb.is_gdn ? (hp.ssm_dt_rank > 0 ? hp.gdn_n_v_heads() * hp.gdn_v_head_dim()
+                                                                  : hp.n_kv_heads * hp.eff_v_head_dim())
+                                            : hp.n_kv_heads * hp.eff_v_head_dim();
+            const uint32_t base = nq + nk + nv;
+            if (qkv_fused.rows == base || (lb.is_gdn && qkv_fused.rows > base)) {
+                // >base on a GDN layer means the tail is z (qkvz written as attn_qkv);
+                // ==base means the gate is separate or absent. Either way q/k/v are the
+                // first `base` rows and the tail is not ours to guess at here.
+                if (split_rows(qkv_fused, 0, nq, &lb.ssm_in)) {
+                    // leave the tail to the z logic below, which reads ssm_in's rows.
+                }
+            }
+            if (!lb.ssm_in.ptr) lb.ssm_in = qkv_fused;
+        }
+
         if (!has_fused_ssm) {
-            std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
+            // Qwen v1 (`arch = qwen`) has ONE attention projection, [q | k | v] stacked
+            // on rows, and one matching bias vector. Nothing else in the engine knows
+            // that layout, so it is unstacked HERE, at load: three row views of one
+            // buffer and three F32 bias bands. The forward pass then runs unchanged.
+            //
+            // Tried only when the split names are absent, so a file that has both keeps
+            // using attn_q/k/v and the fused tensor is reported as unread by the audit
+            // rather than silently preferred.
+            bool bound_qkv = false;
+            if (!lb.is_gdn) {
+                char fused_name[96];
+                std::snprintf(fused_name, sizeof(fused_name), "blk.%u.attn_qkv.weight", l);
+                TensorBinding fused;
+                if (bind_resident_tensor(gguf, hp, fused_name, arena, &fused) && fused.rows > 0) {
+                    const uint32_t nq = hp.n_heads * hp.head_dim;
+                    const uint32_t nk = hp.n_kv_heads * hp.head_dim;
+                    const uint32_t nv = hp.n_kv_heads * hp.eff_v_head_dim();
+                    bound_qkv = (fused.rows == nq + nk + nv) &&
+                                split_rows(fused, 0, nq, &lb.wq) &&
+                                split_rows(fused, nq, nk, &lb.wk) &&
+                                split_rows(fused, nq + nk, nv, &lb.wv);
+                    if (!bound_qkv) {
+                        // Shape disagreement is not a layout variant: it means the file's
+                        // fused projection is not [q|k|v] at this model's geometry, and
+                        // slicing it at a derived split would compute from another
+                        // tensor's rows. Say so and stop.
+                        if (err_buf && err_cap) {
+                            std::snprintf(err_buf, err_cap,
+                                          "%s has %u rows; [q|k|v] at the declared geometry "
+                                          "is %u", fused_name, fused.rows, nq + nk + nv);
+                        }
+                        return false;
+                    }
+                    lb.wq_is_fused_qkv = true;
+                }
             }
-            if (!lb.is_gdn && (lb.wq.rows == 2 * hp.n_heads * hp.head_dim)) {
-                lb.wq_has_interleaved_gate = true;
+            if (!bound_qkv) {
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wq)) {
+                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                    return false;
+                }
+                if (!lb.is_gdn && (lb.wq.rows == 2 * hp.n_heads * hp.head_dim)) {
+                    lb.wq_has_interleaved_gate = true;
+                }
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wk)) {
+                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                    return false;
+                }
+                std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+                if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wv)) {
+                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                    return false;
+                }
             }
-            std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wk)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
-            }
-            std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.wv)) {
-                if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-                return false;
+
+            if (lb.wq_is_fused_qkv) {
+                // ONE bias for the three bands, in the same order the rows are stacked.
+                std::snprintf(name, sizeof(name), "blk.%u.attn_qkv.bias", l);
+                const float* qkv_bias = bind_vec_f32(gguf, hp, kernels, name, 0, arena);
+                if (qkv_bias) {
+                    const uint32_t nq = hp.n_heads * hp.head_dim;
+                    const uint32_t nk = hp.n_kv_heads * hp.head_dim;
+                    const uint32_t nv = hp.n_kv_heads * hp.eff_v_head_dim();
+                    const GgufTensorInfo* bi = gguf.find_tensor(name);
+                    const uint32_t total = (bi && bi->ne[0] > 0) ? static_cast<uint32_t>(bi->ne[0]) : 0;
+                    (void)split_bias3(qkv_bias, total, nq, nk, nv, arena,
+                                      &lb.q_bias_f32, &lb.k_bias_f32, &lb.v_bias_f32);
+                }
             }
             std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
-            lb.q_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, lb.wq.rows, arena);
+            if (!lb.q_bias_f32) lb.q_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, lb.wq.rows, arena);
             std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
-            lb.k_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
+            if (!lb.k_bias_f32) lb.k_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.head_dim, arena);
             std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
-            lb.v_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
+            if (!lb.v_bias_f32) lb.v_bias_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_kv_heads * hp.eff_v_head_dim(), arena);
         }
 
         if (lb.has_mamba2) {

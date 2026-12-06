@@ -219,11 +219,48 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->has_qk_norm      = true;
         out_hp->gdn_layer_stride = 4;
         out_hp->rope_freq_base   = 1000000.0f;
+    } else if (str_eq(arch, "qwen2vl")) {
+        // The TEXT tower of the Qwen2-VL / Qwen2.5-VL checkpoint. The vision encoder is a
+        // separate mmproj file, so what this engine evaluates is an ordinary Qwen2 stack:
+        // same tensors, same rope. Refusing it made every published Qwen2.5-VL text
+        // conversion unusable for no reason.
+        out_hp->family         = ArchFamily::QWEN2_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "qwen3vl") || str_eq(arch, "qwen3vlmoe")) {
+        // Qwen3-VL text tower, dense and MoE. Qwen3's attention with per-head QK norms;
+        // the MoE variant routes experts exactly like qwen3moe.
+        //
+        // `deepstack` is the one thing here with no counterpart in the dense Qwen3 file:
+        // the image embeddings are injected into the residual stream at the first N
+        // layers. Those tensors live in the mmproj file, not this one, so their absence
+        // costs nothing for text -- and any `deepstack` tensor that IS present in this
+        // file would be reported by the tensor audit rather than silently dropped.
+        out_hp->family         = ArchFamily::QWEN3_MOE;
+        out_hp->rope_neox      = true;
+        out_hp->has_qk_norm    = true;
+        out_hp->rope_freq_base = 1000000.0f;
     } else if (str_eq(arch, "qwen3moe") || str_eq(arch, "qwen3")) {
         out_hp->family         = ArchFamily::QWEN3_MOE;
         out_hp->rope_neox      = true;
         out_hp->has_qk_norm    = true;
         out_hp->rope_freq_base = 1000000.0f;
+    } else if (str_eq(arch, "qwen")) {
+        // Qwen v1. The tag is REAL (`LLM_ARCH_QWEN` in llama-arch.cpp) and was missing
+        // here, so every Qwen1 checkpoint -- Qwen-7B/14B, the first llama.cpp conversion
+        // this project would ever be handed -- was REFUSED as an unknown architecture.
+        //
+        // What it needs that no other Qwen does: ONE projection, blk.N.attn_qkv.weight,
+        // with [q | k | v] stacked on rows and a matching single bias vector. The binder
+        // slices it into three row views at load (bytecode.cpp, wq_is_fused_qkv), so the
+        // forward pass is the ordinary attention path.
+        //
+        // Deliberately NOT sharing the qwen2 branch: qwen2 sets rope_freq_base = 1e6,
+        // which is a Qwen2 property. Qwen v1 uses the 10000 default, and silently
+        // importing the neighbour's value would rotate every position differently.
+        out_hp->family         = ArchFamily::QWEN2_MOE;  // plain attention + dense FFN
+        out_hp->rope_neox      = true;
+        out_hp->rope_freq_base = 10000.0f;
     } else if (str_eq(arch, "qwen2moe") || str_eq(arch, "qwen2")) {
         out_hp->family         = ArchFamily::QWEN2_MOE;
         out_hp->rope_neox      = true;

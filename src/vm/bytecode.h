@@ -37,6 +37,11 @@ struct LayerBindings {
     bool                use_rope                = true;
     bool                wq_has_interleaved_gate = false;
     bool                ssm_in_is_qkv_only      = false;
+    // Qwen v1 (`arch = qwen`): ONE attention projection, [q | k | v] stacked on rows,
+    // with one bias vector for the same three bands. Bound as three row views of one
+    // buffer plus a braided bias, so the forward pass keeps the three-argument GEMV it
+    // already has and nothing about it becomes a special case downstream.
+    bool                wq_is_fused_qkv         = false;
     // attn_qkvz: the z half is INSIDE ssm_in, so an absent attn_gate is correct rather
     // than a missing tensor -- the engine slices z from ssm_in's output and must not
     // also run a gate GEMV (which would overwrite it with zero).

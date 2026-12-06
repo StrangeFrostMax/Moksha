@@ -216,6 +216,7 @@ the CI matrix. Current state: **42/42 suites passing**. They are **executed** on
 | T | `test_gateT_forward_eviction` | Forward (next-use) expert eviction: inert by default, wired to the router lookahead, and residency-only (logits bit-identical) |
 | AF | `test_gateAF_yardstick` | The quality instrument is valid and **seen to fail**: reproduces the published weight-RMSE ladder through the real kernels, and is checked by construction against a mutated fixture |
 | AG | `test_gateAG_binder` | Finding F1 is closed as a *class*: every `moksha_config_t` field must appear in the Binder manifest, every declared reachability is checked against `tools/moksha_cli.cpp` and `tools/moksha_serve.cpp`, and no gap may be left unexplained. A new knob that ships without declaring itself fails the build |
+| AL | `test_gateAL_qwen_family` | Sixteen Qwen arch strings loaded, planned and opened; behaviour pinned to FLAGS, not to the `ArchFamily` label. **AL4/AL5**: Qwen v1's fused `[q\|k\|v]` projection is bit-identical to the split layout and its split point is checked, not assumed |
 | AN | `test_gateAN_tensor_accounting` | A file that loads is not a file that was fully read: every tensor no code asked for is named, so a checkpoint this engine half-reads says so instead of answering anyway. Read from the loader's own behaviour, not a second name list |
 
 ## 4. Real-Checkpoint Validation

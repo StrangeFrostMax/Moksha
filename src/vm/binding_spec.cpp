@@ -307,7 +307,8 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
             // attention layer. So: each is OPTIONAL on its own, and one any-of group
             // requires that at least one spelling is actually there.
             ladd("ssm_in.weight", TensorRole::GDN_IN, Severity::OPTIONAL, dm, 0);
-            ladd("attn_qkv.weight", TensorRole::QKV_PROJ, Severity::OPTIONAL, dm, 0);
+            ladd("attn_qkv.weight", TensorRole::QKV_PROJ, Severity::OPTIONAL, dm,
+                 is_gdn ? 0u : (q_dim + k_dim + v_dim));
             ladd_q("attn_q.weight", Severity::OPTIONAL, is_gdn ? g_qk_dim : q_dim);
             // Fused layouts: current converters write these INSTEAD of the split names.
             // They are members of the same any-of group -- declaring them outside it
@@ -339,6 +340,12 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
                 g.cols[3] = dm;     g.rows[3] = 0;
                 g.cols[4] = dm;     g.rows[4] = 0;
                 g.rows_alt[2] = 2u * (is_gdn ? g_qk_dim : q_dim);
+                // attn_qkv on a NON-GDN layer is Qwen v1's fused [q|k|v] projection, and
+                // it exists INSTEAD of attn_q. Leaving it at rows 0 (the "fused width
+                // unknown" escape meant for the GDN layouts) whitelisted any row count,
+                // so it was neither a usable declaration nor a check. Its width is known:
+                // n_heads*head_dim + n_kv_heads*head_dim(+v_dim).
+                g.rows[1] = is_gdn ? 0u : (q_dim + k_dim + v_dim);
                 g.n = 5;
                 g.layer = li;
                 g.severity = Severity::REQUIRED;

@@ -6,19 +6,45 @@ reference implementation in this repository, and this document does not claim ot
 
 ## 1. The arch set
 
-Twelve arch strings are accepted, and every one is loaded, planned and opened by
-`tests/test_gateAL_qwen_family.cpp` (53 checks):
+Sixteen arch strings are accepted, and every one is loaded, planned and opened by
+`tests/test_gateAL_qwen_family.cpp` (73 checks):
 
 | arch | shape | zero-centered RMSNorm |
 |---|---|---|
+| `qwen` | dense, **fused `[q\|k\|v]`** projection + one bias vector | no |
 | `qwen2` | dense, plain RoPE | no |
 | `qwen2moe` | MoE | no |
+| `qwen2vl` | Qwen2.5-VL **text tower** | no |
 | `qwen3` | dense, QK-norm | no |
 | `qwen3moe` | MoE, QK-norm | no |
+| `qwen3vl` | Qwen3-VL text tower, QK-norm | no |
+| `qwen3vlmoe` | Qwen3-VL text tower, MoE | no |
 | `qwen3next` | 3:1 GDN hybrid | no |
-| `qwen35`, `qwen3_5` | GDN hybrid | no |
-| `qwen35moe`, `qwen3_5_moe` | GDN hybrid + MoE | no |
+| `qwen35`, `qwen3_5` | GDN hybrid | **yes** |
+| `qwen35moe`, `qwen3_5_moe` | GDN hybrid + MoE | **yes** |
 | `qwen3_8_flash`, `qwen38flash`, `qwen3_8` | GDN hybrid + QK-norm | **yes** |
+
+Three of these were **missing entirely** until v1.11 and were refused as unknown
+architectures, although `LLM_ARCH_QWEN`, `LLM_ARCH_QWEN2VL`, `LLM_ARCH_QWEN3VL` and
+`LLM_ARCH_QWEN3VLMOE` are all real tags in llama.cpp's `llama-arch.cpp`:
+
+- **`qwen`** (v1) has one input projection rather than three:
+  `blk.N.attn_qkv.weight` with `[q | k | v]` stacked on rows, and a single
+  `blk.N.attn_qkv.bias` covering the same three bands. The binder slices it into three
+  row views at load (`LayerBindings::wq_is_fused_qkv`), so the forward pass is unchanged.
+  Gate AL4 requires the fused and split layouts to produce **identical logits**
+  (`max |Δlogit| = 0`), and AL5 requires a fused tensor whose rows are not `[q|k|v]` at
+  the declared geometry to be **refused** with both counts, rather than sliced at
+  whatever offset happens to fit.
+  `qwen` deliberately does not share the `qwen2` branch: qwen2 sets `rope_freq_base = 1e6`
+  and Qwen v1 uses the 10000 default, so importing the neighbour's value would rotate
+  every position differently.
+- **`qwen2vl`, `qwen3vl`, `qwen3vlmoe`** are the **text towers** of the VL checkpoints.
+  The vision encoder is a separate `mmproj` file, so what is evaluated is an ordinary
+  dense (or MoE) Qwen stack. `deepstack`, the one VL-specific mechanism, injects image
+  embeddings at the first N layers and lives in the mmproj file; a `deepstack` tensor in
+  the text file would be reported by the tensor audit (Gate AN) rather than dropped
+  silently.
 
 `qwen2` and `qwen2moe` previously had **zero** test coverage despite being accepted.
 That hole is closed.
@@ -166,7 +192,7 @@ own investigation with TSan.
 
 ## 5. What "verified" means here, precisely
 
-Gate AL proves, for all twelve archs: the fixture parses as itself (no fall-through
+Gate AL proves, for all sixteen archs: the fixture parses as itself (no fall-through
 refusal), the behavioural flags are as declared, `--plan` succeeds, and `moksha_open`
 succeeds. Gate AK proves the zc kernel computes `1 + w` (matching an independently
 written reference), that zc and plain **differ** on a residual weight, that every backend
@@ -187,7 +213,7 @@ matches. If the checkpoint is zero-centered, `1 + w` will match and `w` will not
 | gate | what it pins |
 |---|---|
 | `test_gateAK_zero_centered_rmsnorm` | 11 checks — the zc kernel, table fills, cross-backend agreement, flag selection |
-| `test_gateAL_qwen_family` | 53 checks — all twelve archs load/plan/open; flags not ambient |
+| `test_gateAL_qwen_family` | 73 checks — all sixteen archs load/plan/open; flags not ambient; the fused `[q\|k\|v]` layout is bit-identical to the split one and its split point is checked |
 | `test_gateAM_qwen_fused_layout` | 27 checks — both layouts load, are bit-exact, MTP block excluded, real arch string takes the zc path |
 
 Gate AM writes the **same weights in both layouts** and requires the logits to be

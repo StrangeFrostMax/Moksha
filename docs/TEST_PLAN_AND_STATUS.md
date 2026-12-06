@@ -750,10 +750,22 @@ Falcon-H1 `attn_norm` gain.
 
 #### Gate AL — the Qwen family coverage contract
 
-`tests/test_gateAL_qwen_family.cpp`, **53 checks, rc=0**. All twelve accepted Qwen arch
-strings are loaded, planned and opened: `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
-`qwen3next`, `qwen35`, `qwen3_5`, `qwen35moe`, `qwen3_5_moe`, `qwen3_8_flash`,
-`qwen38flash`, `qwen3_8`. **`qwen2` and `qwen2moe` had zero coverage before this.**
+`tests/test_gateAL_qwen_family.cpp`, **73 checks, rc=0**. All sixteen accepted Qwen arch
+strings are loaded, planned and opened: `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`,
+`qwen3moe`, `qwen3vl`, `qwen3vlmoe`, `qwen3next`, `qwen35`, `qwen3_5`, `qwen35moe`,
+`qwen3_5_moe`, `qwen3_8_flash`, `qwen38flash`, `qwen3_8`. **`qwen2` and `qwen2moe` had
+zero coverage before AL; `qwen`, `qwen2vl`, `qwen3vl` and `qwen3vlmoe` were refused
+outright until v1.11 although all four are real tags in llama.cpp's `llama-arch.cpp`.**
+
+AL4 addresses the one arch whose layout is genuinely different. `qwen` (v1) ships ONE
+input projection, `blk.N.attn_qkv.weight` with `[q | k | v]` stacked on rows, plus a
+single `attn_qkv.bias` for the same three bands. The binder slices it into three row views
+and three F32 bias bands at load, so the forward pass is untouched. AL4 writes the same
+weights in both layouts and requires **identical logits**; AL5 requires a fused tensor
+whose rows are not `[q|k|v]` at the declared geometry to be refused, naming the tensor and
+both counts. Mutation evidence: splitting k and v at swapped offsets gives `max |d| =
+2.844`; leaving the `k` bias braided instead of unstacked gives `max |d| = 0.0364`. Both
+were applied and reverted.
 
 AL also pins that `ArchFamily` is a label, not dispatch: 21 members, 20 assignments, and
 `grep '\.family\|->family'` outside `arch_registry.cpp` returns nothing. Behaviour comes
@@ -764,7 +776,7 @@ from the flags beside each assignment, and AL2 asserts against those. See
 
 `tests/test_gateAM_qwen_fused_layout.cpp`, **27 checks, rc=0**.
 
-Gate AL loads twelve arch strings and could not have caught the thing that matters: it
+Gate AL loads arch strings and could not have caught the thing that matters: it
 builds its own fixtures in the layout this engine already understood. Two facts about
 published files were represented nowhere in the suite.
 
