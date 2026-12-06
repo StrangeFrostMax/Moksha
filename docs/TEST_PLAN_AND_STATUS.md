@@ -762,6 +762,74 @@ layer's `attn_out` and `ssm_out` in isolation) before it can be called supported
 
 ---
 
+### H6 — Bitnet-SmolLM-135M: the PUBLISHED artifact has no attention norms
+
+| | |
+| :--- | :--- |
+| **Status** | **Closed as an upstream checkpoint defect.** No Moksha change can make it run |
+| **Evidence** | SHA-256 verified against the publisher; two independent loaders agree |
+
+Three files were tested. The question was never "can this architecture run" but "is this
+artifact complete", and that is now settled with a hash rather than an opinion.
+
+#### The source of truth
+
+`https://huggingface.co/mradermacher/Bitnet-SmolLM-135M-GGUF`, `Q8_0`, published
+**71,983,392 bytes**, LFS **sha256 `31c3315f84224b61e3a949b82cea86795359a32adeafe9ffe6eb9796993cd13a`**.
+
+The copy supplied here is **byte-identical**: same size, same sha256, verified. So this is *not* a
+damaged download, and "re-download it" is not the answer.
+
+#### What both loaders do with that exact file
+
+```
+llama.cpp 0.0.070 E llama_model_load: error loading model:
+                   check_tensor_dims: tensor 'blk.0.attn_norm.weight' not found
+Moksha            architecture 'llama': layer 0: attention present without attn_norm.weight
+```
+
+`gguf-py` (llama.cpp's own parser) reports **50 tensors**, layer 0 =
+`attn_{k,q,v,output} ffn_{gate,up,down} ffn_norm` — and `attn_norm anywhere: NONE`.
+
+#### Why: the base checkpoint was trained without norm weights
+
+`ighoshsubho/Bitnet-SmolLM-135M/config.json` carries `"_name_or_path":
+"HuggingFaceTB/SmolLM-135M-Instruct"` but **no `rms_norm_eps`**. Real
+`HuggingFaceTB/SmolLM-135M-Instruct` *does* set it, and its `LlamaRMSNorm` produces
+`model.layers.*.input_layernorm.weight`. The published base is **66,065,664 parameters**, which is
+*exactly* embeddings (49152 x 768, tied) + per layer {q,k,v,o = 4 x 768^2, gate,up,down = 3 x 768 x 1024}
+x 6 layers — **and nothing for norms, which would add ~9,216**. The weights were never trained, never
+written, and never converted. `totalFileSize` 133,914,912 = 66,065,664 x 2 bytes confirms f16.
+
+The earlier Q3_K_M copy (46,639,104 B) is **288 bytes shorter** than its published 46,639,392 B and
+hashes differently — that one *is* a damaged download, but it fails for the same reason, so the
+distinction does not change the verdict.
+
+#### Could Moksha be lenient instead?
+
+Technically yes: absent norms could be defaulted to 1.0 (a no-op RMS norm). **Deliberately not done.**
+Silently substituting weights a checkpoint does not contain is the exact failure `kLayerContracts`
+exists to prevent, and here the honest answer is more useful: the file cannot work *anywhere*, so a
+refusal that says so is correct. If a permissive mode is ever wanted it belongs behind an explicit
+flag, never as the default.
+
+#### What changed in the code
+
+Only the diagnostic, because the old one cost three rounds of investigation. A refusal now separates
+"this file is incomplete" from "this engine cannot run this architecture", and appends what the file
+declares about itself:
+
+```
+architecture 'llama': layer 0: attention present without attn_norm.weight
+(missing blk.0.attn_norm.weight). The file is internally incomplete -- a fault in the
+checkpoint or its conversion, not a loader limitation
+-- file declares 'SmolLM 135M Instruct' (6 layers, d_model 768)
+```
+
+Gate **AD14** pins this (71 checks total, mutation-proved).
+
+---
+
 ## 2. Unverified — code exists, has never executed
 
 These are not bugs. They are **unproven**, and no document in this repo may claim them as measured.

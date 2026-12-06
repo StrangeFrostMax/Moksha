@@ -601,7 +601,7 @@ private:
 
     uint32_t          gen_steps_    = 0;
     uint64_t          seq_id_       = 1;
-    char              last_err_[256]{};
+    char              last_err_[512]{};
     // Declarations that were TOLERATED rather than required (see
     // src/vm/binding_spec.h). Non-empty means the file opened and will run, but part
     // of its declared architecture is absent and the forward pass is using a

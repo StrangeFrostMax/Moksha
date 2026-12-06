@@ -325,6 +325,13 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     make_key(key, sizeof(key), arch, "context_length");
     out_hp->n_ctx_train = get_u32_or(gguf, key, 4096);
 
+    // Keep the declared model name. It is the cheapest cross-check available: a file that
+    // calls itself "SmolLM 135M Instruct" while declaring 6 layers x 768 is not SmolLM-135M
+    // (30 x 576), and saying so in a refusal is more useful than the tensor name alone.
+    if (model_name[0] != '\0') {
+        std::snprintf(out_hp->model_name, sizeof(out_hp->model_name), "%s", model_name);
+    }
+
     make_key(key, sizeof(key), arch, "feed_forward_length");
     out_hp->n_ff = get_u32_or(gguf, key, out_hp->d_model * 4);
 
@@ -666,9 +673,18 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
                         // refused with the same sentence a loader bug would produce --
                         // and "Unsupported GGUF architecture" sent me looking for a
                         // missing registry entry when the refusal was correct all along.
+                        // Say what this most often MEANS, not just which tensor is absent.
+                        // Measured cost of not doing so: a 46.6 MB file whose published
+                        // size is 46,639,392 bytes arrived here at 46,639,104 -- 288 bytes
+                        // short -- and the refusal named one missing tensor. That reads as
+                        // "the loader wants a tensor this checkpoint does not use", and it
+                        // sent a diagnosis chasing the loader for three rounds when the
+                        // artifact was a damaged download. A missing attention norm is
+                        // nearly always either a converter bug or truncation, so say it.
                         std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
-                                      "architecture '%s': layer %u: %s (missing %s)", arch, l,
-                                      tc.why, need);
+                                      "architecture '%s': layer %u: %s (missing %s). The file is "
+                                      "internally incomplete -- a fault in the checkpoint or its "
+                                      "conversion, not a loader limitation", arch, l, tc.why, need);
                     }
                     return false;
                 }
