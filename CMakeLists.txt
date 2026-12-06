@@ -197,6 +197,16 @@ if(NOT WIN32)
 endif()
 
 enable_testing()
+
+# Diagnostic tool: what the Vulkan driver exposes, and whether Moksha's zero-copy
+# UMA gate would accept it. Built from one file with no Vulkan SDK and no
+# libmoksha dependency, so it still builds (and still answers) on a machine where
+# the engine itself does not -- that is the point of it. See AGENTS_VULKAN.md.
+add_executable(moksha-vk-probe tools/moksha_vk_probe.cpp)
+if(NOT WIN32)
+    target_link_libraries(moksha-vk-probe PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 foreach(t
     test_gate0_tokenizer
     test_gateA_kernels

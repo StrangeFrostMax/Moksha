@@ -115,7 +115,8 @@ TOOLS := \
 	$(BIN_DIR)/moksha-ee-probe \
 	$(BIN_DIR)/moksha-batch-bench \
 	$(BIN_DIR)/moksha-eval \
-	$(BIN_DIR)/moksha-ppl-trace
+	$(BIN_DIR)/moksha-ppl-trace \
+	$(BIN_DIR)/moksha-vk-probe
 
 # The OpenAI-compatible server needs POSIX sockets + the Linux PAL.
 ifeq ($(UNAME_S),Linux)
@@ -248,6 +249,15 @@ $(BIN_DIR)/moksha-genmodel: tools/moksha_genmodel.cpp tests/synthetic_gguf.h $(L
 $(BIN_DIR)/moksha-pack: tools/moksha_pack.cpp $(LIB_MOKSHA)
 	@mkdir -p $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@
+
+# Reports what the Vulkan driver exposes and whether Moksha's zero-copy UMA gate
+# would accept it. Deliberately links ONLY the loader headers, not libmoksha: it
+# must stay usable on a machine where the library failed to build, because
+# "does this box have a usable device" is the question that comes first. No
+# Vulkan SDK is needed -- it dlopen()s the ICD loader itself.
+$(BIN_DIR)/moksha-vk-probe: tools/moksha_vk_probe.cpp
+	@mkdir -p $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
 # OpenAI-compatible HTTP server (POSIX sockets: Linux / Android).
 $(BIN_DIR)/moksha-serve: tools/moksha_serve.cpp $(LIB_MOKSHA)
