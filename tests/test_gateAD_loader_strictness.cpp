@@ -44,6 +44,8 @@
 //        the tolerated case, asserted so it can never silently become either a hard
 //        failure or a silent tolerance again
 //   AD9  a file with a 2-row expert stack where 8 are declared is refused
+//  AD13  a refusal names the ARCHITECTURE as well as the tensor, on both refusal
+//        paths (tensor contract, and unknown architecture)
 //  AD10  the refusal happens before any tensor bytes are read: an open on a corrupted
 //        file must not populate the arena, which is checked by timing? No -- timing is
 //        not a contract. Checked instead by asserting the error text names the tensor,
@@ -532,6 +534,46 @@ int main() {
                           c.leaf, array_bad, stream_bad);
             check(array_bad == stream_bad, label);
         }
+    }
+
+    // ----------------------------------------------------------------- AD13
+    section("AD13 a refusal names the architecture, not just the tensor");
+    // Measured: two real checkpoints were refused with messages that could not be
+    // acted on. The Bitnet/SmolLM file (arch `llama`, no `attn_norm` on any of its
+    // six layers) produced a refusal that named the tensor but not the architecture;
+    // the Falcon-H1 file (arch `falcon-h1`) produced a bare "Unsupported GGUF
+    // architecture", which is indistinguishable from a corrupt download and sent me
+    // looking for a missing registry entry when the refusal was correct.
+    //
+    // A refusal that cannot be attributed is only marginally better than a silent
+    // accept -- both leave the reader to guess. So this asserts the arch name is
+    // present in BOTH refusal paths, and that each still refuses.
+    {
+        // (a) the tensor-contract path: a dense llama file missing its attention norm
+        std::string p;
+        check(write_faulted("gateAD_ad13_nonorm.gguf", dense_spec(), Kind::DROP,
+                            "blk.0.attn_norm.weight", nullptr, 0, &p),
+              "AD13 fixture written (llama, blk.0.attn_norm.weight dropped)");
+        const OpenResult r = try_open(p.c_str());
+        check(!r.opened, "AD13 a llama file with no attn_norm is refused");
+        check(r.err.find("llama") != std::string::npos,
+              "AD13 ... and the error names the architecture ('llama')");
+        check(r.err.find("attn_norm") != std::string::npos,
+              "AD13 ... and still names the missing tensor");
+    }
+    {
+        // (b) the unknown-architecture path: correct refusal, previously anonymous
+        moksha::test::SynthModelSpec s = dense_spec();
+        s.arch = "definitely-not-an-arch";
+        const std::string p = moksha::test::temp_file_path("gateAD_ad13_unknownarch.gguf");
+        check(moksha::test::write_synthetic_model_gguf(p.c_str(), s),
+              "AD13 unknown-architecture fixture written");
+        const OpenResult r = try_open(p.c_str());
+        check(!r.opened, "AD13 an unregistered architecture is still refused");
+        check(r.err.find("definitely-not-an-arch") != std::string::npos,
+              "AD13 ... and the error names the architecture it refused");
+        check(r.err.find("not implemented") != std::string::npos,
+              "AD13 ... and says the layout was never reached, not that the file is corrupt");
     }
 
     // Print the failure count BEFORE returning either way, and flush. A gate that

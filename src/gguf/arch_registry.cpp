@@ -225,6 +225,15 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         // Adding an architecture here means asserting that its block structure is the
         // one this engine implements. For a hybrid stack that also means the SSM path
         // has to actually execute -- a name in this chain is not enough on its own.
+        //
+        // Say WHICH architecture was refused. The CLI printed a bare "Unsupported GGUF
+        // architecture", which is indistinguishable from a malformed file; a measured
+        // `falcon-h1` checkpoint is refused because this engine has no parallel
+        // attention+SSM layer (see the note on LayerAttnKind), not because it is
+        // damaged. Those are different problems for the reader to act on.
+        std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
+                      "architecture '%s' is not implemented by this engine (no tensor contract "
+                      "applies: the file's layout was never reached)", arch);
         return false;
     }
 
@@ -608,8 +617,14 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
                     // Reported through the same channel the binder uses, so the CLI and
                     // the C ABI surface it unchanged.
                     if (out_hp->contract_error[0] == '\0') {
+                        // Name the architecture as well as the tensor. Without it, a
+                        // `falcon-h1` file whose SSM block is genuinely incomplete is
+                        // refused with the same sentence a loader bug would produce --
+                        // and "Unsupported GGUF architecture" sent me looking for a
+                        // missing registry entry when the refusal was correct all along.
                         std::snprintf(out_hp->contract_error, sizeof(out_hp->contract_error),
-                                      "layer %u: %s (missing %s)", l, tc.why, need);
+                                      "architecture '%s': layer %u: %s (missing %s)", arch, l,
+                                      tc.why, need);
                     }
                     return false;
                 }

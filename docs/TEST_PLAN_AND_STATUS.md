@@ -610,6 +610,73 @@ workload (20 tokens through 24 streamed layers), not of the file.
 
 ---
 
+### H4 — two real checkpoints from Drive do not open: both refusals correct, one message was not
+
+| | |
+| :--- | :--- |
+| **Status** | **Diagnosed.** No engine capability added; the diagnostic was fixed |
+| **Files** | `Bitnet-SmolLM-135M-Q3_K_M.gguf` (46.6 MB), `Falcon-H1-Tiny-Coder-90M.Q4_K_M.gguf` (58.6 MB) |
+
+Both were reported last round as "won't open". Both still do not open, and neither should —
+but the two fail for **opposite reasons**, and one of them was reporting the wrong thing.
+
+#### Bitnet-SmolLM-135M — the refusal is correct; the file is not usable
+
+`general.architecture` is `llama` and the file has **five tensors per block**:
+`attn_{q,k,v,output}`, `ffn_{gate,up,down,norm}`. There is **no `attn_norm.weight` on any of the
+six layers** — confirmed against a second, independent GGUF parser — so the residual stream would
+enter attention un-normalised.
+
+This is not a header omission. Byte accounting is exact: `file = data_offset + Σ tensor bytes`,
+`0` unaccounted bytes in a 46.6 MB file. Six missing 768-float norms would be 18,432 B of payload;
+there is nowhere for them to hide. The shape is also not SmolLM2 as this engine models it
+(`smollm2` preset uses `attn_norm`), and its `rope.dimension_count = 128` is not
+`head_dim = 768/6 = 128` by accident but the file still has no layer norm — so this is a
+conversion of a DiT-style or non-standard source, not a SmolLM2 checkpoint.
+
+**No fix is attempted, and none should be.** Fabricating a norm would make a broken file answer
+confidently — precisely the failure `kLayerContracts` exists to prevent (§ the Falcon-H1 comment in
+`arch_registry.cpp`). Re-quantising from a known-good `HuggingFaceTB/SmolLM2-135M` source would be
+the only legitimate route, and that is a new download, not a code change.
+
+#### Falcon-H1-Tiny-Coder-90M — correct refusal, and it was indistinguishable from a corrupt file
+
+Architecture `falcon-h1` is not registered, so the loader refuses at the family `else` branch. That
+is right: this engine's `LayerAttnKind` gives each layer **one** attention kind, while Falcon-H1 is a
+**parallel** hybrid — **24/24 layers carry both `attn_q/attn_output/attn_norm` *and*
+`ssm_in/ssm_out/ssm_a`**. The attention and the recurrence run side by side in the same layer.
+
+Running it needs more than a name in the family chain:
+1. the layer must execute attention **and** SSM and combine them, which no current `LayerAttnKind` expresses;
+2. its SSM block does not match `kSsmRequires` — it has `ssm_d` + `ssm_dt.bias` and **no**
+   `ssm_alpha.weight`, **no** `ssm_norm.weight`;
+3. `head_dim` comes from explicit `attention.key_length = 64`, not `d_model / n_heads`;
+4. 256K context with `rope.freq_base ≈ 1e11` is untested territory here.
+
+That is a new architecture, not a bug fix, and asserting it without executing the SSM path is
+exactly the silent-wrong-answer case the registry comment documents.
+
+**What was fixed instead:** the refusal said `Unsupported GGUF architecture` and nothing else —
+identical to the message a truncated download produces. Two refusals now name the architecture:
+
+```
+Bitnet:    architecture 'llama': layer 0: attention present without attn_norm.weight
+           (missing blk.0.attn_norm.weight)
+Falcon-H1: architecture 'falcon-h1' is not implemented by this engine
+           (no tensor contract applies: the file's layout was never reached)
+```
+
+Second sentence is deliberate: it distinguishes *"we do not implement this"* from *"the file is
+damaged"*, which are different actions for the reader.
+
+Gate **AD13** asserts both, and is mutation-proved: reverting the two format strings makes exactly
+the two new checks fail (`66 checks, 2 failed`, rc=1); restoring returns rc=0.
+
+**Not done, and not claimed:** Falcon-H1 was **not** made to run. This section records a
+diagnosis and a diagnostic-quality fix, not a capability.
+
+---
+
 ## 2. Unverified — code exists, has never executed
 
 These are not bugs. They are **unproven**, and no document in this repo may claim them as measured.
