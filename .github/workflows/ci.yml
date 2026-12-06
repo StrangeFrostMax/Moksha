@@ -690,10 +690,12 @@ jobs:
               n=$((n + 1))
               [ "$n" -ge 12 ] && break
             done < <(grep -aE ': error:|: fatal error|undefined reference|cannot find -l|\*\*\* No rule' /tmp/mingw-build.log)
-            # Unconditional context: if the grep above matched nothing, these
-            # lines are what the job has to work with.
-            echo "---- first 40 log lines ----"
-            head -40 /tmp/mingw-build.log
+            # The whole log as ONE annotation. GitHub caps annotations per step
+            # at ~10 and the log here has been under 1 KB every time, so collapsing
+            # it onto one line is strictly better than tailing: the reason for the
+            # failure has twice been in a line that a tail of 40 rows kept, but that
+            # only reached the raw log, which is not always downloadable.
+            echo "::error title=mingw-log::$(tr -d '\r' < /tmp/mingw-build.log | tr '\n' '~' | cut -c1-6000)"
             exit "$rc"
           fi
           ls -la build/bin/moksha.exe
