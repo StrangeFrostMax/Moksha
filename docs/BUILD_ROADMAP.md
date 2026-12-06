@@ -305,7 +305,8 @@ Dense (Q4_K_M, Q6_K, Q3_K_M TinyLlama):
 | Check | Result |
 | :--- | :--- |
 | `RESIDENT` == `PAGED_ASYNC` | byte-identical text, all 3 |
-| raw-copy `.moksha.bp` sidecar attached | byte-identical text — but `Plane-0 reads 0` at thresholds 0.25/0.5/0.9, so the streaming path is **never exercised**. Reported `unverified`, not a pass (§1.H3) |
+| raw-copy `.moksha.bp` sidecar attached | byte-identical text, and **live**: a 1-byte-corrupted copy is refused at open. `Plane-0 reads` stays 0 in exact mode by design (§1.H3) |
+| `.moksha.bp` cold tail, `--bp-tail-thresh 1.0` | exercised on `dense-large`: **253 plane-0 reads**, output differs as documented (lossy) |
 
 MoE (`Tiny-Moe`, 12 layers x 2 experts):
 
