@@ -115,7 +115,36 @@ cmake --build build --target moksha-vk-probe
 | `glslangValidator` / `glslc` in the build | SPIR-V is a checked-in word array |
 | `find_package(Vulkan REQUIRED)` | makes a GPU a build prerequisite, which it is not |
 | a `-lvulkan` in `LDFLAGS` | same |
-| `#include <vulkan/vulkan.h>` in *tests* too | gate K must build with no ICD present |
+| `#include <vulkan/vulkan.h>` in *tests* too | gate K and Gate AO must build with no ICD present |
+
+### Optional: a Vulkan spec oracle for the agent (`mcp-Vulkan`)
+
+When the question is "what is the real value of this `sType` / VUID / SPIR-V capability", you can
+query the Khronos corpus directly instead of trusting a comment in the source:
+
+```sh
+git clone https://github.com/gpx1000/mcp-Vulkan   # Python, SQLite + FTS5
+# then register docs-index/mcp_server.py as an MCP server (stdio), per its README
+```
+
+It indexes the whole Vulkan-Docs site and every refpage, and adds exact VUID lookup, extension
+promotion/deprecation metadata, struct/enum field descriptions, SPIR-V opcode lookup, and a
+`gpuinfo_client`/`profile_builder` pair that compiles a Vulkan Profile from real device reports on
+`vulkan.gpuinfo.org`. Every answer is derived mechanically from the registry, which is the right
+property for this tree.
+
+Three caveats, all of them practical:
+- **Not a build dependency, ever.** Dev-time only, same rule as the SDK.
+- **No `LICENSE` file in that repo** as of 2026-12-06. Query it; do not copy code out of it.
+- Its `profile_builder` is genuinely useful for us: feeding it reports for the target GPUs answers
+  "is `VK_EXT_external_memory_host` actually exposed on gfx1030 / gfx1201, and does a
+  `HOST_VISIBLE|DEVICE_COHERENT` heap exist" (traps T1 and T4) with data rather than a guess. That
+  needs a machine with those cards; it cannot be answered from CI.
+
+The offline substitute, which is what Gate AO uses and what you should reach for first, is the
+`VkStructureType` enum in the published refpage —
+<https://docs.vulkan.org/refpages/latest/refpages/source/VkStructureType.html> — and
+`vulkan_core.h` in `KhronosGroup/Vulkan-Headers`.
 
 ---
 
@@ -256,16 +285,37 @@ nothing is exactly the failure mode that document exists to prevent. Note `docs/
 §22 still describes those flags as if they existed; that is a known doc bug, tracked in
 `docs/TEST_PLAN_AND_STATUS.md` (D3).
 
-### T9 — there are no validation layers anywhere
+### T9 — there are no validation layers anywhere (and this has already cost us)
 
 `grep -i "VK_LAYER\|validation"` over `src/`, `tools/`, `tests/` returns nothing. Everything in
 `vk_uma_ctx.cpp` is hand-written `sType` integers (buffer = 12, device = 3, descriptor write = 35,
 …). One wrong integer is an `INVALID_STRUCTURE_TYPE` the driver may ignore rather than reject.
-**Before doing any real device work, run under `VK_LAYER_KHRONOS_validation`** — set
-`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` in the environment; the loader enables it without
-a code change. If layers are not installed, install `vulkan-validationlayers` first. Adding
-`enabledLayerCount` support to the loader is an acceptable small change **only** if it is
-env-gated and defaults to off.
+
+**This is not hypothetical.** On 2026-12-06 the buffer path was found chaining
+`1000072001` — `VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_**IMAGE**_CREATE_INFO` — into a
+`VkBufferCreateInfo`, where the correct value is `1000072000`. It compiled, passed all 42
+device-free gates, and was invisible on hardware without a layer, because
+`VkExternalMemoryBufferCreateInfo` and its image sibling are both 24 bytes with identical
+`(sType, pNext, handleTypes)` layout: the assignment type-checks whatever the number is. A driver
+that ignores the unrecognized struct creates a *non-external* buffer, and the host-pointer import
+then has nothing valid to bind to — one more silent reason the zero-copy path may never have armed.
+
+Two things now stand in for the missing layer:
+
+- **`Gate AO`** (`tests/test_gateAO_vulkan_struct_constants.cpp`, 41 checks) pins every constant
+  against the Khronos registry, cross-checks the buffer chain through the typed struct, and
+  **re-scans the sources so a new hardcoded `sType` cannot be added without being pinned**. It was
+  verified able to fail by reverting the constant (2 checks fail) and by changing a literal
+  (2 checks fail). Extend it when you add a struct.
+- **Phase A of any device work** should be a run under `VK_LAYER_KHRONOS_validation`: set
+  `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` in the environment and the loader enables it
+  with no code change. If layers are not installed, install `vulkan-validationlayers` first.
+  Adding `enabledLayerCount` support to the loader is acceptable **only** if it is env-gated and
+  defaults to off.
+
+Rule that follows: **never introduce an `sType` as a bare literal.** Name it as a `kVkStructureType*`
+constant in `vk_loader.h` (where Gate AO can assert it) or add it to `kPins` with a comment. A
+number typed inline is a number nothing checks.
 
 ### T10 — the arena must stay page-aligned
 
@@ -352,7 +402,8 @@ optimising anything, or you cannot demonstrate that a change did anything.
 | `src/kernels/vulkan/vk_spirv_gemm.h` | 208 | `kMokshaSpirvUmaGemm` + `validate_uma_spirv_module()` (offline SSA check) |
 | `src/kernels/vulkan/vk_expert_affinity.{h,cpp}` | 280 + 468 | GPU half of expert balancing; `device_ready()` always false (T8) |
 | `tools/moksha_vk_probe.cpp` | 363 | **this runbook's probe** — says why a device was declined |
-| `tests/test_gateK_vulkan_expert_affinity.cpp` | — | the only gate that touches Vulkan; device-free by design |
+| `tests/test_gateK_vulkan_expert_affinity.cpp` | — | expert-affinity gate; device-free by design |
+| `tests/test_gateAO_vulkan_struct_constants.cpp` | — | **Gate AO** — pins every `sType` against the registry, re-scans sources (T9) |
 | `docs/VULKAN_EXPERT_AFFINITY_TODO.md` | — | step-by-step handoff for the expert path (T8) |
 | `docs/USER_GUIDE.md` §17, §24.5 | — | user-facing description; §22's flags do not exist (T8) |
 

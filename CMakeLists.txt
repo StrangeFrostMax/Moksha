@@ -250,6 +250,7 @@ foreach(t
     test_gateAL_qwen_family
     test_gateAM_qwen_fused_layout
     test_gateAN_tensor_accounting
+    test_gateAO_vulkan_struct_constants
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
