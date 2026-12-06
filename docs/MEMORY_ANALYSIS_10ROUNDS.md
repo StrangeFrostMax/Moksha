@@ -3,7 +3,11 @@
 _(Ten planned rounds and one that wrote itself — Round 11 is the eleventh because
 rounds 1–10 each needed a measurement, and measuring is where the bug was.)_
 
-Status: analysis, evidence-first. No behaviour was changed to write this document.
+Status: analysis, evidence-first. **Partially superseded.** The ten rounds below are
+preserved as written, because two of them were WRONG and the corrections are the more
+useful artefact. What changed is recorded in the Addendum at the end: four defects were
+fixed, one round's conclusion was refuted by an existing gate, and the headline numbers
+moved. Read the Addendum before quoting any number in Rounds 1-11.
 Fixture: `Falcon-H1-Tiny-Coder-90M.Q4_K_M.gguf`, **58,597,984 B = 55.88 MiB**, 24 layers,
 `d_model 512`, `n_ff 768`, 8 heads / 2 KV heads, `vocab 32768`, hybrid attention + GDN.
 Host: Xeon 2 vCPU / 1 physical core, no AVX-VNNI. Ratios only; never absolute t/s.
@@ -170,6 +174,13 @@ allocator — Round 8 proves it with RSS — but the plan's vocabulary hides tha
 ---
 
 ## Round 4 — `--slot-frac 0.0` cannot unpin anything, because there is nothing to pin
+
+> **CORRECTION (see Addendum).** The conclusion below is WRONG. Dense `--slot-frac` is a
+> real, tested feature (`tests/test_kv_mrr.cpp`: 25% and 0.5% pinned dense residencies are
+> 0-byte logit-identical to a full arena while using strictly less StaticArena). The
+> 108.92 MiB reading at 0.5 was an explicit part-fraction forcing PAGED_ASYNC -- a regime
+> switch, not a widened reservation. The mistake was inferring "the knob is broken" from
+> one knob setting without reading the gate that covers it.
 
 **↳ responds to Round 3** and, unintentionally, hardens Round 1.
 
@@ -547,3 +558,129 @@ for m in 24 36 44 64; do ./rss.sh ./build/bin/moksha --model $M \
 Journal of the numbers: the previous pass's planner output is unchanged and reproducible
 in ~130 ms per invocation; `--plan` reads the header only, so none of the above requires
 the weights to be resident.
+
+---
+
+# Addendum — what was fixed, and what this document got wrong
+
+Written after acting on the analysis. Four defects were fixed; **one round's central
+claim was refuted by a gate that already existed**, and that is recorded first because it
+is the more useful lesson.
+
+## A1. Round 4 was wrong. Dense `--slot-frac` is a working feature.
+
+`tests/test_kv_mrr.cpp:273-283` already asserted that a dense model at `--slot-frac 0.25`
+and `0.005` produces **0-byte-identical logits** to a full arena while using strictly
+less StaticArena and streaming cold FFN bytes. I proposed gating the flag off, implemented
+it, and `make check` caught me: `[FAIL] Dense Ping-Pong 25%`.
+
+The 108.92 MiB reading this document cited was not a widened reservation. It was a regime
+change: an explicit partial fraction forces `PAGED_ASYNC` (`eff_regime` resolution,
+`plan_arena`), and the streaming plan legitimately reserves more (112.26 MiB RESIDENT →
+128.93 MiB PAGED on the 90M fixture). The knob was doing exactly what it documents.
+
+**The lesson, which is the same one as Round 11 in a different costume:** I inferred a
+defect from one configuration of a feature I had not read the test for. The repository had
+a gate covering it. *Check the gate before declaring the feature broken.*
+
+## A2. The biggest defect was not the one this document found.
+
+Round 1 blamed the flat 48 MiB `safety_margin`. The constant is real and is still worth
+fixing, but the reason `--regime auto` reported **103.88 MiB** where `--regime resident`
+reported **32.00 MiB** was a different bug: `plan_arena` computed
+
+```cpp
+const bool use_mmap = (eff_regime == MOKSHA_IO_RESIDENT) && (gguf.file().mapped_base != nullptr);
+```
+
+Under `MOKSHA_IO_AUTO` — the default — `open()` deliberately opens the file **without**
+mmap so the regime can be resolved first, so `mapped_base` was always null, so `use_mmap`
+was always false. The planner therefore budgeted a full **in-arena copy of every weight
+tensor** while `open()` then called `enable_mmap()` and mapped the file. Two plans for the
+same resolved regime, and the pessimistic one was the default.
+
+The fix is one clause: whether weights are mapped is a property of the **resolved regime**,
+not of whether a mapping happens to exist at plan time. Effect at ctx 4096:
+
+| | Resident weights | StaticArena |
+|---|---:|---:|
+| before | 103.88 MiB | 128.26 MiB |
+| after | **32.00 MiB** | **112.26 MiB** |
+
+## A3. Fixed: a budget shortfall blamed the checkpoint.
+
+`compile_model_bytecode()` reports `"Missing <tensor>"` whenever a bind fails, and cannot
+distinguish an absent tensor from an allocation it could not satisfy — both are
+`bind_resident_tensor() == false`. The arena's own oom flag can, and now does. Plus
+`StaticArena` records the failed request, so a shortfall names the bytes:
+
+```
+before: Corrupt or incomplete GGUF (Missing blk.19.ssm_in.weight)
+after : StaticArena exhausted allocating KV cache + exact-residual islands:
+        wanted 7077888 B, had 818368 B free (capacity 52428800 B, used 51610432 B)
+        -- raise --ram-mb or lower --ctx
+```
+
+## A4. Fixed: the plan now prints its own arithmetic.
+
+`--plan` publishes `scratch`, `ring` (depth × stride), `safety margin`, the hard floor, and
+the sizing reserve. Round 10 argued this gates everything else; it is now in place, and
+Gate AJ5 asserts the published terms are internally consistent (`floor == KV + scratch`).
+
+```
+  Estimated need   :    80.26 MiB  (planner estimate, fudge factors included)
+    of which      : scratch     4.00 MiB | ring     0.00 MiB (2x     0.00 MiB) | safety margin    32.00 MiB
+    hard floor    :    24.38 MiB  (KV + scratch; Gate F0 refuses below this)
+    sizing reserve:    32.00 MiB  (added above `Estimated need`; a reserve, not a refusal threshold)
+```
+
+## A5. Fixed: the fit verdict, and a second wrong check in the CLI.
+
+Round 6's `required_bytes = need - safety_margin` problem is gone as a side effect of A2
+(the band is now empty in practice), and the CLI's `below_floor` no longer recomputes the
+floor from `kv_cache_bytes` alone — it uses the planner's `min_required_bytes`, which
+includes scratch. Before the fix a budget larger than the KV cache but smaller than
+KV+scratch printed LIKELY FITS while Gate F0 refused it.
+
+## A6. A correction I had to make to my own correction.
+
+While fixing this I printed a "verdict band … may disagree with reality" warning, on the
+theory that the 32 MiB reserve could still hide a wrong verdict. I then measured 81, 85,
+90, 95, 100, 105, 110, 111 MiB — **every one opens.** The warning was false, so it was
+replaced with a neutral statement of what the number is. A warning that cannot be
+reproduced is how the previous wrong claim about this survived; adding another one to fix
+it would have been worse than silence.
+
+## A7. Measured effect, before → after
+
+| property (90M fixture, ctx 4096) | before | after |
+|---|---|---|
+| `--plan` resident weights | 103.88 MiB (1.86× file) | **32.00 MiB (0.57× file)** |
+| `--plan` StaticArena | 128.26 MiB (2.30× file) | **112.26 MiB (2.01× file)** |
+| lowest budget that opens | 68 MiB | **66 MiB** |
+| `--ram-mb 44` diagnostic | `Corrupt or incomplete GGUF (Missing …)` | bytes wanted vs free |
+| `--ram-mb 44..65` plan verdict | LIKELY FITS → refuses | UNCERTAIN → refuses |
+| plan arithmetic visible | no | yes (A4) |
+
+**Peak RSS did not improve** (85 MiB → 85 MiB at ctx 4096). The arena is mapped lazily, so
+a smaller reservation does not touch fewer pages; the win is in what the plan *says* and
+what a refusal *means*, plus one genuinely smaller allocation requirement. Any claim of a
+RAM reduction from these fixes would be false, and this document does not make one.
+
+## A8. The gate
+
+`tests/test_gateAJ_plan_honesty.cpp` — 22 checks across five properties, each proved able
+to fail by re-introducing the corresponding bug and watching it go red:
+
+| re-introduced bug | checks that fired |
+|---|---|
+| `use_mmap` back to the mapped_base test | AJ1 ×2 |
+| `fits` ignoring the budget | AJ2 ×1 |
+| no oom-aware bind message | AJ3 ×1 (`Missing attn_output/ssm_out on layer 2`) |
+| rejection removed (when it existed) | AJ4 ×2 |
+
+The AJ3 check was wrong on its first attempt: it probed a single budget just under the
+hard floor, which always hits Gate F0 — a path that had always had a good message — so it
+passed with the bug present. It now sweeps the band between the floor and the requirement,
+and requires that at least one probe there is actually refused. A gate that cannot fail is
+not evidence, and the only way to know which kind you have is to break the code on purpose.

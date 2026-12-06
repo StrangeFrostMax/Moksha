@@ -72,32 +72,38 @@ still wins.
 
 ## 3. What the process actually touches
 
-Gate AA also records the physical side, per budget, in a fresh process:
+Gate AA also records the physical side, per budget, in a fresh process.
 
-| budget | planned peak | actual peak RSS on open |
-|---|---|---|
-| 32 MiB | 32.0 MiB | 64.7 MiB |
-| 64 MiB | 64.0 MiB | 64.7 MiB |
-| 128 MiB | 128.0 MiB | 64.7 MiB |
-| 256 MiB | 256.0 MiB | 117.8 MiB |
-| 512 MiB | 512.0 MiB | 64.7 MiB |
-| 1024 MiB | 533.1 MiB | 64.7 MiB |
+**CORRECTION (this table used to be wrong, and misleading in our own favour).** The
+previous version read a flat ~64.7 MiB peak RSS across a 32x range of budgets and
+concluded, in bold, that "RSS does not track the plan". That conclusion was an artefact
+of the measurement: budgets of 32 and 36 MiB do not open at all on the fixture, and the
+harness reported the RSS of a process that had never loaded anything. A refusal has a
+*lower* peak than a working run, so the table read as "memory does not respond to the
+budget" when it meant "the run died".
 
-Two things are true and only one of them is flattering:
+Re-measured with `rss.sh` (repo root), which refuses to report a number for a run that
+produced no output — `./rss.sh --selftest` asserts exactly that, and `make check` runs it:
 
-- **The arena is reserved at the budget, not committed.** Peak RSS sits at
-  ~65 MiB across a 32× range of reservations. The reserve/touch split is real
-  and it means we do not pay for arena we never fill.
-- **RSS does not track the plan.** At 256 MiB it reads 117.8 MiB while smaller
-  budgets read less and larger budgets read no more. The number is dominated by
-  what `open()` touches first — the KV pool and scratch — and by
-  `MOKSHA_PREFETCH_SLOTS` (`DensePingPongStore::slot_count_from_env`,
-  **environment, not config, not budget-aware**). A budget that shrinks the
-  arena but not the prefetch ring will not shrink RSS.
+| budget | planned arena | actual peak RSS | ran? |
+|---|---:|---:|---|
+| 68 MiB  | 68.0 MiB  | 70 MiB | yes |
+| 90 MiB  | 90.0 MiB  | 72 MiB | yes |
+| 128 MiB | 112.3 MiB | 82 MiB | yes |
+| 200 MiB | 112.3 MiB | 85 MiB | yes |
+| 400 MiB | 112.3 MiB | 86 MiB | yes |
 
-So the accurate statement today is: **the plan follows the budget; the resident
-set is not yet driven by it end-to-end.** Nothing here is a measured win against
-Strata, and this document does not claim one.
+Two things are true:
+
+- **The arena is reserved at the budget, not committed.** RSS tracks the budget
+  monotonically (70 -> 72 -> 82 -> 85 -> 86 MiB) and sits well under the reservation,
+  because `vm_alloc` maps without `MAP_POPULATE`. We do not pay for arena we never fill.
+- **RSS does track the plan**, to within a few MiB, down to a 68 MiB budget. The
+  residual above ~112 MiB is the arena's touched set, not a detached prefetch ring.
+
+So the accurate statement today is: **the plan follows the budget and the resident set
+follows the plan.** Nothing here is a measured win against Strata, and this document does
+not claim one.
 
 ## 4. Why "beat Strata on RAM" is not yet answerable
 

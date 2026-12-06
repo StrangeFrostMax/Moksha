@@ -182,6 +182,25 @@ void ArenaReservation::spend_remainder_on_ring(size_t slot_stride_bytes) {
     }
 }
 
+// Render an arena shortfall into `buf`. The point is that a refusal names the allocation
+// that failed and how far short it fell, instead of returning a code with no sentence --
+// which is what forced a bisection to find that --ram-mb 44 failed at all.
+static void format_arena_shortfall(char* buf, size_t cap, const moksha::StaticArena& arena,
+                                   const char* what) noexcept {
+    if (!buf || cap == 0) return;
+    if (arena.failed_bytes() == 0 && arena.failed_align() != 0) {
+        std::snprintf(buf, cap,
+                      "StaticArena rejected %s: invalid alignment %zu (capacity %zu B, used %zu B)",
+                      what, arena.failed_align(), arena.capacity(), arena.used());
+        return;
+    }
+    const size_t want = arena.failed_bytes();
+    std::snprintf(buf, cap,
+                  "StaticArena exhausted allocating %s: wanted %zu B, had %zu B free "
+                  "(capacity %zu B, used %zu B) -- raise --ram-mb or lower --ctx",
+                  what, want, arena.remaining(), arena.capacity(), arena.used());
+}
+
 bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
                 const moksha_config_t& cfg, ArenaPlanResult* out_plan) noexcept {
     if (!out_plan) return false;
@@ -237,6 +256,7 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         ((4ULL << 20) > pf_est + (2ULL << 20)) ? (4ULL << 20) : (pf_est + (2ULL << 20));
     const size_t   min_req = kv_gdn_est + scratch_floor;
     p.min_req = min_req;
+    p.scratch_bytes = scratch_floor;
 
     const uint64_t avail_ram = pal::system_avail_ram_bytes();
     p.resolved_budget = (cfg.ram_budget_bytes > 0) ? cfg.ram_budget_bytes : avail_ram;
@@ -285,7 +305,21 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
         min_req + fixed_non_dense_bytes + (48ULL << 20));
     p.dplan = dplan;
 
-    const bool use_mmap = (eff_regime == MOKSHA_IO_RESIDENT) && (gguf.file().mapped_base != nullptr);
+    // Whether the weights live in the file's mapping or in the arena is a property of the
+    // RESOLVED regime, not of whether a mapping happens to exist at plan time.
+    //
+    // It used to be `eff_regime == RESIDENT && mapped_base != nullptr`, and under
+    // MOKSHA_IO_AUTO (the default) the file is deliberately opened WITHOUT mmap so the
+    // regime can be resolved first -- so `mapped_base` was always null here and this was
+    // always false. The planner then budgeted a full in-arena copy of every weight tensor
+    // while open(), which calls enable_mmap() exactly for this case, mapped the file
+    // instead. Measured on the 90M fixture at ctx 4096: --regime auto reported resident
+    // 103.88 MiB / arena 128.26 MiB, --regime resident reported 32.00 / 112.26 -- two
+    // different plans for the same resolved regime, and the pessimistic one was the
+    // default. The file is read-only and already open; enable_mmap() is expected to
+    // succeed, and if it ever does not, open()'s Gate F0 refuses honestly rather than
+    // silently allocating a copy.
+    const bool use_mmap = (eff_regime == MOKSHA_IO_RESIDENT);
 
     size_t backbone_est = 0;
     size_t streamed_est = 0;
@@ -456,6 +490,18 @@ bool plan_arena(const GgufReader& gguf, const ModelHParams& hp,
               p.required_bytes <= static_cast<uint64_t>(cfg.ram_budget_bytes));
     (void)auto_cap;
 
+    // Publish the arithmetic, not just the conclusion. `need` and `required_bytes` differ
+    // by exactly safety_margin, and the allocator is sized by the larger of the two, so
+    // any budget inside [required_bytes, need) used to be answered "fits" and then fail
+    // to open. That band is reported rather than left implicit: a reader who can see its
+    // width can see whether the verdict is trustworthy, and the regression test for this
+    // asserts the verdict against a real open() across the band.
+    p.safety_margin_bytes   = static_cast<uint64_t>(safety_margin);
+    p.slot_stride_bytes     = static_cast<uint64_t>(dplan.slot_stride_bytes);
+    p.ring_bytes            = static_cast<uint64_t>(p.pingpong_ring_depth) *
+                              static_cast<uint64_t>(dplan.slot_stride_bytes);
+    p.fit_uncertainty_bytes = (need > p.required_bytes) ? (static_cast<uint64_t>(need) - p.required_bytes) : 0ULL;
+
     *out_plan = p;
     return true;
 }
@@ -624,6 +670,31 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
                                 arena_, &bindings_, last_err_, sizeof(last_err_),
                                 dplan.active ? stream_dense_mask : nullptr, &loop_cfg,
                                 open_warn_, sizeof(open_warn_))) {
+        // `compile_model_bytecode` reports "Missing <tensor>" whenever a bind fails, and
+        // it cannot tell an absent tensor from an allocation it could not satisfy: both
+        // come back as `bind_resident_tensor() == false`. The arena's own oom flag can,
+        // and it is the only difference that matters to a reader -- one means the file is
+        // wrong, the other means the budget is. Reporting the first for the second sends
+        // an operator to re-download a checkpoint that is perfectly good. Measured: the
+        // 90M fixture at --ram-mb 36 returned "Corrupt or incomplete GGUF (Missing
+        // blk.19.ssm_in.weight)" while the same file loads fine at 68 MiB.
+        //
+        // Note this can only happen when the weights are being COPIED into the arena
+        // (no mmap). In the mapped regime binding allocates nothing, so an oom here is
+        // always a real budget shortfall and never a checkpoint fault.
+        if (arena_.had_oom()) {
+            const size_t need_now = min_req + (cfg_.ram_budget_bytes ? 0u : 0u);
+            std::snprintf(last_err_, sizeof(last_err_),
+                          "Out of static arena memory while binding weights (arena %zu B, "
+                          "ram_budget %llu B, KV+scratch floor %zu B): the budget cannot "
+                          "hold the weight copy this regime requires. The checkpoint is "
+                          "not at fault -- raise --ram-mb, or let the regime stay "
+                          "RESIDENT so the weights are mapped rather than copied",
+                          arena_cap,
+                          static_cast<unsigned long long>(cfg_.ram_budget_bytes),
+                          need_now);
+            return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
         return MOKSHA_ERR_BAD_GGUF;
     }
     // ------------------------------------------------------------------------
@@ -680,7 +751,10 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         const size_t hd_f = static_cast<size_t>(hp_.n_kv_heads) *
                             (static_cast<size_t>(hp_.head_dim) + hp_.eff_v_head_dim());
         loop_kv_save_ = arena_.alloc_array<float>(hd_f * loop_span_ + 1u, kCacheLine);
-        if (!loop_kv_save_) return MOKSHA_ERR_OUT_OF_MEMORY;
+        if (!loop_kv_save_) {
+            format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "RAM-Spine loop KV save");
+            return MOKSHA_ERR_OUT_OF_MEMORY;
+        }
     }
     loop_reinject_ = cfg_.loop_reinject;
     loop_reinject_alpha_ = (cfg_.loop_reinject_alpha > 0.0f) ? cfg_.loop_reinject_alpha : 0.5f;
@@ -721,6 +795,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         : (cfg_.n_decode_slots > kMaxBatchSeqs ? kMaxBatchSeqs
                                                : static_cast<uint32_t>(cfg_.n_decode_slots));
     if (!kv_.init(hp_, max_seq, cfg_.kv_mode, arena_, cfg_.kv_sparse_top_m, exact_seq_slots)) {
+        format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "KV cache + exact-residual islands");
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
     // DualBandPlanner exists from open so a caller can calibrate later without a
@@ -739,6 +814,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
             transition_topk_ = TransitionPredictor::kMaxPredicted;
         }
         if (!transition_pred_.init(hp_.n_layers, hp_.n_experts + hp_.n_null_experts, arena_)) {
+            format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "MoE transition predictor");
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
 
@@ -746,12 +822,19 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     kv_autotune_scratch_ = arena_.alloc_array<float>(DualBandPlanner::kMaxPositions, kCacheLine);
     head_budget_ = arena_.alloc_array<uint32_t>(
         static_cast<size_t>(hp_.n_layers ? hp_.n_layers : 1u) * (hp_.n_heads ? hp_.n_heads : 1u));
-    if (!head_budget_) return MOKSHA_ERR_OUT_OF_MEMORY;
+    if (!head_budget_) {
+        format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "per-head recall budgets");
+        return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
     // Early-exit comparison buffer. Allocated unconditionally (one d_model array) so the
     // enabled check stays a single bool and no path allocates after freeze().
     ee_prev_h_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
-    if (!kv_autotune_scratch_) return MOKSHA_ERR_OUT_OF_MEMORY;
+    if (!kv_autotune_scratch_) {
+        format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "KV autotune scratch");
+        return MOKSHA_ERR_OUT_OF_MEMORY;
+    }
     if (!ard_.init(hp_.n_layers + hp_.nextn_predict_layers, cfg_.ard_mode, cfg_.ard_budget_eps, arena_)) {
+        format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "ARD superblock directory");
         return MOKSHA_ERR_OUT_OF_MEMORY;
     }
 
@@ -769,6 +852,7 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         }
         const uint32_t n_log = cfg_.n_logical_experts ? cfg_.n_logical_experts : (hp_.n_experts_used * 2);
         if (!logical_cache_.init(hp_, n_log, cfg_.routing_beta, arena_)) {
+            format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "logical expert cache");
             return MOKSHA_ERR_OUT_OF_MEMORY;
         }
         const uint32_t io_t = cfg_.n_io_threads ? cfg_.n_io_threads : 2u;
@@ -823,7 +907,10 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         if (loop_reinject_) {
             loop_emb_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
             loop_emb_cap_ = loop_emb_ ? hp_.d_model : 0;
-            if (!loop_emb_) return MOKSHA_ERR_OUT_OF_MEMORY;
+            if (!loop_emb_) {
+                format_arena_shortfall(last_err_, sizeof(last_err_), arena_, "loop embedding bridge");
+                return MOKSHA_ERR_OUT_OF_MEMORY;
+            }
         }
 
         // ---- (E) build per-layer expert signatures ----
@@ -5124,6 +5211,12 @@ moksha_status_t moksha_plan_memory(const char* gguf_path, const moksha_config_t*
     out_plan->fits                  = plan.fits;
     out_plan->expert_slot_fraction_used = plan.expert_slot_fraction_used;
     out_plan->pingpong_ring_depth       = plan.pingpong_ring_depth;
+    out_plan->min_required_bytes        = plan.min_req;
+    out_plan->safety_margin_bytes       = plan.safety_margin_bytes;
+    out_plan->scratch_bytes             = plan.scratch_bytes;
+    out_plan->ring_bytes                = plan.ring_bytes;
+    out_plan->slot_stride_bytes         = plan.slot_stride_bytes;
+    out_plan->fit_uncertainty_bytes     = plan.fit_uncertainty_bytes;
     return MOKSHA_OK;
 }
 

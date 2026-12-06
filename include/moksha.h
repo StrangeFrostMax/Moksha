@@ -322,6 +322,23 @@ typedef struct moksha_mem_plan {
     // Depth of the streaming ping-pong ring (2..6). Deeper means better I/O overlap: measured
     // 1.63x on a streamed dense fixture going from 2 to 6. Chosen from the budget.
     uint32_t pingpong_ring_depth;
+    // ========================================================================
+    // Observability. Every field below was added because its ABSENCE cost a
+    // measurement: the safety margin is the single largest independent term and
+    // was invisible, so a 48 MiB overstatement had to be found by bisection;
+    // `required_bytes` included the margin while `arena_capacity_bytes` excluded
+    // it, so the fit verdict was wrong across a band exactly that wide and the
+    // band was not printed. A plan that cannot show its own arithmetic cannot be
+    // argued with, and that is how it stayed wrong.
+    // ========================================================================
+    uint64_t min_required_bytes;     // hard floor: KV + scratch. Gate F0 refuses below this.
+    uint64_t safety_margin_bytes;    // flat reserve added to the backbone estimate
+    uint64_t scratch_bytes;          // prefill scratch + logits + per-open workspace
+    uint64_t ring_bytes;             // ping-pong ring: pingpong_ring_depth * slot_stride
+    uint64_t slot_stride_bytes;      // bytes per ring level (one streamed FFN slot)
+    // The window in which `fits` could disagree with reality. Zero once the verdict is
+    // computed from the same number the allocator uses; pre-fix it was safety_margin.
+    uint64_t fit_uncertainty_bytes;
 } moksha_mem_plan_t;
 
 typedef struct moksha_context moksha_context_t;

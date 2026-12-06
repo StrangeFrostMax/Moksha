@@ -644,6 +644,11 @@ struct ArenaPlanResult {
     bool     paged                  = false;
     bool     fits                   = true;
     bool     below_floor            = false; // explicit budget < KV+scratch floor (Gate F0)
+    uint64_t safety_margin_bytes    = 0;
+    uint64_t scratch_bytes          = 0;
+    uint64_t ring_bytes             = 0;
+    uint64_t slot_stride_bytes      = 0;
+    uint64_t fit_uncertainty_bytes  = 0;
 };
 
 // ----------------------------------------------------------------------------

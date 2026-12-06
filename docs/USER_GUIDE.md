@@ -50,7 +50,7 @@ MLA / SWA) LLMs.
 ```bash
 git clone https://github.com/StrangeFrostMax/Moksha && cd Moksha
 make -j"$(nproc)"                     # builds engine, CLI, packer, bench, and all gates
-make check                            # 37/37 verification suites (Gate 0 .. Gate AH)
+make check                            # 38/38 verification suites (Gate 0 .. Gate AH)
 
 # 1) Run a GGUF checkpoint that fits in RAM
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt "Explain Hadamard KV caches:" --max-tokens 128
@@ -273,6 +273,14 @@ Moksha has exactly two execution regimes, and `--regime auto` picks one for you.
 ```
 
 * `--slot-frac` `0.0` = auto, `0.005` = pure 2-slot Ping-Pong (minimum RAM), `1.0` = pin everything.
+  It works on **dense** models as well as MoE: a partial dense residency is bit-exact against a full
+  arena (0-byte logit diff) while using less, which is what Gate KV-MRR asserts.
+  **Note the regime interaction, which surprises people:** any value strictly between 0 and 1 forces
+  `PAGED_ASYNC`, and the streaming plan reserves *more* than full residency does (measured on the
+  90M fixture: `--plan` reports 112.26 MiB resident vs 128.93 MiB paged). So on a machine with RAM
+  to spare, a partial fraction makes the arena **bigger** — it buys you streaming, not a smaller
+  reservation. Use it when the checkpoint does not fit, not when it does. `--plan` shows which
+  regime a given fraction will select before you commit to it.
 * `--kv` trades KV fidelity for context: see [§12](#12-kv-cache-modes).
 * `--kv-top-m N` makes long-context attention sub-linear (see [§7](#7-ultra-long-context-800k1m-tokens)).
 
@@ -1468,7 +1476,7 @@ Q/K-V work a skipped layer still does, so it understates the cost of a shallow t
 * **R4** a measured reduction in layer passes actually executed, counted inside the loop;
 * **R5** exits never outnumber decode steps — prefill never exits.
 
-`make check` 37/37 and `make check-asan` 37/37 pass with this gate in the matrix.
+`make check` 38/38 and `make check-asan` 38/38 pass with this gate in the matrix.
 
 **What is NOT run.** No real 7B-class checkpoint (only generated fixtures of 4 and 24 layers); no
 long-context behaviour; the criterion has not been validated against a *trained* early-exit head,
@@ -1566,7 +1574,7 @@ header, so the file was refused as *unparseable* rather than by the contract), a
 that dropped the 4-byte value-type tag. A test that asserts "was refused" must also assert *why*,
 or a malformed fixture reads as a pass.
 
-`make check` 37/37 and `make check-asan` 37/37.
+`make check` 38/38 and `make check-asan` 38/38.
 
 ### 26.6 Still open
 
