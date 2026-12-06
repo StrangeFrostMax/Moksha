@@ -16,6 +16,7 @@
 #include "src/kv/dual_band.h"
 #include "src/kv/kv_cache.h"
 #include "src/moe/dense_pingpong_store.h"
+#include "src/moe/embed_stream.h"
 #include "src/moe/expert_index.h"
 #include "src/moe/logical_cache.h"
 #include "src/moe/moe_exec.h"
@@ -576,6 +577,9 @@ private:
     // Sized with the scratch buffers at open; only touched when loop_reinject_ is on.
     float*            loop_emb_        = nullptr;
     uint32_t          loop_emb_cap_    = 0;
+    // R1: true when the embedding rows are served by ModelBindings::emb_stream
+    // rather than an arena copy of the whole table. See lookup_token_embd.
+    bool              tok_embd_streamed_ = false;
     float             loop_reinject_alpha_ = 0.5f;
     const float*      loop_mid_w_      = nullptr; // [d_model] non-final loop scale or NULL
     const float*      loop_final_w_    = nullptr; // [d_model] final loop scale or NULL

@@ -7,6 +7,7 @@
 #include "src/gguf/arch_registry.h"
 #include "src/gguf/gguf_reader.h"
 #include "src/kernels/dispatch.h"
+#include "src/moe/embed_stream.h"
 
 namespace moksha {
 
@@ -119,6 +120,11 @@ struct NextNBindings {
 struct ModelBindings {
     TensorBinding  tok_embd;
     bool           tok_embd_hadamard_inv = false;
+    // R1: when set, tok_embd.ptr is null on purpose and rows come from emb_stream.
+    // Any code that reads tok_embd.ptr directly must check this first.
+    bool           emb_streamed = false;
+    size_t         emb_stream_bytes = 0;   // resident copy avoided
+    EmbedRowStream emb_stream;
     const float*   output_norm_f32       = nullptr;
     TensorBinding  output_lm_head;
     TensorBinding  mtp_proj;
