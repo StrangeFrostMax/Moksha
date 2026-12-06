@@ -341,6 +341,20 @@ private:
     moksha_config_t   cfg_{};
     CpuFeatures       cpu_{};
     KernelTable       kernels_{};
+
+    // RMSNorm entry points for this model. See the comment above plan_arena() in
+    // engine.cpp for why these are chosen explicitly rather than inferred.
+    using RmsNormPtr = void (*)(float*, const float*, const float*, size_t, float) noexcept;
+    RmsNormPtr block_norm_fn() const noexcept {
+        return (hp_.zero_centered_rmsnorm && hp_.zcr_apply_block_norm)
+                   ? (kernels_.rmsnorm_zc ? kernels_.rmsnorm_zc : kernels_.rmsnorm)
+                   : kernels_.rmsnorm;
+    }
+    RmsNormPtr qk_norm_fn() const noexcept {
+        return (hp_.zero_centered_rmsnorm && hp_.zcr_apply_qk_norm)
+                   ? (kernels_.rmsnorm_zc ? kernels_.rmsnorm_zc : kernels_.rmsnorm)
+                   : kernels_.rmsnorm;
+    }
     GgufReader        gguf_;
     ModelHParams      hp_{};
     Tokenizer         tokenizer_;

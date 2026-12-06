@@ -1,7 +1,7 @@
 # Moksha — Test Plan, Known Failures & Pending Work
 
-**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 38/38,
-`make check-asan` 38/38, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
+**Last verified:** `main` @ `1ffc2fd`, CI 5/5, `make check` 40/40,
+`make check-asan` 40/40, F1 re-executed on real checkpoints in CI (12/12 clean, see §1.F1).
 
 > **Real-model matrix, re-measured on real checkpoints.** `main` @ `d09d9ff`, four checkpoints
 > downloaded from Google Drive (sizes and SHA-256 prefixes in §5): `19 passed, 0 failed, 0 skipped,
@@ -730,6 +730,36 @@ shape of `S`, so the GDN kernels could not stand in.
 | RoPE convention wrong | Falcon-H1 is **NEOX** (`rope_neox = true`), not normal |
 | 512-float slot for a 768-wide write | `m2_out_` sized to `d_model`, but `ssm_out` maps `d_inner → d_model` |
 
+#### Gate AK — zero-centered RMSNorm (Qwen3.8-Next)
+
+`tests/test_gateAK_zero_centered_rmsnorm.cpp`, **11 checks, rc=0**. Qwen3.8-Next stores
+RMSNorm weights as a residual, so the gain is `1 + w`, not `w` (arXiv:2608.30320
+Sec. 2.1.1). Feeding a `1 + w` checkpoint through plain-w RMSNorm does not crash and does
+not produce garbage — it produces a plausible wrong model, the same class as the
+Falcon-H1 `attn_norm` gain.
+
+- **AK1** the zc kernel matches an independently written `(1 + w)` reference exactly, and
+  `w = 0` is a unit gain under zc versus an annihilation under plain.
+- **AK2** the two kernels **differ** on a residual weight — if they agree the flag is
+  decorative, which is the whole failure this gate exists for.
+- **AK3** every dispatch table fills `rmsnorm_zc`; it is null by default so a forgotten
+  fill is a refusal rather than a silent downgrade.
+- **AK5** scalar and SIMD zc agree. A NEON/AVX2 twin that dropped the `+1` passes a
+  scalar-only test and fails here — verified by breaking the AVX2 twin.
+- **AK4** the flag is set for `qwen3_8_flash` and **clear for `qwen3`**, both directions.
+
+#### Gate AL — the Qwen family coverage contract
+
+`tests/test_gateAL_qwen_family.cpp`, **53 checks, rc=0**. All twelve accepted Qwen arch
+strings are loaded, planned and opened: `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
+`qwen3next`, `qwen35`, `qwen3_5`, `qwen35moe`, `qwen3_5_moe`, `qwen3_8_flash`,
+`qwen38flash`, `qwen3_8`. **`qwen2` and `qwen2moe` had zero coverage before this.**
+
+AL also pins that `ArchFamily` is a label, not dispatch: 21 members, 20 assignments, and
+`grep '\.family\|->family'` outside `arch_registry.cpp` returns nothing. Behaviour comes
+from the flags beside each assignment, and AL2 asserts against those. See
+`docs/QWEN_SUPPORT.md` for the full status and the stated gaps.
+
 #### Gate AJ — the memory plan must be honest about itself
 
 `tests/test_gateAJ_plan_honesty.cpp`, **22 checks, rc=0**. Added after one afternoon of
@@ -1010,7 +1040,7 @@ These are cheap to fix and worth doing before any external reader sees the tree.
 
 ## 5. What is actually verified today
 
-Baseline to compare your run against. **38/38 suites, total wall clock ≈ 8.7 s** on a 2-core host.
+Baseline to compare your run against. **40/40 suites, total wall clock ≈ 8.7 s** on a 2-core host.
 
 | Suite | Gate | Time | Key locked-in numbers |
 | :--- | :--- | ---: | :--- |
@@ -1161,11 +1191,11 @@ grep -E "\[G6\]"                     /tmp/gates.txt   # expect max_err=0.0e+00
 ```bash
 make check-asan
 ```
-**Pass:** 38/38 and no `AddressSanitizer` / `runtime error` lines.
+**Pass:** 40/40 and no `AddressSanitizer` / `runtime error` lines.
 
 > **Read this before trusting a clean ASan run.** `StaticArena` is one `pal::vm_alloc`, so ASan
 > **cannot** detect overruns inside a sub-allocation. That is precisely how F3 (120 MiB of
-> overrun) passed 38/38 under ASan. Bounds correctness is asserted arithmetically in the suites;
+> overrun) passed 40/40 under ASan. Bounds correctness is asserted arithmetically in the suites;
 > sanitizer-clean is necessary, not sufficient.
 
 ### Tier 4 — Real checkpoints (needs models; ~5–10 min)

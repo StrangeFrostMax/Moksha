@@ -51,6 +51,48 @@ MOKSHA_TARGET_AVX2 void avx2_rmsnorm(float* dst, const float* x, const float* we
     }
 }
 
+// Zero-centered variant: gain is (1 + w). Same structure as avx2_rmsnorm so the two can be
+// compared line by line; the only differences are the +1 and the absent-weight case.
+MOKSHA_TARGET_AVX2 void avx2_rmsnorm_zc(float* dst, const float* x, const float* weight,
+                                        size_t d, float eps) noexcept {
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        const __m256 v0 = _mm256_loadu_ps(x + i);
+        const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        sum0 = _mm256_fmadd_ps(v0, v0, sum0);
+        sum1 = _mm256_fmadd_ps(v1, v1, sum1);
+    }
+    __m256 s = _mm256_add_ps(sum0, sum1);
+    __m128 hi = _mm256_extractf128_ps(s, 1);
+    __m128 lo = _mm256_castps256_ps128(s);
+    __m128 r  = _mm_add_ps(lo, hi);
+    r         = _mm_hadd_ps(r, r);
+    r         = _mm_hadd_ps(r, r);
+    float ss  = _mm_cvtss_f32(r);
+    for (; i < d; ++i) ss += x[i] * x[i];
+
+    const float scale = 1.0f / std::sqrt(ss / static_cast<float>(d) + eps);
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 vone   = _mm256_set1_ps(1.0f);
+
+    size_t j = 0;
+    if (weight) {
+        for (; j + 8 <= d; j += 8) {
+            const __m256 xv = _mm256_loadu_ps(x + j);
+            const __m256 wv = _mm256_add_ps(vone, _mm256_loadu_ps(weight + j));
+            _mm256_storeu_ps(dst + j, _mm256_mul_ps(_mm256_mul_ps(xv, vscale), wv));
+        }
+        for (; j < d; ++j) dst[j] = x[j] * scale * (1.0f + weight[j]);
+    } else {
+        for (; j + 8 <= d; j += 8) {
+            _mm256_storeu_ps(dst + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), vscale));
+        }
+        for (; j < d; ++j) dst[j] = x[j] * scale;
+    }
+}
+
 MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim,
                                                  uint32_t rope_dim, uint32_t pos, float freq_base,
                                                  float freq_scale, bool neox_style) noexcept {

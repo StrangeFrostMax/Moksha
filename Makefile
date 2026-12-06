@@ -159,7 +159,9 @@ TESTS := \
 	$(BIN_DIR)/test_gateAG_binder \
 	$(BIN_DIR)/test_gateAH_embed_stream \
 	$(BIN_DIR)/test_gateAI_mamba2 \
-	$(BIN_DIR)/test_gateAJ_plan_honesty
+	$(BIN_DIR)/test_gateAJ_plan_honesty \
+	$(BIN_DIR)/test_gateAK_zero_centered_rmsnorm \
+	$(BIN_DIR)/test_gateAL_qwen_family
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -304,6 +306,8 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAI_mamba2
 	$(BIN_DIR)/test_gateAH_embed_stream
 	$(BIN_DIR)/test_gateAJ_plan_honesty
+	$(BIN_DIR)/test_gateAK_zero_centered_rmsnorm
+	$(BIN_DIR)/test_gateAL_qwen_family
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh
