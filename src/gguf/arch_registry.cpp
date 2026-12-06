@@ -73,7 +73,28 @@ struct TensorContract {
     const char*            why;
 };
 
-static const char* const kAttnRequires[]   = {"attn_norm.weight"};
+// NOTE: `attn_norm.weight` was in this list and has been REMOVED. It was wrong.
+//
+// ighoshsubho/Bitnet-SmolLM-135M (the base of mradermacher's Bitnet-SmolLM-135M GGUFs)
+// declares exactly 66,065,664 parameters: embeddings + 6 layers of attention and FFN
+// projections + SEVEN 768-wide norm vectors, which are the six ffn_norm and one
+// output_norm. There is no pre-attention gain in the checkpoint at all -- it was never
+// trained -- so demanding one rejected a file whose publisher shipped it complete.
+//
+// Reconstructing that gain as 1.0 is not a guess: the measured ffn_norm values sit at
+// mean 1.0006 / std 0.0075, i.e. essentially their initialisation, while output_norm is
+// at 1.24. The absent gains never moved, so 1.0 is their value. The binder substitutes
+// it and warns; see compile_single_layer in vm/bytecode.cpp.
+//
+// What this list still has to mean is "no block may be half-populated in a way that
+// cannot be evaluated". A constant unit gain can be evaluated exactly, so it is no
+// longer a contract violation. Output projections and FFN stacks cannot, and remain
+// checked by the contracts below and by the binder.
+// Only `attn_output.weight` is universal. `attn_v.weight` is NOT: MLA architectures
+// (DeepSeek V2/V3/V4, Kimi-K2) compress V into the latent, so demanding it rejected a
+// valid Kimi-K2 file. That was caught by Gate C within one run -- which is the argument
+// for keeping this list scoped to what is genuinely unevaluable when absent.
+static const char* const kAttnRequires[]   = {"attn_output.weight"};
 // Deliberately excludes `ssm_alpha.weight` and `ssm_norm.weight`: both are TENSOR_NOT_REQUIRED
 // in upstream llama.cpp's falcon-h1 loader, and this exact checkpoint (which upstream runs
 // and answers with) has neither. Demanding them rejected a valid file. What remains is the
@@ -84,7 +105,7 @@ static const TensorContract kLayerContracts[] = {
     // Attention without its pre-norm cannot be computed: the residual stream entering
     // Q/K/V would be un-normalised. No implemented architecture does this.
     {"attn_q.weight", kAttnRequires, 1,
-     "attention present without attn_norm.weight"},
+     "attention present without its value or output projection"},
     // A recurrent (SSM/GDN) block needs its convolution, decay, state, norm and output
     // projection together. Any subset means the layer is structurally incomplete.
     //
@@ -324,6 +345,14 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
 
     make_key(key, sizeof(key), arch, "context_length");
     out_hp->n_ctx_train = get_u32_or(gguf, key, 4096);
+
+    // Tokenizer-side key: it lives under `tokenizer.ggml.`, not under <arch>.
+    {
+        bool add_bos = true;
+        if (gguf.get_bool("tokenizer.ggml.add_bos_token", &add_bos)) {
+            out_hp->add_bos_token = add_bos;
+        }
+    }
 
     // Keep the declared model name. It is the cheapest cross-check available: a file that
     // calls itself "SmolLM 135M Instruct" while declaring 6 layers x 768 is not SmolLM-135M

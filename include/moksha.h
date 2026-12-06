@@ -479,6 +479,12 @@ uint32_t         moksha_kv_head_top_m(const moksha_context_t* ctx, uint32_t laye
 // True once any per-head budget is live, i.e. attention no longer uses one global number.
 bool             moksha_kv_head_budgets_active(const moksha_context_t* ctx);
 
+// Whether this checkpoint asks for a BOS token to be prepended when encoding text
+// (<tokenizer.ggml.add_bos_token>, default true). Callers that prepend unconditionally
+// will corrupt prompts for files that declare false -- Bitnet-SmolLM-135M does, and its
+// bos id is <|im_start|>, so the "BOS" was a chat marker.
+bool             moksha_add_bos_token(const moksha_context_t* ctx);
+
 // Tokenize UTF-8 text into out_tokens (returns token count, or negative status on error)
 int32_t          moksha_tokenize(const moksha_context_t* ctx, const char* text, size_t text_len,
                                  bool add_bos, int32_t* out_tokens, uint32_t max_tokens);

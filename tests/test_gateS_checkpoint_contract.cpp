@@ -66,6 +66,26 @@ moksha_status_t try_open(const char* path, std::string* err) {
     return st;
 }
 
+// Same, but also captures the open-time warnings, so a test can assert that a tolerated
+// substitution was reported rather than performed silently.
+moksha_status_t try_open_warn(const char* path, std::string* err, std::string* warn) {
+    moksha_config_t cfg;
+    moksha_default_config(&cfg);
+    cfg.ram_budget_bytes = 64ull << 20;
+    moksha_context_t* ctx = nullptr;
+    const moksha_status_t st = moksha_open(path, &cfg, &ctx);
+    if (err) {
+        const char* e = moksha_last_error(nullptr);
+        *err = e ? e : "";
+    }
+    if (warn) {
+        const char* w = ctx ? moksha_open_warnings(ctx) : nullptr;
+        *warn = (w && w[0]) ? w : "";
+    }
+    if (ctx) moksha_close(ctx);
+    return st;
+}
+
 SynthModelSpec dense_spec() {
     SynthModelSpec s{};
     s.arch           = "llama";
@@ -286,13 +306,31 @@ int main() {
             return true;
         });
         CHECK(ok, "S2 rewrite failed");
-        std::string err;
-        const moksha_status_t st = try_open(p3.c_str(), &err);
-        CHECK(st == MOKSHA_ERR_UNSUPPORTED_ARCH, "S2 attention without attn_norm must be refused");
-        CHECK(err.find("attn_norm") != std::string::npos,
-              "S4 the refusal must name the missing tensor");
-        std::printf("[PASS] S2 attention without attn_norm refused\n");
-        std::printf("[PASS] S4 refusal names the tensor: \"%s\"\n", err.c_str());
+        // S2 WAS "attention without attn_norm must be refused". That assertion encoded a
+        // belief that turned out to be false, and it is the reason a real, complete,
+        // published checkpoint was rejected for three rounds.
+        //
+        // ighoshsubho/Bitnet-SmolLM-135M -- the base of mradermacher's Bitnet-SmolLM-135M
+        // GGUFs -- declares 66,065,664 parameters, which accounts exactly for its
+        // embeddings, its six layers of attention/FFN projections, and SEVEN 768-wide norm
+        // vectors (six ffn_norm + one output_norm). There is no pre-attention gain in that
+        // checkpoint: it was never trained. Its measured ffn_norm values sit at mean 1.0006
+        // while output_norm, which does real work, is at 1.24.
+        //
+        // So the file is refused no longer. The gain is reconstructed as the constant 1.0
+        // -- which is exact for RMSNorm, not an approximation -- and the substitution is
+        // reported. What S2 asserts now is that the substitution happens AND that it is
+        // never silent, because a quiet acceptance would have been just as hard to
+        // diagnose as the wrong refusal was.
+        std::string err, warn;
+        const moksha_status_t st = try_open_warn(p3.c_str(), &err, &warn);
+        CHECK(st == MOKSHA_OK, "S2 attention without attn_norm now loads (gain reconstructed)");
+        CHECK(warn.find("attn_norm") != std::string::npos,
+              "S4 the substitution must name attn_norm in the warnings");
+        CHECK(warn.find("1.0") != std::string::npos,
+              "S4 the warning must state the reconstructed value");
+        std::printf("[PASS] S2 attention without attn_norm loads with a reconstructed unit gain\n");
+        std::printf("[PASS] S4 warning names the tensor: \"%s\"\n", warn.c_str());
         std::remove(p3.c_str());
     }
 

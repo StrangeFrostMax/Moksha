@@ -334,7 +334,8 @@ private:
 // compared the two -- a production token id of 256..258 indexed past the end of
 // the table. The number is returned rather than silently clamped because clamping
 // would hide the same class of mistake the next time.
-inline uint32_t add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
+inline uint32_t add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320,
+                               bool add_bos_token = true) {
     // Build GPT-2 byte->unicode table identically so every byte 0..255 is representable!
     uint16_t byte_to_cp[256];
     bool direct[256] = {};
@@ -419,6 +420,7 @@ inline uint32_t add_standard_bpe_vocab(GgufBuilder& b, uint32_t n_vocab = 320) {
     b.add_kv_str_array("tokenizer.ggml.merges", merges);
     b.add_kv_u32("tokenizer.ggml.bos_token_id", 1);
     b.add_kv_u32("tokenizer.ggml.eos_token_id", 2);
+    b.add_kv_bool("tokenizer.ggml.add_bos_token", add_bos_token);
     return static_cast<uint32_t>(tokens.size());
 }
 
@@ -472,6 +474,15 @@ struct SynthModelSpec {
     bool        include_router_bias= false;
     bool        include_qk_norm    = false;
     bool        include_full_gdn   = false; // conv1d + alpha/beta + ssm_norm + attn_gate + shexp_gate
+    // Real published checkpoints exist with NO pre-attention norm at all: the base of
+    // mradermacher's Bitnet-SmolLM-135M GGUF declares 66,065,664 parameters, which is
+    // embeddings + 6 layers of projections + SEVEN norm vectors (6 ffn_norm + 1
+    // output_norm) and leaves no room for a trained attn_norm. Default true so every
+    // existing fixture is byte-identical.
+    bool        include_attn_norm  = true;
+    // Mirrors <tokenizer.ggml.add_bos_token>. Default true, as every historical
+    // checkpoint meant by omitting it.
+    bool        add_bos_token      = true;
     uint32_t    n_null_experts     = 0;
     float       router_prob_thresh = 0.0f;
     float       router_top_p       = 0.0f;
@@ -509,7 +520,7 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     b.add_kv_str("general.architecture", s.arch);
     // The vocabulary is authoritative for the embedding extent: see the comment on
     // add_standard_bpe_vocab. Everything downstream uses this number, not s.n_vocab.
-    const uint32_t n_vocab = add_standard_bpe_vocab(b, s.n_vocab);
+    const uint32_t n_vocab = add_standard_bpe_vocab(b, s.n_vocab, s.add_bos_token);
 
     char key[128];
     auto k = [&](const char* suffix) -> const char* {
@@ -582,8 +593,10 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
 
     for (uint32_t l = 0; l < s.n_layers; ++l) {
         char tname[128];
-        std::snprintf(tname, sizeof(tname), "blk.%u.attn_norm.weight", l);
-        b.add_tensor_1d_f32(tname, s.d_model, ones.data());
+        if (s.include_attn_norm) {
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_norm.weight", l);
+            b.add_tensor_1d_f32(tname, s.d_model, ones.data());
+        }
 
         const bool layer_is_gdn = (s.gdn_stride > 0) && (((l + 1) % s.gdn_stride) != 0);
 

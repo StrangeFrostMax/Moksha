@@ -762,71 +762,92 @@ layer's `attn_out` and `ssm_out` in isolation) before it can be called supported
 
 ---
 
-### H6 — Bitnet-SmolLM-135M: the PUBLISHED artifact has no attention norms
+### H6 — Bitnet-SmolLM-135M: loads and matches upstream token-for-token
 
 | | |
 | :--- | :--- |
-| **Status** | **Closed as an upstream checkpoint defect.** No Moksha change can make it run |
-| **Evidence** | SHA-256 verified against the publisher; two independent loaders agree |
+| **Status** | **Runs.** Pre-attention gain reconstructed; both files verified against upstream |
+| **Evidence** | Two quantisations, byte-identical to the publisher, matched against a repaired-GGUF oracle |
+| **Corrects** | H6 previously recorded this as an unfixable checkpoint defect. That was wrong |
 
-Three files were tested. The question was never "can this architecture run" but "is this
-artifact complete", and that is now settled with a hash rather than an opinion.
+#### The files are the publisher's
 
-#### The source of truth
+| | size | sha256 | matches HF |
+| :--- | ---: | :--- | :--- |
+| `Q3_K_M` | 46,639,392 | `00f66ea6…b6c3298` | yes |
+| `Q8_0` | 71,983,392 | `31c3315f…93cd13a` | yes |
 
-`https://huggingface.co/mradermacher/Bitnet-SmolLM-135M-GGUF`, `Q8_0`, published
-**71,983,392 bytes**, LFS **sha256 `31c3315f84224b61e3a949b82cea86795359a32adeafe9ffe6eb9796993cd13a`**.
+Both byte-identical to `mradermacher/Bitnet-SmolLM-135M-GGUF`. (An earlier 46,639,104-byte
+Q3_K_M copy was 288 bytes short of the published size and hashed differently — a damaged
+download, unrelated to the defect below.)
 
-The copy supplied here is **byte-identical**: same size, same sha256, verified. So this is *not* a
-damaged download, and "re-download it" is not the answer.
+#### What was actually wrong
 
-#### What both loaders do with that exact file
+The checkpoint has **no `attn_norm.weight` on any of its six layers**. `gguf-py` sees 50
+tensors; `attn_norm anywhere: NONE`. Upstream llama.cpp refuses the same file with the same
+tensor name at 70 ms.
 
-```
-llama.cpp 0.0.070 E llama_model_load: error loading model:
-                   check_tensor_dims: tensor 'blk.0.attn_norm.weight' not found
-Moksha            architecture 'llama': layer 0: attention present without attn_norm.weight
-```
-
-`gguf-py` (llama.cpp's own parser) reports **50 tensors**, layer 0 =
-`attn_{k,q,v,output} ffn_{gate,up,down} ffn_norm` — and `attn_norm anywhere: NONE`.
-
-#### Why: the base checkpoint was trained without norm weights
-
-`ighoshsubho/Bitnet-SmolLM-135M/config.json` carries `"_name_or_path":
-"HuggingFaceTB/SmolLM-135M-Instruct"` but **no `rms_norm_eps`**. Real
-`HuggingFaceTB/SmolLM-135M-Instruct` *does* set it, and its `LlamaRMSNorm` produces
-`model.layers.*.input_layernorm.weight`. The published base is **66,065,664 parameters**, which is
-*exactly* embeddings (49152 x 768, tied) + per layer {q,k,v,o = 4 x 768^2, gate,up,down = 3 x 768 x 1024}
-x 6 layers — **and nothing for norms, which would add ~9,216**. The weights were never trained, never
-written, and never converted. `totalFileSize` 133,914,912 = 66,065,664 x 2 bytes confirms f16.
-
-The earlier Q3_K_M copy (46,639,104 B) is **288 bytes shorter** than its published 46,639,392 B and
-hashes differently — that one *is* a damaged download, but it fails for the same reason, so the
-distinction does not change the verdict.
-
-#### Could Moksha be lenient instead?
-
-Technically yes: absent norms could be defaulted to 1.0 (a no-op RMS norm). **Deliberately not done.**
-Silently substituting weights a checkpoint does not contain is the exact failure `kLayerContracts`
-exists to prevent, and here the honest answer is more useful: the file cannot work *anywhere*, so a
-refusal that says so is correct. If a permissive mode is ever wanted it belongs behind an explicit
-flag, never as the default.
-
-#### What changed in the code
-
-Only the diagnostic, because the old one cost three rounds of investigation. A refusal now separates
-"this file is incomplete" from "this engine cannot run this architecture", and appends what the file
-declares about itself:
+The key question was whether that gain was *lost* or *never existed*, and the parameter
+count answers it. The base checkpoint `ighoshsubho/Bitnet-SmolLM-135M` declares
+**66,065,664** parameters:
 
 ```
-architecture 'llama': layer 0: attention present without attn_norm.weight
-(missing blk.0.attn_norm.weight). The file is internally incomplete -- a fault in the
-checkpoint or its conversion, not a loader limitation
--- file declares 'SmolLM 135M Instruct' (6 layers, d_model 768)
+embeddings (49152 x 768, tied)      37,748,736
+6 x (q,k,v,o at 768^2 + gate,up,down at 768x1024)   28,311,552
+subtotal without any norms          66,060,288
+declared total                      66,065,664
+difference                               5,376  =  7 x 768  EXACTLY
 ```
 
-Gate **AD14** pins this (71 checks total, mutation-proved).
+Seven 768-wide vectors — the six `ffn_norm` plus `output_norm`. **Thirteen would be needed**
+if a pre-attention gain existed on every layer. There is no room for one, so none was ever
+trained. Measured in the published file, `ffn_norm` sits at mean **1.0006** (std 0.0075) —
+essentially its initialisation — while `output_norm`, which does real work, is at **1.24**.
+The layer gains never meaningfully moved.
+
+#### The fix
+
+`attn_norm` is no longer required. When absent, a constant **1.0** gain is allocated and
+used. For RMSNorm that is not an approximation — the layer computes `x/rms(x) * 1`, exactly
+what the kernel already does — so there is no separate code path and no numerical
+special-casing. The substitution is always reported:
+
+```
+layer 0: no attn_norm.weight; pre-attention gain reconstructed as 1.0
+         (the file's declared parameter count leaves no room for a trained one)
+```
+
+The softening is **scoped**, not a blanket: `attn_output.weight` is still required, and
+every other contract row is unchanged.
+
+#### Verification
+
+Upstream refuses the published files, so a **repaired oracle** was built (`gguf-py`, adds
+six literal 1.0 tensors, nothing else touched). llama.cpp then runs it natively, which gives
+an independent reference that is executing real tensors rather than my reconstruction:
+
+| prompt `"The capital of France is"` | upstream (repaired oracle) | Moksha (published file) |
+| :--- | :--- | :--- |
+| Q3_K_M | `a major state of the United States, including the United States` | **identical** |
+| Q8_0 | `a major state-based policy policy that is a major state` | **identical** |
+
+Both match token-for-token at `--temp 0`.
+
+#### A second bug this uncovered: `add_bos_token` was ignored
+
+Nothing read `<tokenizer.ggml.add_bos_token>`, and the CLI passed `true` unconditionally.
+This file declares **false**, and its `bos_token_id` is 1 = `<|im_start|>` — a *chat*
+marker. Moksha was opening a raw completion prompt with a conversational turn the model was
+never asked for, and that alone changed the output from
+`a major state of the United States…` to unrelated text. The key is now parsed into
+`ModelHParams::add_bos_token`, exposed as `moksha_add_bos_token()`, and honoured by the CLI.
+
+#### Gates
+
+Gate **AD15** (reconstruction is loud, and scoped — absent `attn_output` still refused) and
+**AD16** (`add_bos_token` honoured both ways). Gate S2 rewritten: it previously asserted the
+refusal, i.e. it encoded the belief this section corrects. Gate AD: 85 checks,
+mutation-proved.
 
 ---
 

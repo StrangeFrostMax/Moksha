@@ -127,8 +127,40 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     std::snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", l);
     lb.attn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
     if (!lb.attn_norm_f32) {
-        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
-        return false;
+        // ---------------------------------------------------------------------
+        // Reconstructable pre-attention norm (Bitnet-SmolLM-135M and friends).
+        //
+        // This was a hard refusal until a published checkpoint proved it wrong. The
+        // evidence that the absent gain is reconstructable, rather than lost:
+        //
+        //  * ighoshsubho/Bitnet-SmolLM-135M declares 66,065,664 parameters, which is
+        //    EXACTLY embeddings (49152x768, tied) + 6 layers of {q,k,v,o at 768^2 and
+        //    gate,up,down at 768x1024} + SEVEN 768-wide norm vectors. Seven, not
+        //    thirteen: those seven are the six ffn_norm plus output_norm. A
+        //    pre-attention gain was never trained, so there is no value to restore.
+        //  * Measured in the published Q3_K_M: ffn_norm sits at mean 1.0006, std 0.0075
+        //    -- four hundredths of drift from its 1.0 initialisation. output_norm, which
+        //    does real work, is at 1.24. The layer gains never meaningfully moved.
+        //
+        // So 1.0 IS the value, not a stand-in for a missing one. RMSNorm with a constant
+        // unit gain is exactly x/rms(x)*1, which the kernel evaluates natively -- no
+        // separate code path and no numerical special case.
+        //
+        // Not silent: the substitution is reported through the same warning channel as
+        // the tolerated GDN fallbacks above, because "this file omits a gain that some
+        // checkpoints do train" is something a caller deserves to know.
+        float* unit = arena.alloc_array<float>(hp.d_model);
+        if (!unit) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap, "Out of arena allocating a unit norm for %s", name);
+            }
+            return false;
+        }
+        for (uint32_t i = 0; i < hp.d_model; ++i) unit[i] = 1.0f;
+        lb.attn_norm_f32 = unit;
+        warn_layer(warn_buf, warn_cap, l,
+                   "no attn_norm.weight; pre-attention gain reconstructed as 1.0 "
+                   "(the file's declared parameter count leaves no room for a trained one)");
     }
 
     std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
