@@ -190,8 +190,14 @@ int main(int argc, char** argv) {
         };
         check(zc("qwen3_8_flash") == 1, "AL3 qwen3_8_flash is zero-centered");
         check(zc("qwen3_8")       == 1, "AL3 the qwen3_8 alias is zero-centered too");
-        check(zc("qwen35")        == 0, "AL3 qwen35 is NOT zero-centered (flag is not ambient)");
-        check(zc("qwen3")         == 0, "AL3 qwen3 is NOT zero-centered");
+        // AMENDED. This check used to require qwen35 to be NON-zero-centered, on the
+        // reading that the flag was a Qwen3.8-Flash property. The premise was wrong:
+        // qwen35 is the architecture string that every published Qwen3.5 AND
+        // Qwen3.8-27B GGUF declares, and the paper's sentence covers the whole model.
+        // Keeping the old assertion would pin the bug in place. Gate AM7 covers the
+        // reasoning; this stays to pin that the flag is not ambient.
+        check(zc("qwen35")        == 1, "AL3 qwen35 is zero-centered (the string real 3.8 files declare)");
+        check(zc("qwen3")         == 0, "AL3 qwen3 is NOT zero-centered (flag is not ambient)");
         check(zc("qwen2")         == 0, "AL3 qwen2 is NOT zero-centered");
     }
 

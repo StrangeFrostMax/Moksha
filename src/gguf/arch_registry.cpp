@@ -101,6 +101,20 @@ static const char* const kAttnRequires[]   = {"attn_output.weight"};
 // set without which a recurrent block genuinely cannot be evaluated at all.
 static const char* const kSsmRequires[]    = {"ssm_conv1d.weight", "ssm_a", "ssm_out.weight"};
 
+// The same recurrent contract written in the FUSED spellings, where attn_qkv is not a
+// separate tensor at all but the first band of attn_qkv_gate / attn_qkvz.
+//
+// This is load-bearing, not tidiness: the contract above TRIGGERS on "ssm_in.weight",
+// which a fused file does not have, so a fused layer skipped the check entirely -- and
+// the fused layout is the one current converters write. Leaving it out would mean the
+// structural check silently covers the older layout only.
+//
+// `ssm_out.weight` is genuinely absent from qwen35 files (the GDN output projection is
+// spelled attn_output there, and the binder already accepts either), so it is NOT
+// required in the fused contract. Requiring it would reject every real Qwen3.5/3.8
+// checkpoint -- the same mistake the comment above kSsmRequires records for ssm_alpha.
+static const char* const kSsmFusedRequires[] = {"ssm_conv1d.weight", "ssm_a"};
+
 static const TensorContract kLayerContracts[] = {
     // Attention without its pre-norm cannot be computed: the residual stream entering
     // Q/K/V would be un-normalised. No implemented architecture does this.
@@ -114,6 +128,10 @@ static const TensorContract kLayerContracts[] = {
     // is not silently half-populated.
     {"ssm_in.weight", kSsmRequires, 3,
      "recurrent block present but incomplete"},
+    {"attn_qkv_gate.weight", kSsmFusedRequires, 2,
+     "recurrent block present but incomplete (fused layout)"},
+    {"attn_qkvz.weight", kSsmFusedRequires, 2,
+     "recurrent block present but incomplete (fused layout)"},
 };
 
 } // namespace
@@ -168,6 +186,22 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->gdn_layer_stride   = 4;
         out_hp->gdn_tiled_kv_heads = true;
         out_hp->rope_freq_base     = 1000000.0f;
+        // Zero-centered RMSNorm, same argument as the QWEN3_8_FLASH block above and
+        // the same paper reference (Sec. 2.1.1 says "consistently applied to all other
+        // RMSNorm layers used throughout the model").
+        //
+        // WHY HERE AND NOT ONLY ON qwen3_8_flash: `qwen35` is the architecture string
+        // that every published Qwen3.5 AND Qwen3.8-27B GGUF actually declares -- the
+        // Qwen3.8-27B census reports general.architecture = qwen35, 64 blocks. The
+        // literal string "qwen3_8_flash" is not emitted by any converter. Setting this
+        // flag only on the invented name meant the flag never fired on a real file and
+        // the gates could not notice, because they build their own arch strings.
+        //
+        // `moksha.zero_centered_rmsnorm` overrides either way (0 or 1), so a checkpoint
+        // that disagrees can be run without a rebuild.
+        out_hp->zero_centered_rmsnorm = true;
+        out_hp->zcr_apply_block_norm  = true;
+        out_hp->zcr_apply_qk_norm     = true;
     } else if (str_eq(arch, "qwen35moe") || str_eq(arch, "qwen3_5_moe")) {
         out_hp->family             = ArchFamily::QWEN35_MOE;
         out_hp->rope_neox          = true;
@@ -175,6 +209,10 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->gdn_layer_stride   = 4;
         out_hp->gdn_tiled_kv_heads = true;
         out_hp->rope_freq_base     = 1000000.0f;
+        // Same family, same statement, same paper reference as the qwen35 block above.
+        out_hp->zero_centered_rmsnorm = true;
+        out_hp->zcr_apply_block_norm  = true;
+        out_hp->zcr_apply_qk_norm     = true;
     } else if (str_eq(arch, "qwen3next")) {
         out_hp->family           = ArchFamily::QWEN3_NEXT;
         out_hp->rope_neox        = true;
@@ -419,6 +457,47 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     out_hp->gdn_layer_stride = get_u32_or(gguf, key, out_hp->gdn_layer_stride);
     out_hp->gdn_layer_stride = get_u32_or(gguf, "moksha.gdn_layer_stride", out_hp->gdn_layer_stride);
 
+    // ------------------------------------------------------------------------
+    // Fused GDN projections: discover which layout this file is in.
+    //
+    // A file carries one layout or the other, never both, because the converter
+    // merges unconditionally. Probing layer 0 is therefore enough, and probing only
+    // layer 0 keeps this off the 866-tensor path for every non-GDN model.
+    //
+    // Nothing is decided about WHERE the fused tensor splits -- only that a fused
+    // tensor is there. The split point is derived in gdn_fused_qkv_split(), from
+    // declared head geometry, and validated against the row count. A file whose
+    // geometry does not confirm the split is left alone rather than guessed at.
+    // ------------------------------------------------------------------------
+    {
+        const GgufTensorInfo* f_qkv_gate = gguf.find_tensor("blk.0.attn_qkv_gate.weight");
+        const GgufTensorInfo* f_ba       = gguf.find_tensor("blk.0.ssm_beta_alpha.weight");
+        // Qwen3-Next spellings. attn_qkvz is [q|k|v|z] in one tensor and is bound
+        // straight into ssm_in -- the engine already knows how to slice a fused
+        // q/k/v/z projection, so this one needs no split point at all.
+        const GgufTensorInfo* f_qkvz     = gguf.find_tensor("blk.0.attn_qkvz.weight");
+        const GgufTensorInfo* f_ba_n     = gguf.find_tensor("blk.0.ssm_ba.weight");
+
+        if (f_qkv_gate != nullptr) {
+            out_hp->gdn_fused_qkv_rows = static_cast<uint32_t>((f_qkv_gate->n_dims >= 2) ? f_qkv_gate->ne[1] : 0);
+        }
+        if (f_ba != nullptr) {
+            out_hp->gdn_fused_ba_rows = static_cast<uint32_t>((f_ba->n_dims >= 2) ? f_ba->ne[1] : 0);
+        }
+        if (f_qkvz != nullptr) {
+            out_hp->gdn_has_fused_ssm_in = true;
+        }
+        // ssm_ba is beta/alpha fused but NOT splittable by row count: llama.cpp stores
+        // it interleaved per K group (n_v/n_k rows of beta, then n_v/n_k of alpha,
+        // repeating per group), so the halves are strided spans of one buffer and a
+        // contiguous half/half read would build each head's decay from the wrong
+        // heads' rows. Kept as its own field so the binder can never mistake it for
+        // the contiguous ssm_beta_alpha case.
+        if (f_ba_n != nullptr) {
+            out_hp->gdn_ba_interleaved_rows = static_cast<uint32_t>((f_ba_n->n_dims >= 2) ? f_ba_n->ne[1] : 0);
+        }
+    }
+
     // MoE parameters
     make_key(key, sizeof(key), arch, "expert_count");
     out_hp->n_experts = get_u32_or(gguf, key, 0);
@@ -466,6 +545,43 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     out_hp->topk_group = get_u32_or(gguf, key, out_hp->topk_group);
     if (out_hp->topk_group == 0 || out_hp->topk_group > out_hp->n_expert_groups) {
         out_hp->topk_group = out_hp->n_expert_groups;
+    }
+
+    // ------------------------------------------------------------------------
+    // Zero-centered RMSNorm override.
+    //
+    // The arch default above is a CLAIM about the checkpoint, and it is the kind of
+    // claim that fails silently: evaluating (1 + w) as w gives a smooth, plausible,
+    // wrong model, not an error. It also cannot be read off a tensor -- the stored
+    // vector looks identical either way, which is exactly why the published configs
+    // do not carry a flag for it.
+    //
+    // So it is overridable in the file, and the value is printed by the open-time
+    // warning list when it differs from the arch default. A user diffing logits
+    // against llama.cpp can settle it in one run per file:
+    //
+    //   --set moksha.zero_centered_rmsnorm=0     (or 1)
+    //
+    // Absent means "use the arch default", which is NOT the same as 0 -- an absent key
+    // must not silently disable the flag on the archs that need it.
+    // ------------------------------------------------------------------------
+    // Accepts BOOL or U32: the CLI's --set writes whichever type it is told, and a
+    // reader that only accepts BOOL silently ignores an override a user just set -- the
+    // exact "I changed it and nothing happened" failure this override exists to avoid.
+    {
+        bool     zc_bool = false;
+        uint32_t zc_u32  = 0;
+        int      zc_val  = -1;
+        if (gguf.get_bool("moksha.zero_centered_rmsnorm", &zc_bool)) {
+            zc_val = zc_bool ? 1 : 0;
+        } else if (gguf.get_u32("moksha.zero_centered_rmsnorm", &zc_u32)) {
+            zc_val = (zc_u32 != 0) ? 1 : 0;
+        }
+        if (zc_val >= 0) {
+            out_hp->zero_centered_rmsnorm = (zc_val == 1);
+            out_hp->zcr_apply_block_norm  = (zc_val == 1);
+            out_hp->zcr_apply_qk_norm     = (zc_val == 1);
+        }
     }
 
     // FLINT MoE & adaptive variable-K parameters
@@ -556,7 +672,38 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
 
     out_hp->tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
 
+    // ------------------------------------------------------------------------
+    // NextN / MTP block: derive the MAIN layer count from the declared MTP count.
+    //
+    // A file may declare block_count = N + 1 with nextn_predict_layers = 1, where
+    // block N is the MTP head rather than a decoder layer (ggml-org ships the head as
+    // a separate mtp-*.gguf and declares block_count = N; unsloth, bartowski and
+    // lmstudio-community inline it and declare N + 1). Both must load, and both must
+    // expose the same N decoder layers.
+    //
+    // Getting this wrong is silent rather than fatal: with block_count = 25 and 24 real
+    // layers, layer 24 is planned as a decoder layer, every one of its tensors is
+    // missing, and the failure surfaces as a confusing "missing blk.24.attn_qkv" rather
+    // than "this file has an MTP block". So it is resolved here, once, and the count of
+    // real layers is recorded separately for everything downstream.
+    //
+    // The old detection below looked for blk.<n_layers>.nextn.eh_proj -- i.e. one block
+    // PAST the declared count -- so it could never fire on a file whose count already
+    // included the block. It only worked for files that declared N and used N+1.
+    // ------------------------------------------------------------------------
+    out_hp->n_main_layers = out_hp->n_layers;
+    if (out_hp->nextn_predict_layers > 0 && out_hp->nextn_predict_layers < out_hp->n_layers) {
+        out_hp->n_main_layers = out_hp->n_layers - out_hp->nextn_predict_layers;
+    }
+
     char nextn_name[96];
+    // Probe both readings: the block just past the declared count (file declares N),
+    // and the last declared block (file declares N + 1).
+    std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.enorm.weight", out_hp->n_main_layers);
+    if (gguf.find_tensor(nextn_name) != nullptr && out_hp->nextn_predict_layers == 0) {
+        out_hp->nextn_predict_layers = 1;
+        out_hp->n_main_layers        = out_hp->n_layers;
+    }
     std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.eh_proj.weight", out_hp->n_layers);
     if (gguf.find_tensor(nextn_name) != nullptr && out_hp->nextn_predict_layers == 0) {
         out_hp->nextn_predict_layers = 1;
@@ -643,8 +790,14 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         }
     }
 
-    // Build exact per-layer schedule (GDN, MLA, iRoPE, SWA, Leading Dense + MoE)
-    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+    // Build exact per-layer schedule (GDN, MLA, iRoPE, SWA, Leading Dense + MoE).
+    //
+    // Stops at n_main_layers: when a file declares block_count = N + 1 with an inline
+    // MTP head, block N holds nextn.* tensors and no decoder weights. Scheduling it as
+    // a decoder layer would ask for attn_norm/ffn_* that do not exist, and every
+    // downstream stage -- the contract below, the requirement check, the binder -- would
+    // report a missing tensor for a block that is not a layer.
+    for (uint32_t l = 0; l < out_hp->n_main_layers; ++l) {
         LayerSpec& ls     = out_hp->layers[l];
         ls.attn_kind      = out_hp->use_mla ? LayerAttnKind::MLA_ATTENTION : LayerAttnKind::FULL_ATTENTION;
         ls.sliding_window = 0;
@@ -676,10 +829,19 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
             continue;
         }
 
+        // A GDN layer is recognised by ANY of its tensor spellings, and the fused
+        // layouts must be probed here too. Before this, a file carrying only
+        // ssm_beta_alpha / attn_qkv_gate matched none of the three tests below and the
+        // layer was classified FULL_ATTENTION -- so the whole hybrid stack was planned
+        // as 64 attention layers, with no error at open. That is a silent structural
+        // misread, not a missing tensor.
         const bool has_gdn_tensors =
             layer_tensor_exists(gguf, l, "ssm_conv1d.weight") ||
             layer_tensor_exists(gguf, l, "ssm_alpha.weight") ||
-            layer_tensor_exists(gguf, l, "ssm_in.weight");
+            layer_tensor_exists(gguf, l, "ssm_beta_alpha.weight") ||
+            layer_tensor_exists(gguf, l, "ssm_ba.weight") ||
+            layer_tensor_exists(gguf, l, "ssm_in.weight") ||
+            layer_tensor_exists(gguf, l, "attn_qkvz.weight");
 
         if (has_gdn_tensors || (!out_hp->use_mla && out_hp->gdn_layer_stride > 1 &&
                                 (((l + 1) % out_hp->gdn_layer_stride) != 0))) {
@@ -691,13 +853,58 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         }
     }
 
+    // Declared q/k/v width per layer, used only to cross-check the split point of a
+    // fused attn_qkv_gate tensor (see gdn_fused_qkv_split()).
+    //
+    // GDN layers get the DELTA-RULE width, not the attention width: a GDN layer's q/k
+    // are sized by the SSM key-head geometry and its v by the value-head geometry,
+    // which is a different number from the full-attention layers sharing the same
+    // hybrid stack. The formula below is the one engine.cpp uses to slice the fused
+    // projection (g_qdim/g_kdim/g_vdim at src/vm/engine.cpp:1767), repeated here rather
+    // than shared because the registry must not depend on the engine to be parseable.
+    //
+    // The point of filling this in at all is that the split point is then CORROBORATED:
+    // the row count of the fused tensor has to equal this width plus the gate width, in
+    // every GDN layer, or the split is refused. Reading the fused row count as
+    // (q+k+v)+z instead of q+k+v+z is otherwise an equally self-consistent guess.
+    for (uint32_t l = 0; l < out_hp->n_main_layers; ++l) {
+        LayerSpec& ls = out_hp->layers[l];
+        uint64_t rows = 0;
+        if (ls.attn_kind == LayerAttnKind::GATED_DELTANET) {
+            // Mirrors g_qdim/g_kdim/g_vdim in engine.cpp exactly, INCLUDING the
+            // fallback for a GDN file that declares no ssm.* geometry -- those files are
+            // supported and size q/k/v like attention. Keeping the two expressions in
+            // lockstep is the point: if this returns a width the engine does not slice
+            // at, the row-count validation below fails and the split is refused.
+            if (out_hp->ssm_dt_rank > 0) {
+                const uint64_t nk = out_hp->gdn_n_k_heads();
+                const uint64_t nv = out_hp->gdn_n_v_heads();
+                const uint64_t dk = out_hp->gdn_k_head_dim();
+                const uint64_t dv = out_hp->gdn_v_head_dim();
+                rows = 2 * nk * dk + nv * dv; // q + k + v  (z is the gate, not here)
+            } else {
+                const uint64_t qd = static_cast<uint64_t>(out_hp->n_heads) * out_hp->head_dim;
+                const uint64_t kd = static_cast<uint64_t>(out_hp->n_kv_heads) * out_hp->head_dim;
+                const uint64_t vd = static_cast<uint64_t>(out_hp->n_kv_heads) * out_hp->eff_v_head_dim();
+                rows = qd + kd + vd;
+            }
+        } else {
+            const uint64_t k_len = out_hp->qk_nope_head_dim ? out_hp->qk_nope_head_dim : out_hp->head_dim;
+            const uint64_t v_len = out_hp->eff_v_head_dim();
+            rows = static_cast<uint64_t>(out_hp->n_heads) * k_len +
+                   static_cast<uint64_t>(out_hp->n_kv_heads) * k_len +
+                   static_cast<uint64_t>(out_hp->n_kv_heads) * v_len;
+        }
+        ls.qkv_rows = (rows > 0 && rows < (1u << 31)) ? static_cast<uint32_t>(rows) : 0;
+    }
+
     // ------------------------------------------------------------------------
     // Structural contract: no block may be half-populated.
     // See the comment on kLayerContracts for the failure this catches. Checked on
     // every layer rather than a sample, because a converter that drops a tensor
     // usually drops it everywhere and a single index proves nothing.
     // ------------------------------------------------------------------------
-    for (uint32_t l = 0; l < out_hp->n_layers; ++l) {
+    for (uint32_t l = 0; l < out_hp->n_main_layers; ++l) {
         for (const TensorContract& tc : kLayerContracts) {
             char trigger[96];
             std::snprintf(trigger, sizeof(trigger), "blk.%u.%s", l, tc.trigger);

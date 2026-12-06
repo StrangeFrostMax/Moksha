@@ -128,7 +128,7 @@ Full reference: **[`docs/SERVER.md`](docs/SERVER.md)**.
 
 ## Verification & Empirical Benchmark Scorecard (`v1.4.0`)
 
-### 1. Multi-Platform CI & Verification Gate Matrix (`40/40` Suites Passing)
+### 1. Multi-Platform CI & Verification Gate Matrix (`41/41` Suites Passing)
 
 | Gate Suite | Binary | Core Invariants Verified | Status |
 | :--- | :--- | :--- | :---: |

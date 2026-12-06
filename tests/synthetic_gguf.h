@@ -474,6 +474,28 @@ struct SynthModelSpec {
     bool        include_router_bias= false;
     bool        include_qk_norm    = false;
     bool        include_full_gdn   = false; // conv1d + alpha/beta + ssm_norm + attn_gate + shexp_gate
+    // Emit the ROW-FUSED layout that llama.cpp's converter writes today instead of the
+    // split names: attn_qkv_gate = [q|k|v|z] and ssm_beta_alpha = [beta|alpha], in place
+    // of attn_q/k/v + attn_gate and ssm_alpha/ssm_beta. The rows are built from the SAME
+    // deterministic weights the split layout uses, so a file written both ways must
+    // produce identical logits -- which is the only way to prove the split is correct
+    // rather than merely accepted.
+    // Declare real ssm.* geometry and size the delta-rule projections with it
+    // (group_count x state_size, time_step_rank x value dim) instead of reusing the
+    // attention widths. OPT-IN because turning it on for every existing fixture changes
+    // their bytes -- and it did: four unrelated gates (AF, G, H, J) started failing
+    // because their GDN sub-cases silently began describing a different model. A
+    // fixture flag that rewrites 40 gates' fixtures is not a fixture flag.
+    bool        gdn_real_geometry  = false;
+    bool        fused_gdn_layout   = false;
+    // Emit a NextN/MTP block counted INSIDE block_count: block_count = n_layers + 1 with
+    // nextn_predict_layers = 1, as unsloth / bartowski / lmstudio-community publish.
+    bool        mtp_block_in_count = false;
+    // Tri-state: -1 = do not write moksha.zero_centered_rmsnorm at all (the arch default
+    // applies), 0 / 1 = write the override. The -1 default is load-bearing: if "absent"
+    // behaved like 0, adding the override would turn the flag off on every arch that
+    // needs it, and no existing fixture would notice.
+    int         zc_override        = -1;
     // Real published checkpoints exist with NO pre-attention norm at all: the base of
     // mradermacher's Bitnet-SmolLM-135M GGUF declares 66,065,664 parameters, which is
     // embeddings + 6 layers of projections + SEVEN norm vectors (6 ffn_norm + 1
@@ -535,7 +557,10 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
 
     b.add_kv_u32(k("context_length"), 2048);
     b.add_kv_u32(k("embedding_length"), s.d_model);
-    b.add_kv_u32(k("block_count"), s.n_layers);
+    // An MTP block declared INSIDE block_count: the head occupies block N, so the file
+    // says N + 1. Both spellings are in the wild (see arch_registry.cpp).
+    b.add_kv_u32(k("block_count"), s.n_layers + (s.mtp_block_in_count ? 1u : 0u));
+    if (s.mtp_block_in_count) b.add_kv_u32(k("nextn_predict_layers"), 1);
     b.add_kv_u32(k("attention.head_count"), s.n_heads);
     b.add_kv_u32(k("attention.head_count_kv"), s.n_kv_heads);
     b.add_kv_u32(k("attention.key_length"), hd);
@@ -547,8 +572,23 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     if (s.swa_window > 0) b.add_kv_u32(k("attention.sliding_window"), s.swa_window);
     if (s.irope_stride > 0) b.add_kv_u32(k("no_rope_layer_step"), s.irope_stride);
     if (s.gdn_stride > 0) b.add_kv_u32("moksha.gdn_layer_stride", s.gdn_stride);
+    // GDN geometry, declared the way a real converter declares it. Without it the engine
+    // falls back to sizing q/k/v like attention, so a fused attn_qkv_gate file is then
+    // indistinguishable from a mis-split one -- there is nothing to check the split
+    // against. Emitted LAST and deliberately: this block sits after the attention key
+    // block, and it is the last thing added before the tensor section.
+    if (s.gdn_stride > 0 && s.include_full_gdn && s.gdn_real_geometry) {
+        b.add_kv_u32(k("ssm.conv_kernel"), 4);
+        b.add_kv_u32(k("ssm.state_size"), hd);
+        b.add_kv_u32(k("ssm.inner_size"), static_cast<uint32_t>(s.n_heads) * vd);
+        b.add_kv_u32(k("ssm.time_step_rank"), s.n_heads);
+        b.add_kv_u32(k("ssm.group_count"), s.n_kv_heads);
+    }
     if (s.n_dense_layers > 0) b.add_kv_u32(k("leading_dense_block_count"), s.n_dense_layers);
     if (s.relu2_ffn) b.add_kv_str("moksha.activation", "relu2");
+    if (s.zc_override >= 0) {
+        b.add_kv_u32("moksha.zero_centered_rmsnorm", s.zc_override ? 1u : 0u);
+    }
 
     if (is_mla) {
         if (s.q_lora_rank > 0) b.add_kv_u32(k("attention.q_lora_rank"), s.q_lora_rank);
@@ -579,6 +619,21 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     b.add_tensor_1d_f32("output_norm.weight", s.d_model, ones.data());
     fill_deterministic_weights(w, static_cast<size_t>(n_vocab) * s.d_model, 0x1002ULL, 0.10f);
     b.add_tensor_2d("output.weight", s.d_model, n_vocab, s.weight_type, w.data());
+
+    if (s.mtp_block_in_count) {
+        // The MTP head as an inline block: eh_proj / enorm / hnorm on block n_layers.
+        // Only the names matter here -- the point of the fixture is that a decoder layer
+        // must NOT be planned for this block.
+        std::vector<float> eh(static_cast<size_t>(s.d_model) * 2 * s.d_model);
+        fill_deterministic_weights(eh, eh.size(), 0x7700ULL, 0.05f);
+        char nname[96];
+        std::snprintf(nname, sizeof(nname), "blk.%u.nextn.eh_proj.weight", s.n_layers);
+        b.add_tensor_2d(nname, 2 * s.d_model, s.d_model, GgmlType::F32, eh.data());
+        std::snprintf(nname, sizeof(nname), "blk.%u.nextn.enorm.weight", s.n_layers);
+        b.add_tensor_1d_f32(nname, s.d_model, ones.data());
+        std::snprintf(nname, sizeof(nname), "blk.%u.nextn.hnorm.weight", s.n_layers);
+        b.add_tensor_1d_f32(nname, s.d_model, ones.data());
+    }
 
     if (s.include_mtp) {
         fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.d_model, 0x1003ULL, 0.09f);
@@ -640,17 +695,69 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 b.add_tensor_1d_f32(tname, hd, hd_ones.data());
             }
 
-            std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
-            fill_deterministic_weights(w, static_cast<size_t>(q_dim) * s.d_model, 0x2000ULL + l * 31, 0.08f);
-            b.add_tensor_2d(tname, s.d_model, q_dim, s.weight_type, w.data());
+            // Fused linear-attention projections. Written INSTEAD of q/k/v, exactly as
+            // the converter does, and stacked on rows in the documented order.
+            const bool fuse_this = layer_is_gdn && s.include_full_gdn && s.fused_gdn_layout;
+            // GDN widths on the declared ssm.* geometry, which is what the engine slices
+            // a fused projection at (q/k = group_count x state_size, v/z = time_step_rank
+            // x (inner_size / time_step_rank)). On a plain tiled fixture these equal
+            // q_dim/k_dim/v_dim/ao_dim; writing the general form keeps the fixture honest
+            // when the geometry is unequal.
+            // Per LAYER, not per file: the same hybrid stack holds delta-rule layers
+            // (group_count x state_size) and full-attention layers (n_heads x head_dim),
+            // and their projection widths differ. A per-file flag emits one of them at
+            // the wrong width, which the requirement check then reports as a misshapen
+            // tensor on the layer that got the other treatment.
+            const bool     gdn_geo   = layer_is_gdn && s.include_full_gdn && s.gdn_real_geometry;
+            const uint32_t g_heads   = s.n_heads;
+            // On a real-geometry GDN layer q and k are the SAME width (group_count x
+            // state_size) but on an attention layer they are not (n_heads*hd vs
+            // n_kv_heads*hd), so a single "qk" width is wrong for one of the two. It was:
+            // every attention layer in every fixture got attn_k at the q width.
+            const uint32_t g_q_rows  = gdn_geo ? (s.n_kv_heads * hd) : q_dim;
+            const uint32_t g_k_rows  = gdn_geo ? (s.n_kv_heads * hd) : k_dim;
+            const uint32_t g_v_rows  = gdn_geo ? (g_heads * vd) : v_dim;
+            const uint32_t g_z_rows  = gdn_geo ? (g_heads * vd) : ao_dim;
+            if (fuse_this) {
+                const size_t rows_total = static_cast<size_t>(g_q_rows) + g_k_rows + g_v_rows + g_z_rows;
+                std::vector<float> fw(rows_total * s.d_model);
+                const size_t ko = static_cast<size_t>(g_q_rows);
+                const size_t vo = ko + g_k_rows;
+                const size_t zo = vo + g_v_rows;
+                std::vector<float> h(static_cast<size_t>(s.d_model) * (rows_total > g_z_rows ? rows_total : g_z_rows));
+                // Each band is the SAME deterministic weight set the split layout writes
+                // for that projection, so the two files describe identical math.
+                fill_deterministic_weights(h, static_cast<size_t>(g_q_rows) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data(), h.data(), static_cast<size_t>(g_q_rows) * s.d_model * sizeof(float));
+                fill_deterministic_weights(h, static_cast<size_t>(g_k_rows) * s.d_model, 0x3000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data() + ko * s.d_model, h.data(), static_cast<size_t>(g_k_rows) * s.d_model * sizeof(float));
+                fill_deterministic_weights(h, static_cast<size_t>(g_v_rows) * s.d_model, 0x4000ULL + l * 31, 0.08f);
+                std::memcpy(fw.data() + vo * s.d_model, h.data(), static_cast<size_t>(g_v_rows) * s.d_model * sizeof(float));
+                fill_deterministic_weights(h, static_cast<size_t>(g_z_rows) * s.d_model, 0x4400ULL + l, 0.08f);
+                std::memcpy(fw.data() + zo * s.d_model, h.data(), static_cast<size_t>(g_z_rows) * s.d_model * sizeof(float));
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_qkv_gate.weight", l);
+                b.add_tensor_2d(tname, s.d_model, rows_total, s.weight_type, fw.data());
+            }
 
-            std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.weight", l);
-            fill_deterministic_weights(w, static_cast<size_t>(k_dim) * s.d_model, 0x3000ULL + l * 31, 0.08f);
-            b.add_tensor_2d(tname, s.d_model, k_dim, s.weight_type, w.data());
+            if (!fuse_this) {
+                // On a GDN layer the engine slices q/k/v in GDN geometry (group_count x
+                // state_size and time_step_rank x value dim), because the delta rule
+                // wants its own head split -- NOT the attention head count. Emitting the
+                // attention widths here described a different model from the fused
+                // fixture, which is what made a bit-exact comparison fail. The fused
+                // bands use the same widths, so both layouts now say the same thing.
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_q.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(g_q_rows) * s.d_model, 0x2000ULL + l * 31, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, g_q_rows, s.weight_type, w.data());
 
-            std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
-            fill_deterministic_weights(w, static_cast<size_t>(v_dim) * s.d_model, 0x4000ULL + l * 31, 0.08f);
-            b.add_tensor_2d(tname, s.d_model, v_dim, s.weight_type, w.data());
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_k.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(g_k_rows) * s.d_model, 0x3000ULL + l * 31, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, g_k_rows, s.weight_type, w.data());
+
+                std::snprintf(tname, sizeof(tname), "blk.%u.attn_v.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(g_v_rows) * s.d_model, 0x4000ULL + l * 31, 0.08f);
+                b.add_tensor_2d(tname, s.d_model, g_v_rows, s.weight_type, w.data());
+            }
 
             if (layer_is_gdn && s.include_full_gdn) {
                 const uint32_t conv_ch = q_dim + k_dim + v_dim;
@@ -662,13 +769,34 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 fill_deterministic_weights(w, conv_ch, 0x4210ULL + l, 0.05f);
                 b.add_tensor_1d_f32(tname, conv_ch, w.data());
 
-                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_alpha.weight", l);
-                fill_deterministic_weights(w, static_cast<size_t>(s.n_kv_heads) * s.d_model, 0x4300ULL + l, 0.1f);
-                b.add_tensor_2d(tname, s.d_model, s.n_kv_heads, GgmlType::F32, w.data());
+                if (fuse_this) {
+                    // [beta | alpha] stacked on rows; same two weight sets as below.
+                    // 2 x VALUE heads, not 2 x key heads: alpha and beta are per
+                    // value head (time_step_rank), which is the count the forward pass
+                    // reads. Writing 2 x n_kv made each half too short and the GEMV
+                    // read past the half into its neighbour's rows.
+                    const size_t hh = s.gdn_real_geometry ? s.n_heads : s.n_kv_heads;
+                    std::vector<float> ba(2 * hh * s.d_model);
+                    std::vector<float> hb(static_cast<size_t>(hh) * s.d_model);
+                    fill_deterministic_weights(hb, static_cast<size_t>(hh) * s.d_model, 0x4310ULL + l, 0.1f);
+                    std::memcpy(ba.data(), hb.data(), hb.size() * sizeof(float));
+                    fill_deterministic_weights(hb, static_cast<size_t>(hh) * s.d_model, 0x4300ULL + l, 0.1f);
+                    std::memcpy(ba.data() + hh * s.d_model, hb.data(), hb.size() * sizeof(float));
+                    std::snprintf(tname, sizeof(tname), "blk.%u.ssm_beta_alpha.weight", l);
+                    b.add_tensor_2d(tname, s.d_model, 2 * hh, GgmlType::F32, ba.data());
+                } else {
+                    // One row per VALUE head, matching the fused tensor's halves and the
+                    // count the forward pass reads (ssm_heads). At 2 x n_kv the tensor was
+                    // half the width the GDN step consumes.
+                    const size_t ba_rows = s.gdn_real_geometry ? s.n_heads : s.n_kv_heads;
+                    std::snprintf(tname, sizeof(tname), "blk.%u.ssm_alpha.weight", l);
+                    fill_deterministic_weights(w, ba_rows * s.d_model, 0x4300ULL + l, 0.1f);
+                    b.add_tensor_2d(tname, s.d_model, ba_rows, GgmlType::F32, w.data());
 
-                std::snprintf(tname, sizeof(tname), "blk.%u.ssm_beta.weight", l);
-                fill_deterministic_weights(w, static_cast<size_t>(s.n_kv_heads) * s.d_model, 0x4310ULL + l, 0.1f);
-                b.add_tensor_2d(tname, s.d_model, s.n_kv_heads, GgmlType::F32, w.data());
+                    std::snprintf(tname, sizeof(tname), "blk.%u.ssm_beta.weight", l);
+                    fill_deterministic_weights(w, ba_rows * s.d_model, 0x4310ULL + l, 0.1f);
+                    b.add_tensor_2d(tname, s.d_model, ba_rows, GgmlType::F32, w.data());
+                }
 
                 std::vector<float> a_log(s.n_kv_heads, -1.5f);
                 std::vector<float> dt_b(s.n_kv_heads, 0.2f);
@@ -680,9 +808,16 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                 std::snprintf(tname, sizeof(tname), "blk.%u.ssm_norm.weight", l);
                 b.add_tensor_1d_f32(tname, vd, vd_ones.data());
 
-                std::snprintf(tname, sizeof(tname), "blk.%u.attn_gate.weight", l);
-                fill_deterministic_weights(w, static_cast<size_t>(ao_dim) * s.d_model, 0x4400ULL + l, 0.08f);
-                b.add_tensor_2d(tname, s.d_model, ao_dim, s.weight_type, w.data());
+                if (!fuse_this) {
+                    // Emitted at the width the ENGINE slices z at (g_zdim), and the fused
+                    // fixture's z band uses the same width, so the two layouts describe
+                    // the same computation. A real converter writes ao_dim here -- see
+                    // the note on fused_gdn_layout; a fixture that claimed a gate width
+                    // the forward pass never reads would not be comparable at all.
+                    std::snprintf(tname, sizeof(tname), "blk.%u.attn_gate.weight", l);
+                    fill_deterministic_weights(w, static_cast<size_t>(g_z_rows) * s.d_model, 0x4400ULL + l, 0.08f);
+                    b.add_tensor_2d(tname, s.d_model, g_z_rows, s.weight_type, w.data());
+                }
             }
         }
 

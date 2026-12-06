@@ -1786,6 +1786,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             std::memcpy(q_buf_, gdn_conv_buf_, g_qdim * sizeof(float));
             std::memcpy(k_buf_, gdn_conv_buf_ + g_qdim, g_kdim * sizeof(float));
             std::memcpy(v_buf_, gdn_conv_buf_ + g_qdim + g_kdim, g_vdim * sizeof(float));
+            // attn_qkvz carries z inside ssm_in. When it does, slicing z here is the
+            // whole gate: running the attn_gate GEMV afterwards would overwrite it, and
+            // on a qkvz file attn_gate is absent anyway -- so the two cases are
+            // exclusive by construction rather than by preference.
             if (!lb.ssm_in_is_qkv_only && lb.ssm_in.rows >= g_qdim + g_kdim + g_vdim + g_zdim) {
                 std::memcpy(z_gate_buf_, gdn_conv_buf_ + g_qdim + g_kdim + g_vdim, g_zdim * sizeof(float));
                 z_ptr = z_gate_buf_;

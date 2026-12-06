@@ -237,6 +237,7 @@ foreach(t
     test_gateAJ_plan_honesty
     test_gateAK_zero_centered_rmsnorm
     test_gateAL_qwen_family
+    test_gateAM_qwen_fused_layout
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
