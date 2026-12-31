@@ -1,5 +1,7 @@
 #include "src/kernels/dispatch.h"
+#include "src/kernels/ggml_iq_tables.h"
 #include <cmath>
+#include <vector>
 
 namespace moksha {
 
@@ -106,6 +108,177 @@ void scalar_dequant_row(GgmlType w_type, const void* MOKSHA_RESTRICT src_row,
                     const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
                     dst[bi * 32 + j]      = d * static_cast<int>((b[bi].qs[j] & 0x0F) | xh0) + m;
                     dst[bi * 32 + j + 16] = d * static_cast<int>((b[bi].qs[j] >> 4) | xh1) + m;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_S: {
+            const auto* b = static_cast<const block_iq3_s*>(src_row);
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                const uint8_t * qs = b[i].qs;
+                const uint8_t * qh = b[i].qh;
+                const uint8_t * signs = b[i].signs;
+                for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+                    const float db1 = d * (1.0f + 2.0f * (float)(b[i].scales[ib32/2] & 0xf));
+                    const float db2 = d * (1.0f + 2.0f * (float)(b[i].scales[ib32/2] >> 4));
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs[2*l+0] | ((qh[0] << (8-2*l)) & 256)));
+                        const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (qs[2*l+1] | ((qh[0] << (7-2*l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[ib32*32 + l*8 + j + 0] = db1 * (float)grid1[j] * ((signs[l] & kmask_iq2xs[j+0]) ? -1.f : 1.f);
+                            y[ib32*32 + l*8 + j + 4] = db1 * (float)grid2[j] * ((signs[l] & kmask_iq2xs[j+4]) ? -1.f : 1.f);
+                        }
+                    }
+                    qs += 8; signs += 4;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t * grid1 = (const uint8_t *)(iq3s_grid + (qs[2*l+0] | ((qh[1] << (8-2*l)) & 256)));
+                        const uint8_t * grid2 = (const uint8_t *)(iq3s_grid + (qs[2*l+1] | ((qh[1] << (7-2*l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[(ib32+1)*32 + l*8 + j + 0] = db2 * (float)grid1[j] * ((signs[l] & kmask_iq2xs[j+0]) ? -1.f : 1.f);
+                            y[(ib32+1)*32 + l*8 + j + 4] = db2 * (float)grid2[j] * ((signs[l] & kmask_iq2xs[j+4]) ? -1.f : 1.f);
+                        }
+                    }
+                    qs += 8; signs += 4;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_S: {
+            const auto* b = static_cast<const block_iq2_s*>(src_row);
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                const uint8_t * qs = b[i].qs;
+                const uint8_t * qh = b[i].qh;
+                const uint8_t * signs = qs + 256/8;
+                for (int ib32 = 0; ib32 < 256/32; ++ib32) {
+                    const float db0 = d * (0.5f + (float)(b[i].scales[ib32] & 0xf)) * 0.25f;
+                    const float db1 = d * (0.5f + (float)(b[i].scales[ib32] >> 4)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const float dl = (l/2 == 0) ? db0 : db1;
+                        const uint8_t * grid = (const uint8_t *)(iq2s_grid + (qs[l] | ((qh[ib32] << (8-2*l)) & 0x300)));
+                        for (int j = 0; j < 8; ++j) y[ib32*32 + l*8 + j] = dl * (float)grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.f : 1.f);
+                    }
+                    qs += 4; signs += 4;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ1_M: {
+            const auto* b = static_cast<const block_iq1_m*>(src_row);
+            for (size_t i = 0; i < k / 256; ++i) {
+                const uint16_t * sc = (const uint16_t *)b[i].scales;
+                const uint16_t su16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+                const float d = fp16_to_fp32(su16);
+                float* y = dst + i * 256;
+                const uint8_t * qs = b[i].qs;
+                const uint8_t * qh = b[i].qh;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float dl1 = d * (float)(2*((sc[ib/2] >> (6*(ib%2)+0)) & 0x7) + 1);
+                    const float dl2 = d * (float)(2*((sc[ib/2] >> (6*(ib%2)+3)) & 0x7) + 1);
+                    uint16_t idx0 = (uint16_t)(qs[0] | ((qh[0] << 8) & 0x700));
+                    uint16_t idx1 = (uint16_t)(qs[1] | ((qh[0] << 4) & 0x700));
+                    uint16_t idx2 = (uint16_t)(qs[2] | ((qh[1] << 8) & 0x700));
+                    uint16_t idx3 = (uint16_t)(qs[3] | ((qh[1] << 4) & 0x700));
+                    const float delta0 = (qh[0] & 0x08) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const float delta1 = (qh[0] & 0x80) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const float delta2 = (qh[1] & 0x08) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const float delta3 = (qh[1] & 0x80) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const int8_t * g0 = (const int8_t *)(iq1s_grid + idx0);
+                    const int8_t * g1 = (const int8_t *)(iq1s_grid + idx1);
+                    const int8_t * g2 = (const int8_t *)(iq1s_grid + idx2);
+                    const int8_t * g3 = (const int8_t *)(iq1s_grid + idx3);
+                    for (int j = 0; j < 8; ++j) y[ib*32 + 0 + j] = dl1 * ((float)g0[j] + delta0);
+                    for (int j = 0; j < 8; ++j) y[ib*32 + 8 + j] = dl1 * ((float)g1[j] + delta1);
+                    for (int j = 0; j < 8; ++j) y[ib*32 + 16 + j] = dl2 * ((float)g2[j] + delta2);
+                    for (int j = 0; j < 8; ++j) y[ib*32 + 24 + j] = dl2 * ((float)g3[j] + delta3);
+                    qs += 4; qh += 2;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ1_S: {
+            const auto* b = static_cast<const block_iq1_s*>(src_row);
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                const uint8_t  * qs = b[i].qs;
+                const uint16_t * qh = b[i].qh;
+                for (int ib = 0; ib < 256/32; ++ib) {
+                    const float dl = d * (float)(2*((qh[ib] >> 12) & 7) + 1);
+                    const float delta = (qh[ib] & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    for (int l = 0; l < 4; ++l) {
+                        const int8_t * grid = (const int8_t *)(iq1s_grid + (qs[l] | (((qh[ib] >> (3*l)) & 7) << 8)));
+                        for (int j = 0; j < 8; ++j) y[ib*32 + l*8 + j] = dl * ((float)grid[j] + delta);
+                    }
+                    qs += 4;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_XXS: {
+            const auto* b = static_cast<const block_iq3_xxs*>(src_row);
+            uint32_t aux32;
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                const uint8_t * qs = b[i].qs;
+                const uint8_t * scales_and_signs = qs + 256/4;
+                for (int ib32 = 0; ib32 < 256/32; ++ib32) {
+                    std::memcpy(&aux32, scales_and_signs + 4*ib32, sizeof(uint32_t));
+                    const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t  signs = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                        const uint8_t * grid1 = (const uint8_t *)(iq3xxs_grid + qs[2*l+0]);
+                        const uint8_t * grid2 = (const uint8_t *)(iq3xxs_grid + qs[2*l+1]);
+                        for (int j = 0; j < 4; ++j) {
+                            y[ib32*32 + l*8 + j + 0] = db * (float)grid1[j] * ((signs & kmask_iq2xs[j+0]) ? -1.f : 1.f);
+                            y[ib32*32 + l*8 + j + 4] = db * (float)grid2[j] * ((signs & kmask_iq2xs[j+4]) ? -1.f : 1.f);
+                        }
+                    }
+                    qs += 8;
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XS: {
+            const auto* b = static_cast<const block_iq2_xs*>(src_row);
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                for (int ib32 = 0; ib32 < 256/32; ++ib32) {
+                    const float db0 = d * (0.5f + (float)(b[i].scales[ib32] & 0xf)) * 0.25f;
+                    const float db1 = d * (0.5f + (float)(b[i].scales[ib32] >>  4)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint16_t q = b[i].qs[4*ib32 + l];
+                        const uint8_t * grid = (const uint8_t *)(iq2xs_grid + (q & 511));
+                        const uint8_t  signs = ksigns_iq2xs[q >> 9];
+                        const float db = (l/2 == 0) ? db0 : db1;
+                        for (int j = 0; j < 8; ++j) y[ib32*32 + l*8 + j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.f : 1.f);
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XXS: {
+            const auto* b = static_cast<const block_iq2_xxs*>(src_row);
+            uint32_t aux32[2];
+            const uint8_t * aux8 = (const uint8_t *)aux32;
+            for (size_t i = 0; i < k / 256; ++i) {
+                const float d = fp16_to_fp32(b[i].d);
+                float* y = dst + i * 256;
+                for (int ib32 = 0; ib32 < 256/32; ++ib32) {
+                    std::memcpy(aux32, b[i].qs + 4*ib32, 2*sizeof(uint32_t));
+                    const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
+                        const uint8_t  signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
+                        for (int j = 0; j < 8; ++j) {
+                            y[ib32*32 + l*8 + j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.f : 1.f);
+                        }
+                    }
                 }
             }
             return;
@@ -876,8 +1049,349 @@ void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
                 }
                 break;
             }
-            default:
-                MOKSHA_ASSERT(false, "Unsupported GgmlType in scalar_gemv_rows");
+            case GgmlType::IQ2_XXS: {
+                const auto* b = reinterpret_cast<const block_iq2_xxs*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const float d = fp16_to_fp32(b[i].d) * yb->d;
+                        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(b[i].qs);
+                        const int8_t* q8 = yb->qs;
+                        int32_t bsum = 0;
+                        for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                            uint32_t aux32[2];
+                            std::memcpy(aux32, q2, 2*sizeof(uint32_t));
+                            q2 += 4;
+                            const uint32_t ls = 2u*(aux32[1] >> 28) + 1u;
+                            int32_t sumi = 0;
+                            const uint8_t* aux8p = reinterpret_cast<const uint8_t*>(aux32);
+                            for (int l = 0; l < 4; ++l) {
+                                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8p[l]);
+                                const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
+                                for (int j = 0; j < 8; ++j) {
+                                    sumi += (int)grid[j] * (int)q8[j] * ((signs & kmask_iq2xs[j]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            bsum += sumi * (int32_t)ls;
+                        }
+                        sumf += (double)d * (double)bsum;
+                    }
+                    y_out[r] = (float)(0.125 * sumf);
+                    continue;
+                }
+                // f32 fallback
+                std::vector<float> ytmp(256);
+                for (size_t i = 0; i < nb; ++i) {
+                    const float d = fp16_to_fp32(b[i].d);
+                    for (int ib32 = 0; ib32 < 256/32; ++ib32) {
+                        uint32_t aux32[2];
+                        std::memcpy(aux32, b[i].qs + 4*ib32, 2*sizeof(uint32_t));
+                        const uint8_t* aux8p = reinterpret_cast<const uint8_t*>(aux32);
+                        const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+                        for (int l = 0; l < 4; ++l) {
+                            const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8p[l]);
+                            const uint8_t  signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
+                            for (int j = 0; j < 8; ++j) ytmp[ib32*32 + l*8 + j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.f : 1.f);
+                        }
+                    }
+                    const size_t off = i * 256;
+                    if (x_f32) {
+                        for (size_t j = 0; j < 256; ++j) sumf += (double)ytmp[j] * (double)x_f32[off+j];
+                    }
+                }
+                y_out[r] = (float)sumf;
+                continue;
+            }
+            case GgmlType::IQ2_XS: {
+                const auto* b = reinterpret_cast<const block_iq2_xs*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const float d = fp16_to_fp32(b[i].d) * yb->d;
+                        const uint16_t* q2 = b[i].qs;
+                        const uint8_t* sc = b[i].scales;
+                        const int8_t* q8 = yb->qs;
+                        int32_t bsum = 0;
+                        for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                            const int ls1 = 2*((int)sc[ib32] & 0xf) + 1;
+                            const int ls2 = 2*((int)sc[ib32] >>  4) + 1;
+                            int32_t sumi = 0;
+                            for (int l = 0; l < 2; ++l) {
+                                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (q2[l] & 511));
+                                const uint8_t signs = ksigns_iq2xs[q2[l] >> 9];
+                                for (int j = 0; j < 8; ++j) sumi += (int)grid[j] * (int)q8[j] * ((signs & kmask_iq2xs[j]) ? -1 : 1);
+                                q8 += 8;
+                            }
+                            bsum += sumi * ls1;
+                            sumi = 0;
+                            for (int l = 2; l < 4; ++l) {
+                                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (q2[l] & 511));
+                                const uint8_t signs = ksigns_iq2xs[q2[l] >> 9];
+                                for (int j = 0; j < 8; ++j) sumi += (int)grid[j] * (int)q8[j] * ((signs & kmask_iq2xs[j]) ? -1 : 1);
+                                q8 += 8;
+                            }
+                            bsum += sumi * ls2;
+                            q2 += 4;
+                        }
+                        sumf += (double)d * (double)bsum;
+                    }
+                    y_out[r] = (float)(0.125 * sumf);
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            case GgmlType::IQ2_S: {
+                const auto* b = reinterpret_cast<const block_iq2_s*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const float d = fp16_to_fp32(b[i].d) * yb->d;
+                        const uint8_t* qs = b[i].qs;
+                        const uint8_t* qh = b[i].qh;
+                        const uint8_t* signs_p = qs + QK_K/8;
+                        const int8_t* q8 = yb->qs;
+                        int32_t bsum = 0;
+                        for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                            const int ls1 = 1 + 2*((int)b[i].scales[ib32] & 0xf);
+                            const int ls2 = 1 + 2*((int)b[i].scales[ib32] >>  4);
+                            int32_t sumi1 = 0, sumi2 = 0;
+                            for (int l = 0; l < 2; ++l) {
+                                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2s_grid + (qs[l] | ((qh[ib32] << (8 - 2*l)) & 0x300)));
+                                for (int j = 0; j < 8; ++j) {
+                                    sumi1 += (int)q8[j] * (int)grid[j] * ((signs_p[l] & kmask_iq2xs[j]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            for (int l = 2; l < 4; ++l) {
+                                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2s_grid + (qs[l] | ((qh[ib32] << (8 - 2*l)) & 0x300)));
+                                for (int j = 0; j < 8; ++j) {
+                                    sumi2 += (int)q8[j] * (int)grid[j] * ((signs_p[l] & kmask_iq2xs[j]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            bsum += ls1 * sumi1 + ls2 * sumi2;
+                            qs += 4;
+                            signs_p += 4;
+                        }
+                        sumf += (double)d * (double)bsum;
+                    }
+                    y_out[r] = (float)(0.125 * sumf);
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            case GgmlType::IQ3_XXS: {
+                const auto* b = reinterpret_cast<const block_iq3_xxs*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const float d = fp16_to_fp32(b[i].d) * yb->d;
+                        const uint8_t* q3 = b[i].qs;
+                        const uint8_t* gas = b[i].qs + QK_K/4;
+                        const int8_t* q8 = yb->qs;
+                        int32_t bsum = 0;
+                        for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                            uint32_t aux32 = 0;
+                            std::memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
+                            const uint32_t ls = 2u*(aux32 >> 28) + 1u;
+                            int32_t sumi = 0;
+                            for (int l = 0; l < 4; ++l) {
+                                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + q3[2*l + 0]);
+                                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + q3[2*l + 1]);
+                                const uint8_t  signs = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                                for (int j = 0; j < 4; ++j) {
+                                    sumi += (int)grid1[j] * (int)q8[j + 0] * ((signs & kmask_iq2xs[j + 0]) ? -1 : 1);
+                                    sumi += (int)grid2[j] * (int)q8[j + 4] * ((signs & kmask_iq2xs[j + 4]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            q3 += 8;
+                            bsum += sumi * (int32_t)ls;
+                        }
+                        sumf += (double)d * (double)bsum;
+                    }
+                    y_out[r] = (float)(0.125 * sumf);
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            case GgmlType::IQ3_S: {
+                const auto* b = reinterpret_cast<const block_iq3_s*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const float d = fp16_to_fp32(b[i].d) * yb->d;
+                        const uint8_t* qs = b[i].qs;
+                        const uint8_t* qh = b[i].qh;
+                        const uint8_t* signs = b[i].signs;
+                        const int8_t* q8 = yb->qs;
+                        int32_t bsum = 0;
+                        for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                            const uint32_t ls1 = 2u*((uint32_t)b[i].scales[ib32/2] & 0xf) + 1u;
+                            const uint32_t ls2 = 2u*((uint32_t)b[i].scales[ib32/2] >>  4) + 1u;
+                            int32_t sumi = 0;
+                            for (int l = 0; l < 4; ++l) {
+                                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2*l+0] | ((qh[ib32+0] << (8-2*l)) & 256)));
+                                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2*l+1] | ((qh[ib32+0] << (7-2*l)) & 256)));
+                                for (int j = 0; j < 4; ++j) {
+                                    sumi += (int)grid1[j] * (int)q8[j+0] * ((signs[l] & kmask_iq2xs[j+0]) ? -1 : 1);
+                                    sumi += (int)grid2[j] * (int)q8[j+4] * ((signs[l] & kmask_iq2xs[j+4]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            qs += 8; signs += 4;
+                            bsum += (int32_t)(sumi * (int32_t)ls1);
+                            sumi = 0;
+                            for (int l = 0; l < 4; ++l) {
+                                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2*l+0] | ((qh[ib32+1] << (8-2*l)) & 256)));
+                                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2*l+1] | ((qh[ib32+1] << (7-2*l)) & 256)));
+                                for (int j = 0; j < 4; ++j) {
+                                    sumi += (int)grid1[j] * (int)q8[j+0] * ((signs[l] & kmask_iq2xs[j+0]) ? -1 : 1);
+                                    sumi += (int)grid2[j] * (int)q8[j+4] * ((signs[l] & kmask_iq2xs[j+4]) ? -1 : 1);
+                                }
+                                q8 += 8;
+                            }
+                            qs += 8; signs += 4;
+                            bsum += (int32_t)(sumi * (int32_t)ls2);
+                        }
+                        sumf += (double)d * (double)bsum;
+                    }
+                    y_out[r] = (float)sumf;
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            case GgmlType::IQ1_S: {
+                const auto* b = reinterpret_cast<const block_iq1_s*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const int8_t* q8 = yb->qs;
+                        const uint8_t* qs = b[i].qs;
+                        const uint16_t* qh = b[i].qh;
+                        int sumi = 0, sumi1 = 0;
+                        for (int ib = 0; ib < (int)(QK_K/32); ++ib) {
+                            const int ls = 2*(((int)qh[ib] >> 12) & 7) + 1;
+                            const int delta = (qh[ib] & 0x8000) ? -1 : 1;
+                            int lsum = 0;
+                            for (int l = 0; l < 4; ++l) {
+                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid) + (qs[l] | ((((qh[ib] >> (3*l)) & 7) << 8)));
+                                for (int j = 0; j < 8; ++j) lsum += (int)q8[j] * (int)grid[j];
+                                q8 += 8;
+                            }
+                            sumi  += ls * lsum;
+                            sumi1 += ls * delta * ((int)yb->bsums[2*ib+0] + (int)yb->bsums[2*ib+1]);
+                            qs += 4;
+                        }
+                        sumf += (double)fp16_to_fp32(b[i].d) * (double)yb->d * ((double)sumi + (double)IQ1S_DELTA * (double)sumi1);
+                    }
+                    y_out[r] = (float)sumf;
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            case GgmlType::IQ1_M: {
+                const auto* b = reinterpret_cast<const block_iq1_m*>(static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k));
+                const size_t nb = k / QK_K;
+                double sumf = 0.0;
+                if (x_q8k) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        const block_q8_K* yb = &x_q8k[i];
+                        const int8_t* q8 = yb->qs;
+                        const uint8_t* qs = b[i].qs;
+                        const uint8_t* qh = b[i].qh;
+                        const uint16_t* sc = reinterpret_cast<const uint16_t*>(b[i].scales);
+                        iq1m_scale_t scale;
+                        scale.u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+                        int sumi1 = 0, sumi2 = 0;
+                        for (int ib = 0; ib < (int)(QK_K/32); ++ib) {
+                            const int delta0 = (qh[0] & 0x08) ? -1 : 1;
+                            const int delta1 = (qh[0] & 0x80) ? -1 : 1;
+                            const int delta2 = (qh[1] & 0x08) ? -1 : 1;
+                            const int delta3 = (qh[1] & 0x80) ? -1 : 1;
+                            int sum1_0 = 0, sum1_1 = 0, sum2_0 = 0, sum2_1 = 0;
+                            for (int l = 0; l < 4; ++l) {
+                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid) + (qs[l] | ((((uint16_t)qh[l/2] << (8 - 4*(l%2))) & 0x700)));
+                                int lsum1 = 0, lsum2 = 0;
+                                for (int j = 0; j < 8; ++j) { lsum1 += (int)q8[j] * (int)grid[j]; lsum2 += (int)q8[j]; }
+                                q8 += 8;
+                                if (l/2 == 0) { sum1_0 += lsum1; sum2_0 += lsum2 * ((l%2==0)?delta0:delta1); }
+                                else          { sum1_1 += lsum1; sum2_1 += lsum2 * ((l%2==0)?delta2:delta3); }
+                            }
+                            const int ls1 = 2*(((int)sc[ib/2] >> (6*(ib%2)+0)) & 0x7) + 1;
+                            const int ls2 = 2*(((int)sc[ib/2] >> (6*(ib%2)+3)) & 0x7) + 1;
+                            sumi1 += sum1_0 * ls1 + sum1_1 * ls2;
+                            sumi2 += sum2_0 * ls1 + sum2_1 * ls2;
+                            qs += 4;
+                            qh += 2;
+                        }
+                        sumf += (double)fp16_to_fp32(scale.f16) * (double)yb->d * ((double)sumi1 + (double)IQ1M_DELTA * (double)sumi2);
+                    }
+                    y_out[r] = (float)sumf;
+                    continue;
+                }
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                y_out[r] = (float)acc;
+                continue;
+            }
+            default: {
+                std::vector<float> tmp(k, 0.0f);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_rows) + r * ggml_row_bytes(w_type, k);
+                scalar_dequant_row(w_type, rowp, tmp.data(), k);
+                double acc = 0.0;
+                if (x_f32) {
+                    for (size_t i = 0; i < k; ++i) acc += (double)tmp[i] * (double)x_f32[i];
+                }
+                sum = acc;
+                break;
+            }
         }
 
         y_out[r] = static_cast<float>(sum);

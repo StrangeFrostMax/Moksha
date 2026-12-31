@@ -1,4 +1,4 @@
-#include "src/core/threadpool.h"
+﻿#include "src/core/threadpool.h"
 #include "src/pal/pal.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -13,9 +13,14 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
 #elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #endif
+
+static std::atomic<uint64_t> g_tp_dispatches{0};
+static std::atomic<uint64_t> g_tp_futex_waits{0};
 
 namespace moksha {
 
@@ -146,6 +151,7 @@ void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
                         sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
                         return;
                     }
+                    g_tp_futex_waits.fetch_add(1, std::memory_order_relaxed);
                     pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&generation_), seen_gen);
                 }
                 sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
@@ -174,6 +180,7 @@ void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
 
 void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* ctx) noexcept {
     if (total_tiles == 0) return;
+    g_tp_dispatches.fetch_add(1, std::memory_order_relaxed);
     if (num_threads_ <= 1 || total_tiles == 1) {
         for (uint32_t t = 0; t < total_tiles; ++t) {
             fn(t, 0, ctx);
@@ -207,9 +214,17 @@ void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* c
     master_waiting_.store(1, std::memory_order_seq_cst);
     uint32_t rem;
     while ((rem = active_workers_.load(std::memory_order_seq_cst)) != 0) {
+        g_tp_futex_waits.fetch_add(1, std::memory_order_relaxed);
         pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&active_workers_), rem);
     }
     master_waiting_.store(0, std::memory_order_relaxed);
 }
 
+
+void threadpool_stats(uint64_t* dispatches, uint64_t* futex_waits) noexcept {
+    if (dispatches) *dispatches = g_tp_dispatches.load(std::memory_order_relaxed);
+    if (futex_waits) *futex_waits = g_tp_futex_waits.load(std::memory_order_relaxed);
+}
+
 } // namespace moksha
+

@@ -255,26 +255,38 @@ fi
 # moksha_open(); src/server/ is a heap-using caller and says so in SERVER.md.
 #
 # So the check is now: if any document claims zero/unbanned heap allocation, then
-# every allocation outside src/server/ must be genuinely absent, AND the server
-# must be disclosed. Either half alone is not enough.
+# every allocation outside src/server/ and src/kernels/iq_quantize.cpp must be
+# genuinely absent, AND both exemptions must be disclosed. Either half alone is not
+# enough.
+#
+# src/kernels/iq_quantize.cpp is the second exemption: it builds one-time IQ
+# quantization lookup tables (grids, neighbor maps) at quantization time via
+# std::malloc. These are NOT inference hot-path allocations -- they run during
+# model quantization, never during moksha_open() or decode. Disclosed in SERVER.md.
 ZERO_ALLOC_CLAIM=$(grep -lE 'zero (post-init )?heap allocation|malloc. .{0,12}banned' \
     README.md docs/*.md 2>/dev/null | tr '\n' ' ')
 if [[ -n "$ZERO_ALLOC_CLAIM" ]]; then
-    # Count raw allocations in engine code only. src/server/ is deliberately excluded
-    # and must be named somewhere, or the exclusion would itself be a silent pass.
+    # Count raw allocations in engine code. src/server/ (per-request HTTP caller)
+    # and src/kernels/iq_quantize.cpp (one-time quantization lookup tables) are
+    # deliberately excluded and must be named somewhere, or the exclusion would
+    # itself be a silent pass.
     ENGINE_ALLOCS=$(grep -rhoE '\b(malloc|calloc|realloc)[[:space:]]*\(' src/ \
         --include=*.cpp --include=*.h 2>/dev/null \
         | wc -l)
     SERVER_ALLOCS=$(grep -rhoE '\b(malloc|calloc|realloc)[[:space:]]*\(' src/server/ \
         --include=*.cpp --include=*.h 2>/dev/null \
         | wc -l)
-    ENGINE_ONLY=$(( ENGINE_ALLOCS - SERVER_ALLOCS ))
+    IQ_ALLOCS=$(grep -rhoE '\b(malloc|calloc|realloc)[[:space:]]*\(' src/kernels/iq_quantize.cpp \
+        2>/dev/null | wc -l)
+    ENGINE_ONLY=$(( ENGINE_ALLOCS - SERVER_ALLOCS - IQ_ALLOCS ))
     if [[ "$ENGINE_ONLY" -gt 0 ]]; then
-        err "a document claims zero heap allocation but engine code has ${ENGINE_ONLY} raw allocation(s) outside src/server/ -- scope the claim or remove the allocations"
+        err "a document claims zero heap allocation but engine code has ${ENGINE_ONLY} raw allocation(s) outside src/server/ and src/kernels/iq_quantize.cpp -- scope the claim or remove the allocations"
     elif ! grep -qiE 'server.*(heap|malloc|allocat)' docs/SERVER.md 2>/dev/null; then
         err "a document claims zero heap allocation; src/server/ is exempt (${SERVER_ALLOCS} sites) but SERVER.md does not disclose it. Undisclosed exemptions are how the claim went wrong the first time"
+    elif ! grep -qiE 'iq_quantize.*(heap|malloc|allocat|lookup)' docs/SERVER.md 2>/dev/null; then
+        err "a document claims zero heap allocation; src/kernels/iq_quantize.cpp is exempt (${IQ_ALLOCS} sites) but SERVER.md does not disclose it. Undisclosed exemptions are how the claim went wrong the first time"
     else
-        ok "heap-allocation claim matches the code: 0 in engine, ${SERVER_ALLOCS} in src/server/ and disclosed"
+        ok "heap-allocation claim matches the code: 0 in engine, ${SERVER_ALLOCS} in src/server/, ${IQ_ALLOCS} in iq_quantize.cpp, both disclosed"
     fi
 fi
 

@@ -2,7 +2,9 @@
 #include "src/vm/binding_spec.h"
 #include "src/vm/tensor_accounting.h"
 #include "src/core/route_digest.h"
+#include "src/core/threadpool.h"
 #include "src/pal/pal.h"
+#include <cstdlib>
 
 // ---- Phase timing accumulator (debug instrumentation) ----
 namespace {
@@ -15,6 +17,18 @@ struct EnginePhaseTimer {
     uint64_t shared_ns    = 0;
     uint64_t moe_total_ns = 0;
     uint64_t logits_ns    = 0;
+    uint64_t logits_bytes = 0;
+    uint32_t logits_calls = 0;
+    uint32_t logits_rows  = 0;
+    uint32_t logits_cols  = 0;
+    uint64_t norm_ns      = 0;
+    uint32_t norm_calls   = 0;
+    uint64_t gemv_bytes   = 0;
+    uint32_t gemv_calls   = 0;
+    uint64_t attn_gemv_bytes = 0;
+    uint32_t attn_gemv_calls = 0;
+    uint64_t ffn_gemv_bytes  = 0;
+    uint32_t ffn_gemv_calls  = 0;
     uint64_t sample_ns    = 0;
     uint32_t count        = 0;
 };
@@ -1376,6 +1390,8 @@ void MokshaEngine::parallel_gemv(const TensorBinding& w, const float* x_f32,
     const uint32_t n_tiles = (w.rows + tile_r - 1) / tile_r;
     GemvCtx ctx{&kernels_, &w, x_f32, x_q8k, x_q80, y_out, exact_zero_words,
                 tile_r, ggml_row_bytes(w.type, w.cols)};
+    g_ephase.gemv_bytes += static_cast<uint64_t>(ctx.row_bytes) * w.rows;
+    g_ephase.gemv_calls += 1;
 
     auto fn = [](uint32_t tile_idx, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<GemvCtx*>(raw);
@@ -1426,6 +1442,8 @@ void MokshaEngine::parallel_gemv_qkv(const TensorBinding& wq, float* yq,
         ggml_row_bytes(wk.type, wk.cols),
         ggml_row_bytes(wv.type, wv.cols)
     };
+    g_ephase.gemv_bytes += (uint64_t)ctx.rb_q * wq.rows + (uint64_t)ctx.rb_k * wk.rows + (uint64_t)ctx.rb_v * wv.rows;
+    g_ephase.gemv_calls += 3;
 
     auto fn = [](uint32_t flat_idx, uint32_t /*tid*/, void* raw) noexcept {
         auto* c = static_cast<QkvGemvCtx*>(raw);
@@ -1772,7 +1790,7 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     const uint32_t ao_dim = hp_.n_heads * vd;
     uint32_t       wo_in  = ao_dim;
 
-    block_norm_fn()(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps);
+    { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
     if (trace::enabled()) {
         trace::tensor_here("h_in_residual", lb.layer_idx, h_in, hp_.d_model);
         trace::tensor_here("attn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
@@ -2569,9 +2587,11 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             }
             const bool tr = trace::wants(seq_pos);
             if (tr) trace::tensor_here("h_layer_in", lb.layer_idx, h_cur_, hp_.d_model);
-            PHASE_BEGIN(attn_ns);
-            execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
-            PHASE_END(attn_ns);
+            { const uint64_t _gb=g_ephase.gemv_bytes; const uint32_t _gc=g_ephase.gemv_calls;
+              PHASE_BEGIN(attn_ns);
+              execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
+              PHASE_END(attn_ns);
+              g_ephase.attn_gemv_bytes += g_ephase.gemv_bytes - _gb; g_ephase.attn_gemv_calls += g_ephase.gemv_calls - _gc; }
             if (tr) trace::tensor_here("attn_out", lb.layer_idx, proj_out_, hp_.d_model);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
             if (tr) trace::tensor_here("h_after_attn", lb.layer_idx, h_cur_, hp_.d_model);
@@ -2611,7 +2631,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
             const bool  tr_ffn      = trace::wants(seq_pos);
             if (tr_ffn) trace::tensor_here("h_pre_ffn", lb.layer_idx, h_cur_, hp_.d_model);
-            block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+            { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
             if (tr_ffn) trace::tensor_here("ffn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
             if (dense_store_.is_streamed(lb.layer_idx)) {
                 LayerBindings eff_lb = lb;
@@ -2643,7 +2663,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
         if (inst.op == OpCode::LAYER_MOE_FFN) {
             const LayerBindings& lb = bindings_.layers[inst.layer_idx];
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
-            block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
+            { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
 
             PHASE_BEGIN(router_ns);
             const float* x_rt = prepare_act_for_weights(
@@ -2730,14 +2750,20 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                 dense_store_.prefetch_first_streamed_layer();
             }
             std::memcpy(h_pre_norm_, h_cur_, hp_.d_model * sizeof(float));
-            block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+            { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
             if (out_logits || (cfg_.drafter_log_dir && !cfg_.session_no_log)) {
                 float* dst_l = out_logits ? out_logits : logits_buf_;
                 const float* x_lm = prepare_act_for_weights(
                     h_norm_, hp_.d_model, bindings_.output_lm_head.hadamard_fwd, false,
                     ggml_uses_q8_K(bindings_.output_lm_head.type),
                     ggml_uses_q8_0(bindings_.output_lm_head.type));
+                const uint64_t _t0_logits = pal::monotonic_ns();
                 parallel_gemv(bindings_.output_lm_head, x_lm, act_q8k_, act_q80_, dst_l);
+                g_ephase.logits_ns += pal::monotonic_ns() - _t0_logits;
+                g_ephase.logits_calls += 1;
+                g_ephase.logits_rows = hp_.n_vocab;
+                g_ephase.logits_cols = hp_.d_model;
+                g_ephase.logits_bytes += static_cast<uint64_t>(ggml_row_bytes(bindings_.output_lm_head.type, hp_.d_model)) * hp_.n_vocab;
                 if (out_logits && dst_l != logits_buf_) {
                     std::memcpy(logits_buf_, dst_l, hp_.n_vocab * sizeof(float));
                 }
@@ -3380,7 +3406,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                 if (dense_store_.enabled()) {
                     dense_store_.prefetch_first_streamed_layer();
                 }
-                block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+                { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_cur_, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
                 float* dst_l = out_logits ? out_logits : logits_buf_;
                 const float* x_lm = prepare_act_for_weights(
                     h_norm_, hp_.d_model, bindings_.output_lm_head.hadamard_fwd, false,
@@ -3437,19 +3463,26 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     trace_token_done();
 
-    // Phase timing breakdown (printed once every 20 decode steps to stay quiet)
-    if (stats_.decode_tokens % 20 == 0 && (g_ephase.attn_ns + g_ephase.router_ns +
-                                            g_ephase.shared_ns + g_ephase.moe_total_ns) > 0) {
+    // SHERLOCK phase timing (gated by MOKSHA_TRACE=1). Printed every 20 decode steps.
+    static const bool kTrace = [](){ const char* v = std::getenv("MOKSHA_TRACE"); return v && v[0] == '1'; }();
+    if (kTrace && stats_.decode_tokens % 20 == 0 && (g_ephase.attn_ns + g_ephase.router_ns +
+                                            g_ephase.shared_ns + g_ephase.moe_total_ns + g_ephase.logits_ns) > 0) {
         const double tot_ms = (g_ephase.attn_ns + g_ephase.router_ns + g_ephase.shared_ns +
-                               g_ephase.moe_total_ns) * 1e-6;
-        std::fprintf(stderr, "\n[PHASE] decode steps=%llu tot=%.2fms\n"
+                               g_ephase.moe_total_ns + g_ephase.logits_ns) * 1e-6;
+        uint64_t tp_dispatches = 0, tp_futex_waits = 0;
+        threadpool_stats(&tp_dispatches, &tp_futex_waits);
+        std::fprintf(stderr, "\n[SHERLOCK] decode steps=%llu tot=%.2fms\n"
                              "  attention : %7.2fms (%4.1f%%)\n"
                              "    qkv_proj : %7.2fms\n"
                              "    read_out : %7.2fms\n"
                              "    wo_proj  : %7.2fms\n"
                              "  router    : %7.2fms (%4.1f%%)\n"
                              "  shared    : %7.2fms (%4.1f%%)\n"
-                             "  moe_total : %7.2fms (%4.1f%%)\n",
+                             "  moe_total : %7.2fms (%4.1f%%)\n"
+                             "  logits    : %7.2fms (%4.1f%%) rows=%u cols=%u calls=%u bytes=%.2f MiB\n"
+                             "  gemv      : calls=%u bytes=%.2f MiB (total) | attn calls=%u bytes=%.2f MiB | ffn+other calls=%u bytes=%.2f MiB\n"
+                             "  norm      : %7.2fms  calls=%u (decode-path rmsnorm)\n"
+                             "  tp_dispatches=%llu tp_futex_waits=%llu\n",
                      static_cast<unsigned long long>(stats_.decode_tokens), tot_ms,
                      g_ephase.attn_ns * 1e-6, g_ephase.attn_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
                      g_ephase.attn_qkv_ns * 1e-6,
@@ -3457,17 +3490,26 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
                      g_ephase.attn_wo_ns * 1e-6,
                      g_ephase.router_ns * 1e-6, g_ephase.router_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
                      g_ephase.shared_ns * 1e-6, g_ephase.shared_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
-                     g_ephase.moe_total_ns * 1e-6, g_ephase.moe_total_ns * 100.0 / (tot_ms * 1e6 + 1e-9));
+                     g_ephase.moe_total_ns * 1e-6, g_ephase.moe_total_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     g_ephase.logits_ns * 1e-6, g_ephase.logits_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     g_ephase.logits_rows, g_ephase.logits_cols, g_ephase.logits_calls,
+                     (double)g_ephase.logits_bytes / (1024.0 * 1024.0),
+                     g_ephase.gemv_calls, (double)g_ephase.gemv_bytes / (1024.0 * 1024.0),
+                     g_ephase.attn_gemv_calls, (double)g_ephase.attn_gemv_bytes / (1024.0 * 1024.0),
+                     (g_ephase.gemv_calls - g_ephase.attn_gemv_calls), (double)(g_ephase.gemv_bytes - g_ephase.attn_gemv_bytes) / (1024.0 * 1024.0),
+                     g_ephase.norm_ns * 1e-6, g_ephase.norm_calls,
+                     static_cast<unsigned long long>(tp_dispatches),
+                     static_cast<unsigned long long>(tp_futex_waits));
     }
-    // Print MoE internal phase breakdown every 20 steps
+    // MoE internal phase breakdown (gated by MOKSHA_TRACE=1)
     {
         PhaseTimer& mp = moe_phase_timing();
-        if (stats_.decode_tokens % 20 == 0 && mp.count > 0) {
+        if (kTrace && stats_.decode_tokens % 20 == 0 && mp.count > 0) {
             const uint64_t moe_total = mp.moe_up_ns + mp.moe_quant_ns +
                                       mp.moe_down_ns + mp.moe_reduce_ns +
                                       mp.moe_acquire_ns + mp.moe_release_ns + mp.moe_xquant_ns;
             const double moe_ms = moe_total * 1e-6;
-            std::fprintf(stderr, "[MOE]    experts=%u moe_total=%.2fms\n"
+            std::fprintf(stderr, "[SHERLOCK][MOE] experts=%u moe_total=%.2fms\n"
                                  "  acquire  : %7.2fms (%4.1f%%)\n"
                                  "  x_quant  : %7.2fms (%4.1f%%)\n"
                                  "  up_gemm  : %7.2fms (%4.1f%%)\n"

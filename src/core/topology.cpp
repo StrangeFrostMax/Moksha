@@ -26,7 +26,9 @@
 #endif
 #endif
 #elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #endif
 
@@ -234,27 +236,16 @@ CpuFeatures probe_once() noexcept {
 #if defined(__has_member_EfficiencyClass)
     constexpr bool kHasEfficiencyClass = __has_member_EfficiencyClass;
 #elif defined(__MINGW32__)
-    // mingw-w64: absent from current headers (verified on the user report,
-    // 2026-12-06). If a future release carries it, define the macro above and
-    // this branch stops being taken.
-    constexpr bool kHasEfficiencyClass = false;
+    // mingw-w64 headers may lack EfficiencyClass. Keep this as a preprocessor
+    // branch (not if constexpr in a non-template lambda): the false branch would
+    // still need to name a missing member on older mingw headers.
+    auto kEffClass = [](const PROCESSOR_RELATIONSHIP* /*cur*/) -> uint8_t { return 0; };
 #else
     // MSVC and Windows SDK builds have had it since 10.0.17134.
-    constexpr bool kHasEfficiencyClass = true;
-#endif
-
-    // Reads PROCESSOR_RELATIONSHIP::EfficiencyClass when this toolchain's headers
-    // declare it, and 0 when they do not. constexpr-if discards the other branch
-    // at parse time, which is the only form that works: a conditional operator
-    // still names the member in both arms.
     auto kEffClass = [](const PROCESSOR_RELATIONSHIP* cur) -> uint8_t {
-        if constexpr (kHasEfficiencyClass) {
-            return static_cast<uint8_t>(cur->EfficiencyClass);
-        } else {
-            (void)cur;
-            return 0;
-        }
+        return static_cast<uint8_t>(cur->EfficiencyClass);
     };
+#endif
 
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);

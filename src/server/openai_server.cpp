@@ -1,5 +1,11 @@
 #include "src/server/openai_server.h"
 
+#if defined(_WIN32)
+#define CLOSESOCK(fd) do { ::shutdown((SOCKET)(fd), SD_BOTH); ::closesocket((SOCKET)(fd)); } while(0)
+#else
+#define CLOSESOCK(fd) do { ::shutdown((int)(fd), SHUT_RDWR); ::close((int)(fd)); } while(0)
+#endif
+
 #include "include/moksha.h"
 #include "src/pal/pal.h"
 #include "src/server/chat_template.h"
@@ -12,9 +18,24 @@
 #include <cstring>
 
 #include <cerrno>
+#if !defined(_WIN32)
 #include <poll.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <sys/socket.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
+#endif
 
 namespace moksha::server {
 
@@ -1373,8 +1394,7 @@ struct CoScheduler {
         } else {
             (void)http::Response().send_json(s.fd, 200, w.data(), w.size());
         }
-        ::shutdown(s.fd, SHUT_RDWR);
-        ::close(s.fd);
+        CLOSESOCK(s.fd);
         s.fd = -1;
         s.prep.free();
         s.out.body.destroy();
@@ -1384,8 +1404,7 @@ struct CoScheduler {
     void clear() noexcept {
         for (auto& s : slots_) {
             if (s.fd >= 0) {
-                ::shutdown(s.fd, SHUT_RDWR);
-                ::close(s.fd);
+                CLOSESOCK(s.fd);
                 s.fd = -1;
             }
             s.prep.free();
@@ -1399,13 +1418,18 @@ struct CoScheduler {
 
     // Non-blocking poll: >0 when a connection is ready, 0 on timeout, <0 on error.
     int poll_listener(int timeout_ms) noexcept {
-        struct pollfd p{};
-        p.fd     = s_.srv_.listen_fd();
-        p.events = POLLIN;
+        const int lfd = s_.srv_.listen_fd();
         for (;;) {
+#if defined(_WIN32)
+            WSAPOLLFD wp{}; wp.fd = (SOCKET)lfd; wp.events = POLLRDNORM;
+            const int rc = ::WSAPoll(&wp, 1, timeout_ms);
+            return rc;
+#else
+            struct pollfd p{}; p.fd = lfd; p.events = POLLIN;
             const int rc = ::poll(&p, 1, timeout_ms);
             if (rc < 0 && errno == EINTR) continue;
             return rc;
+#endif
         }
     }
 
@@ -1436,8 +1460,7 @@ struct CoScheduler {
                                            : "bad_request";
             (void)http::Server::send_error(fd, rc, code, rerr[0] ? rerr : "malformed request");
             http::Server::release(&req);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            CLOSESOCK(fd);
             return 1;
         }
 
@@ -1451,16 +1474,14 @@ struct CoScheduler {
         if (!is_completion && !is_chat) {
             (void)s_.handle(fd, &req);
             http::Server::release(&req);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            CLOSESOCK(fd);
             return 1;
         }
 
         // Auth check, using the same code the serial handler uses.
         if (!s_.authorize(fd, &req)) {
             http::Server::release(&req);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            CLOSESOCK(fd);
             return 1;
         }
 
@@ -1476,8 +1497,7 @@ struct CoScheduler {
             const char* msg  = is_chat ? "Chat prompt could not be prepared"
                                        : "Prompt could not be prepared";
             (void)http::Server::send_error(fd, perr, code, msg);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            CLOSESOCK(fd);
             sl.fd   = -1;
             sl.kind = Kind::None;
             sl.prep.free();
@@ -1494,8 +1514,7 @@ struct CoScheduler {
             sl.kind = Kind::None;
             (void)s_.handle(fd, &req);
             http::Server::release(&req);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            CLOSESOCK(fd);
             sl.fd = -1;
             return 1;
         }
@@ -1530,8 +1549,7 @@ struct CoScheduler {
                     (void)http::Server::send_error(fd, rc, code, rerr[0] ? rerr : "malformed request");
                 }
                 http::Server::release(&req);
-                ::shutdown(fd, SHUT_RDWR);
-                ::close(fd);
+                CLOSESOCK(fd);
             }
             s_.srv_.stop();
             return;
@@ -1740,3 +1758,8 @@ void OpenAIServer::serve_loop() noexcept {
 }
 
 } // namespace moksha::server
+
+
+
+
+

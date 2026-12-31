@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(moksha VERSION 1.5.0 LANGUAGES CXX)
+﻿cmake_minimum_required(VERSION 3.20)
+project(moksha VERSION 1.6.0 LANGUAGES CXX)
 
 # Same provenance contract as the Makefile: the binary records the revision and the
 # flags that built it, so a benchmark can name its own origin. Falls back to an
@@ -21,6 +21,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 option(MOKSHA_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+set(MOKSHA_CPU_ARCH "" CACHE STRING "x86 CPU arch/tune for GCC/Clang (e.g. native, znver3, x86-64-v3). Empty = compiler default.")
 
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
@@ -34,6 +35,9 @@ if(MSVC)
     endif()
 else()
     add_compile_options($<$<CONFIG:Release>:-O3> -Wall -Wextra -Werror -Wno-unused-parameter)
+    if(MOKSHA_CPU_ARCH)
+        add_compile_options(-march=${MOKSHA_CPU_ARCH} -mtune=${MOKSHA_CPU_ARCH})
+    endif()
     if(MOKSHA_SANITIZE)
         add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
         add_link_options(-fsanitize=address,undefined)
@@ -57,6 +61,7 @@ set(MOKSHA_SRCS
     src/tokenizer/eval_corpus.cpp
     src/tokenizer/sampler.cpp
     src/kernels/quant_act.cpp
+    src/kernels/iq_quantize.cpp
     src/kernels/ref_scalar.cpp
     src/kernels/dispatch.cpp
     src/kernels/vulkan/vk_loader.cpp
@@ -112,8 +117,15 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
     endif()
 endif()
 
-# OpenAI-compatible HTTP server (POSIX sockets; skipped on Windows).
-if(NOT WIN32)
+# OpenAI-compatible HTTP server.
+if(WIN32)
+    list(APPEND MOKSHA_SRCS
+        src/server/json.cpp
+        src/server/http_win32.cpp
+        src/server/chat_template.cpp
+        src/server/openai_server.cpp
+    )
+else()
     list(APPEND MOKSHA_SRCS
         src/server/json.cpp
         src/server/http.cpp
@@ -133,7 +145,7 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(moksha_lib PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
-    target_link_libraries(moksha_lib PUBLIC synchronization)
+    target_link_libraries(moksha_lib PUBLIC synchronization ws2_32)
 endif()
 
 add_executable(moksha tools/moksha_cli.cpp)
@@ -190,9 +202,18 @@ else()
     target_compile_options(moksha-pack PRIVATE -fno-exceptions -fno-rtti)
 endif()
 
-if(NOT WIN32)
-    add_executable(moksha-serve tools/moksha_serve.cpp)
-    target_link_libraries(moksha-serve PRIVATE moksha_lib)
+# Kernel micro-harness: scalar vs AVX2/dispatch GEMV throughput per quant type.
+add_executable(moksha-kernel-harness tools/moksha_kernel_harness.cpp)
+target_link_libraries(moksha-kernel-harness PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-kernel-harness PRIVATE /EHsc)
+endif()
+
+add_executable(moksha-serve tools/moksha_serve.cpp)
+target_link_libraries(moksha-serve PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-serve PRIVATE /EHsc)
+else()
     target_compile_options(moksha-serve PRIVATE -fno-exceptions -fno-rtti)
 endif()
 
@@ -213,6 +234,7 @@ endif()
 foreach(t
     test_gate0_tokenizer
     test_gateA_kernels
+    test_iq_kernels
     test_gateB_determinism
     test_gateC_modern_moes
     test_gateD_phase2_tasks
@@ -272,3 +294,4 @@ foreach(t
     endif()
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
+

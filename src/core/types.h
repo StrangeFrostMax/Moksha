@@ -60,8 +60,15 @@ enum class GgmlType : uint32_t {
     Q5_K    = 13,
     Q6_K    = 14,
     Q8_K    = 15,
+    IQ2_XXS = 16,
+    IQ2_XS  = 17,
+    IQ3_XXS = 18,
+    IQ1_S   = 19,
     IQ4_NL  = 20,
+    IQ3_S   = 21,
+    IQ2_S   = 22,
     IQ4_XS  = 23,
+    IQ1_M   = 29,
     BF16    = 30,
     TQ1_0   = 34,
     TQ2_0   = 35,
@@ -176,6 +183,57 @@ struct block_q8_0 {
     int8_t   qs[QK8_0];
 };
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 ABI mismatch");
+
+// IQ (imatrix) quants - layouts match ggml-common.h (QK_K=256)
+struct block_iq2_xxs {
+    uint16_t d;
+    uint16_t qs[QK_K/8];
+};
+static_assert(sizeof(block_iq2_xxs) == 2 + QK_K/8*2, "block_iq2_xxs ABI mismatch");
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[QK_K/8];
+    uint8_t  scales[QK_K/32];
+};
+static_assert(sizeof(block_iq2_xs) == 2 + QK_K/8*2 + QK_K/32, "block_iq2_xs ABI mismatch");
+
+struct block_iq2_s {
+    uint16_t d;
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/32];
+    uint8_t  scales[QK_K/32];
+};
+static_assert(sizeof(block_iq2_s) == 2 + QK_K/4 + QK_K/32 + QK_K/32, "block_iq2_s ABI mismatch");
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t  qs[3*QK_K/8];
+};
+static_assert(sizeof(block_iq3_xxs) == 2 + 3*QK_K/8, "block_iq3_xxs ABI mismatch");
+
+struct block_iq3_s {
+    uint16_t d;
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/32];
+    uint8_t  signs[QK_K/8];
+    uint8_t  scales[QK_K/64];
+};
+static_assert(sizeof(block_iq3_s) == 2 + QK_K/4 + QK_K/32 + QK_K/8 + QK_K/64, "block_iq3_s ABI mismatch");
+
+struct block_iq1_s {
+    uint16_t d;
+    uint8_t  qs[QK_K/8];
+    uint16_t qh[QK_K/32];
+};
+static_assert(sizeof(block_iq1_s) == 2 + QK_K/8 + QK_K/32*2, "block_iq1_s ABI mismatch");
+
+struct block_iq1_m {
+    uint8_t  qs[QK_K/8];
+    uint8_t  qh[QK_K/16];
+    uint8_t  scales[QK_K/32];
+};
+static_assert(sizeof(block_iq1_m) == QK_K/8 + QK_K/16 + QK_K/32, "block_iq1_m ABI mismatch");
 
 struct block_iq4_nl {
     uint16_t d;              // FP16 scale
@@ -315,6 +373,13 @@ inline constexpr size_t ggml_blck_size(GgmlType t) noexcept {
         case GgmlType::Q6_K:
         case GgmlType::Q8_K:
         case GgmlType::IQ4_XS:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ1_S:
+        case GgmlType::IQ1_M:
         case GgmlType::TQ1_0:
         case GgmlType::TQ2_0:  return 256;
         default:               return 0;
@@ -331,8 +396,15 @@ inline constexpr size_t ggml_type_size(GgmlType t) noexcept {
         case GgmlType::Q5_0:   return sizeof(block_q5_0);
         case GgmlType::Q5_1:   return sizeof(block_q5_1);
         case GgmlType::Q8_0:   return sizeof(block_q8_0);
-        case GgmlType::IQ4_NL: return sizeof(block_iq4_nl);
-        case GgmlType::IQ4_XS: return sizeof(block_iq4_xs);
+        case GgmlType::IQ2_XXS: return sizeof(block_iq2_xxs);
+        case GgmlType::IQ2_XS:  return sizeof(block_iq2_xs);
+        case GgmlType::IQ2_S:   return sizeof(block_iq2_s);
+        case GgmlType::IQ3_XXS: return sizeof(block_iq3_xxs);
+        case GgmlType::IQ3_S:   return sizeof(block_iq3_s);
+        case GgmlType::IQ1_S:   return sizeof(block_iq1_s);
+        case GgmlType::IQ1_M:   return sizeof(block_iq1_m);
+        case GgmlType::IQ4_NL:  return sizeof(block_iq4_nl);
+        case GgmlType::IQ4_XS:  return sizeof(block_iq4_xs);
         case GgmlType::Q2_K:   return sizeof(block_q2_K);
         case GgmlType::Q3_K:   return sizeof(block_q3_K);
         case GgmlType::Q4_K:   return sizeof(block_q4_K);
@@ -359,6 +431,13 @@ inline constexpr bool ggml_uses_q8_K(GgmlType t) noexcept {
         case GgmlType::Q6_K:
         case GgmlType::Q8_K:
         case GgmlType::IQ4_XS:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ1_S:
+        case GgmlType::IQ1_M:
         case GgmlType::TQ1_0:
         case GgmlType::TQ2_0:
             return true;
