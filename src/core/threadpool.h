@@ -66,6 +66,8 @@ private:
     MOKSHA_ALIGN64 std::atomic<bool>     stop_flag_{false};
 };
 
+void threadpool_stats(uint64_t* dispatches, uint64_t* futex_waits) noexcept;
+
 } // namespace moksha
 
 #endif // MOKSHA_CORE_THREADPOOL_H

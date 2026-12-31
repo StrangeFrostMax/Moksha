@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "src/kernels/dispatch.h"
+#include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
 
 namespace moksha {
@@ -595,9 +596,10 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                     const float dx       = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb.d)));
                     const __m256i wu     = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u_trits + sub * 32));
                     const __m256i xv     = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
-                    const int32_t u_dot  = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu, xv), ones16));
-                    const int32_t x_sum  = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16));
-                    total += (dw * dx) * static_cast<float>(u_dot - x_sum);
+                    const __m256i ud     = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, xv), ones16);
+                    const __m256i xs     = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
+                    const int32_t dot    = hsum256_i32(_mm256_sub_epi32(ud, xs));
+                    total += (dw * dx) * static_cast<float>(dot);
                 }
             }
             y_out[r] = total;
