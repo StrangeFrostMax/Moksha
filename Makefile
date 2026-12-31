@@ -45,6 +45,7 @@ CORE_SRCS := \
 	src/tokenizer/sampler.cpp \
 	src/kernels/quant_act.cpp \
 	src/kernels/ref_scalar.cpp \
+	src/kernels/iq_quantize.cpp \
 	src/kernels/dispatch.cpp \
 	src/kernels/vulkan/vk_loader.cpp \
 	src/kernels/vulkan/vk_uma_ctx.cpp \

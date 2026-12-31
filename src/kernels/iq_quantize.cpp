@@ -456,7 +456,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
     block_iq2_xs * y = (block_iq2_xs*)vy;
     float scales[QK_K/16]; float weight[16]; float xval[16]; int8_t L[16]; int8_t Laux[16]; float waux[16];
     bool is_on_grid[2], is_on_grid_aux[2]; uint8_t block_signs[2]; uint16_t q2[2*(QK_K/16)];
-    iq2_neighbour_cache neighbour_cache[2]; int8_t Laux_prev[16]; bool is_on_grid_prev[2];
+    iq2_neighbour_cache neighbour_cache[2]; int8_t Laux_prev[16]; bool is_on_grid_prev[2] = {false, false};
     for (int ibl = 0; ibl < nbl; ++ibl) {
         y[ibl].d = fp32_to_fp16(0.f); std::memset(q2, 0, sizeof(q2)); std::memset(y[ibl].scales, 0, QK_K/32);
         float max_scale = 0; const float * xbl = x + QK_K*ibl;
@@ -648,7 +648,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
     const int64_t nbl = n/QK_K;
     block_iq2_s * y = (block_iq2_s*)vy;
     float scales[QK_K/16]; float weight[16]; float xval[16]; int8_t L[16]; int8_t Laux[16]; float waux[16];
-    bool is_on_grid[2], is_on_grid_aux[2]; uint8_t block_signs[2]; iq2_neighbour_cache neighbour_cache[2]; int8_t Laux_prev[16]; bool is_on_grid_prev[2];
+    bool is_on_grid[2], is_on_grid_aux[2]; uint8_t block_signs[2]; iq2_neighbour_cache neighbour_cache[2]; int8_t Laux_prev[16]; bool is_on_grid_prev[2] = {false, false};
     for (int ibl = 0; ibl < nbl; ++ibl) {
         std::memset(&y[ibl], 0, sizeof(block_iq2_s)); y[ibl].d = fp32_to_fp16(0.f);
         float max_scale = 0; const float * xbl = x + QK_K*ibl;

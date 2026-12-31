@@ -1,9 +1,9 @@
-﻿#include "src/server/openai_server.h"
+#include "src/server/openai_server.h"
 
 #if defined(_WIN32)
 #define CLOSESOCK(fd) do { ::shutdown((SOCKET)(fd), SD_BOTH); ::closesocket((SOCKET)(fd)); } while(0)
 #else
-#define CLOSESOCK(fd) do { CLOSESOCK(fd); } while(0)
+#define CLOSESOCK(fd) do { ::shutdown((int)(fd), SHUT_RDWR); ::close((int)(fd)); } while(0)
 #endif
 
 #include "include/moksha.h"
